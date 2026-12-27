@@ -1,7 +1,9 @@
 ; TokenDeck Windows 安装包（Inno Setup）
 ; 由 GitHub Actions windows-latest 在打包 PyInstaller onedir 后调用 ISCC 编译
 #define MyAppName "TokenDeck"
-#define MyAppVersion "0.3.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.4.0"
+#endif
 #define MyAppPublisher "Jumerry"
 #define MyAppURL "https://github.com/Jumerry/TokenDeck"
 #define MyAppExeName "TokenDeck.exe"

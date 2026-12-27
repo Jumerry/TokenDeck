@@ -14,6 +14,7 @@
 - **签到与自动签到**：已接入平台支持每日签到 / 每日福利领取；TRAE、WorkBuddy 四端、MiniMax Code、华为云码道支持统一的自动签到调度；商汤小浣熊每日积分需完成官方验证码，提供本机「领取每日积分」验证页。
 - **额度与到期**：实时查询各平台余额、额度包、到期时间与最近到期提醒；支持按平台配置自动刷新频率。
 - **设置与日志**：侧栏「设置」页集中管理自动签到、全部平台自动刷新、会话同步、外观主题与侧栏平台；侧栏左下角「日志」弹窗查看签到记录（状态 / 平台 / 方式筛选、搜索、分页、复制）与后台运行日志。
+- **自动更新**：启动时自动检查 GitHub 最新 Release（API 限流时自动回退 Releases Atom 源），发现新版本后在「设置 → 更新与关于」显示版本说明与安装包大小，可一键下载（带进度）、打开安装包或跳转发布页；当前版本统一由 `wooldash/version.py` 管理。
 - **会员标识**：账号卡片显示对应会员 / 免费版徽章（如免费版、体验版、专业版、高级版、旗舰版、VIP、企业版、个人升级版、教育版等）。
 - **会话管理**：WorkBuddy / WorkBuddy Code 会话列表、详情、工作目录重绑、删除，以及切号后的本地会话同步与自动备份。
 - **桌面端**：macOS 使用 Swift + WKWebView 原生壳（无第三方依赖），Windows 使用 pywebview（WebView2）+ PyInstaller 打包；均内置本地 Python 后端（仅监听 `127.0.0.1`）。
@@ -50,7 +51,7 @@
 ```bash
 ./app/build.sh                        # 编译原生壳 -> dist/TokenDeck.app（内含运行时）
 open dist/TokenDeck.app               # 双击启动：自动拉起本地后端(127.0.0.1:8765)并打开窗口
-./app/build_macos_release.sh 0.3.0    # 构建发布产物：release/TokenDeck-0.3.0-macOS.zip / .dmg
+./app/build_macos_release.sh 0.4.0    # 构建发布产物：release/TokenDeck-0.4.0-macOS.zip / .dmg
 ```
 
 - **原生壳**：Swift + WKWebView（Apple Silicon / arm64），无第三方依赖；关闭窗口即退出并结束后端进程，后端异常退出时壳自动重新拉起；应用单独拷走时使用内置运行时，数据存到 `~/Library/Application Support/TokenDeck/data`。
@@ -65,7 +66,8 @@ powershell -ExecutionPolicy Bypass -File app\build_windows.ps1
 
 - Windows 桌面壳为 `app/windows_app.py`（pywebview / WebView2，窗口 1360×880），后端进程内启动，数据目录为 `%LOCALAPPDATA%\TokenDeck\data`（可用 `WOOL_DATA_DIR` 覆盖），运行日志追加到 `app-backend.log`。
 - 安装包由 Inno Setup 脚本 `app/windows_installer.iss` 生成；Windows 用户需系统已安装 WebView2 Runtime（Windows 10/11 通常自带）。
-- **GitHub Actions**：`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发时，自动在 macOS 与 Windows runner 上构建并发布 `TokenDeck-<version>-macOS.zip / .dmg`、`TokenDeck-<version>-Windows.zip` 与 `TokenDeck-<version>-Windows-Setup.exe`。
+- **GitHub Actions**：`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发时，先校验标签与 `wooldash/version.py` 一致，再自动在 macOS 与 Windows runner 上构建并发布 `TokenDeck-<version>-macOS.zip / .dmg`、`TokenDeck-<version>-Windows.zip` 与 `TokenDeck-<version>-Windows-Setup.exe`。
+- **发布新版本流程**：修改 `wooldash/version.py` 的 `__version__` → 提交并推送代码 → 创建并推送 `vX.Y.Z` 标签（或手动触发 workflow 填写版本号）→ Actions 构建并创建 Release → 旧版本客户端启动即可自动检测到更新。
 - Windows 版为基础桌面壳：HTTP 服务、官方授权登录、JSON 导入导出、设置、日志与绝大多数看板功能可用；依赖本机 macOS 客户端路径的功能（本机应用检测、WorkBuddy 会话同步、macOS 钥匙串解密等）仍以 macOS 为主，后续可继续适配。
 - **已接入平台**：TRAE 国内版、WorkBuddy 国内版、WorkBuddy 国际版、WorkBuddy Code 国内版、WorkBuddy Code 国际版、MiniMax Code、华为云码道、商汤小浣熊；云知声 / PhanthyWork / 海绵音乐 / 秒悟 / 魔搭社区等待接入平台暂不在界面展示。
 - **账号页**：顶部平台下拉可在 WorkBuddy 系列四端之间切换；「账号管理 / 会话管理」为顶部居中的内联页签；支持额度明细、签到历史、重命名 / 标签、隐藏 / 恢复、JSON 导入导出、WorkBuddy 与 WorkBuddy Code 国内版互转。
@@ -109,6 +111,8 @@ wooldash/
   transfer.py        账号导入/导出（本机 / Cockpit / JSON）
   convert.py         WorkBuddy 国内版 ↔ WorkBuddy Code 国内版账号互转
   logs.py            日志查询（签到记录分页筛选、后台运行日志尾部读取）
+  version.py         应用版本号（发版唯一版本来源）
+  updater.py         GitHub Release 更新检查、安装包下载与打开安装包
   cockpit.py         Cockpit 只读导入辅助、签到历史、通用额度解析与套餐识别
   aesgcm.py          纯 Python AES-256-GCM（只读解密 Cockpit 账号信封）
   apps.py            本机应用检测与打开
@@ -135,6 +139,7 @@ docs/                平台对接与签到方法汇总等文档
 - 删除 `data/wool.db` 会同时丢失本工具保存的账号凭据与签到历史；仅清空卡片 / 缓存可重新运行 `./wool sync` 重建。
 - macOS 安装包未做 Apple Developer ID 签名 / 公证，下载后可能需要右键「打开」；Windows 安装包未做代码签名，首次运行可能触发 SmartScreen 提示。
 - 日志弹窗的「运行日志」读取 `data/app-backend.log` 末尾内容（macOS 原生壳在每次重启时会重新创建该文件；Windows 壳为追加写入）；「签到记录」来自本地 `checkin_logs` 表。
+- 自动更新采用「检查 + 下载安装包 + 打开安装包」流程：安装完成后仍需按 macOS DMG / Windows 安装向导完成覆盖安装（不做静默自替换，避免破坏正在运行的应用或丢失权限）；下载文件保存在数据目录 `updates/` 下。
 
 ## 参考与致谢
 

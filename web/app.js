@@ -3522,6 +3522,189 @@ async function copyLogsCurrent() {
   copyPlainText(text, "签到记录已复制");
 }
 
+/* ---------------- 应用更新 ---------------- */
+let UPDATE_STATE = {
+  loading: false, loaded: false, info: null, error: "", status: null,
+  installing: false,
+};
+let UPDATE_POLL_TIMER = null;
+const UPDATE_FALLBACK_URL = "https://github.com/Jumerry/TokenDeck/releases/latest";
+
+function updateNavBadge() {
+  const b = $("#nav-update-badge");
+  if (!b) return;
+  const show = !!(UPDATE_STATE.loaded && UPDATE_STATE.info && UPDATE_STATE.info.ok && UPDATE_STATE.info.has_update);
+  b.hidden = !show;
+}
+function updateDownloadedAsset() {
+  const st = UPDATE_STATE.status;
+  if (st && st.status === "done" && st.asset) return { name: st.asset, size: Number(st.received || st.total || 0) };
+  const dl = UPDATE_STATE.info && UPDATE_STATE.info.downloaded;
+  if (dl && dl.name) return { name: dl.name, size: Number(dl.size || 0) };
+  return null;
+}
+function updateCardHtml() {
+  const v = UPDATE_STATE;
+  const info = v.info;
+  const current = info && info.current_version ? String(info.current_version) : "";
+  const loading = v.loading;
+  const hasUpdate = !!(info && info.ok && info.has_update);
+  const err = v.error || (info && info.ok === false ? (info.error || "") : "");
+  const dlState = v.status;
+  const downloading = !!(dlState && dlState.status === "downloading");
+  const dl = updateDownloadedAsset();
+  let badge = `<span class="ps-badge">尚未检查</span>`;
+  if (loading) badge = `<span class="ps-badge">检查中…</span>`;
+  else if (hasUpdate) badge = `<span class="ps-badge warn">可更新 v${esc(info.latest_version)}</span>`;
+  else if (err && !info) badge = `<span class="ps-badge warn">检查失败</span>`;
+  else if (info && info.ok) badge = `<span class="ps-badge ok">已是最新</span>`;
+  let body = "";
+  if (loading && !info) {
+    body = `<p class="set-desc">正在检查 GitHub 最新版本…</p>`;
+  } else if (hasUpdate) {
+    const published = info.published_at ? ` · 发布于 ${esc(String(info.published_at).replace("T", " ").slice(0, 16))}` : "";
+    body = `<p class="set-desc">发现新版本 <b>v${esc(info.latest_version)}</b>（当前 v${esc(current)}）${published}</p>`;
+    if (info.notes) body += `<pre class="set-update-notes">${esc(info.notes)}</pre>`;
+    const rec = info.recommended_asset;
+    if (rec) body += `<div class="set-update-meta">安装包：${esc(rec.name)}${rec.size ? `（${fmtBytes(rec.size)}）` : ""}${dl ? " · 已下载" : ""}</div>`;
+    if (downloading) {
+      const pct = Math.max(0, Math.min(100, Number(dlState.progress || 0)));
+      const got = Number(dlState.received || 0), tot = Number(dlState.total || 0);
+      body += `<div class="set-update-progress"><div class="bar"><div class="fill" style="width:${pct}%"></div></div><span>${tot ? `${fmtBytes(got)} / ${fmtBytes(tot)}` : fmtBytes(got)}</span></div>`;
+    } else if (dlState && dlState.status === "error") {
+      body += `<div class="ps-err" style="margin-top:8px">${esc(dlState.error || "下载失败")}</div>`;
+    } else if (err) {
+      body += `<div class="ps-err" style="margin-top:8px">${esc(err)}</div>`;
+    }
+  } else if (info && info.ok) {
+    body = `<p class="set-desc">当前版本 <b>v${esc(current)}</b> 已是最新版本。</p>${err ? `<div class="ps-err">${esc(err)}</div>` : ""}`;
+  } else {
+    body = `<p class="set-desc">当前版本 <b>v${esc(current || "未知")}</b>。</p>${err ? `<div class="ps-err">${esc(err)}</div>` : ""}`;
+  }
+  const btns = [];
+  btns.push(`<button class="btn" type="button" data-set-act="update-check" ${(loading || downloading || v.installing) ? "disabled" : ""}>${loading ? "检查中…" : "检查更新"}</button>`);
+  if (hasUpdate) {
+    if (dl) btns.push(`<button class="btn primary" type="button" data-set-act="update-install" data-asset="${esc(dl.name)}" ${v.installing ? "disabled" : ""}>${v.installing ? "正在打开…" : "打开安装包"}</button>`);
+    if (!dl && !downloading) btns.push(`<button class="btn primary" type="button" data-set-act="update-download" ${(!info.recommended_asset) ? "disabled" : ""}>下载更新</button>`);
+    if (dl && !downloading) btns.push(`<button class="btn" type="button" data-set-act="update-download">重新下载</button>`);
+  }
+  btns.push(`<button class="btn" type="button" data-set-act="update-release">查看发布页</button>`);
+  return `<div class="set-card set-span-2" id="set-update-card">
+    <div class="set-card-head">
+      <div class="set-card-title"><span class="set-card-ico tone-blue">${SET_ICONS.update}</span><div><b>更新与关于</b><p>${current ? `当前版本 v${esc(current)}。` : ""}启动时自动检查 GitHub Release，发布新版本后可在这里一键获取更新。</p></div></div>
+      ${badge}
+    </div>
+    ${body}
+    <div class="set-update-btns">${btns.join("")}</div>
+  </div>`;
+}
+function renderUpdateCardDom() {
+  const el = $("#set-update-card");
+  if (!el) return;
+  el.outerHTML = updateCardHtml();
+}
+async function loadUpdateInfo(force = false) {
+  if (UPDATE_STATE.loading) return UPDATE_STATE.info;
+  UPDATE_STATE.loading = true;
+  if (VIEW === "settings") renderUpdateCardDom();
+  try {
+    const info = await api(`/api/update/check${force ? "?force=1" : ""}`);
+    UPDATE_STATE.info = info;
+    UPDATE_STATE.error = info && info.ok === false ? (info.error || "检查更新失败") : "";
+    if (info && info.downloaded) {
+      UPDATE_STATE.status = { status: "done", asset: info.downloaded.name, received: Number(info.downloaded.size || 0), total: Number(info.downloaded.size || 0), progress: 100, error: "" };
+    }
+    UPDATE_STATE.loaded = true;
+  } catch (e) {
+    UPDATE_STATE.error = e.message || "检查更新失败";
+    UPDATE_STATE.loaded = true;
+  }
+  UPDATE_STATE.loading = false;
+  updateNavBadge();
+  if (VIEW === "settings") renderUpdateCardDom();
+  return UPDATE_STATE.info;
+}
+async function initUpdateCheck() {
+  const info = await loadUpdateInfo(false);
+  if (info && info.ok && info.has_update) {
+    toast(`发现新版本 v${info.latest_version}，可在「设置 → 更新与关于」中查看`, 5200);
+  }
+}
+async function updateCheckAction() {
+  if (UPDATE_STATE.loading) return;
+  const info = await loadUpdateInfo(true);
+  if (!info || info.ok === false) toast(UPDATE_STATE.error || "检查更新失败", 3600);
+  else if (info.has_update) toast(`发现新版本 v${info.latest_version}`, 3200);
+  else toast(`当前已是最新版本 v${info.current_version || ""}`, 2800);
+}
+function startUpdatePoll() {
+  clearTimeout(UPDATE_POLL_TIMER);
+  UPDATE_POLL_TIMER = setTimeout(async () => {
+    const cur = UPDATE_STATE.status;
+    if (!cur || cur.status !== "downloading") return;
+    try {
+      const r = await api("/api/update/status");
+      const st = r.state || {};
+      UPDATE_STATE.status = st;
+      if (VIEW === "settings") renderUpdateCardDom();
+      if (st.status === "downloading") { startUpdatePoll(); return; }
+      if (st.status === "done") {
+        if (UPDATE_STATE.info) UPDATE_STATE.info.downloaded = { name: st.asset, size: st.received || st.total || 0, downloaded: true };
+        toast("更新包已下载，可点击「打开安装包」");
+        if (VIEW === "settings") renderUpdateCardDom();
+        return;
+      }
+      if (st.status === "error") { toast(st.error || "下载更新失败", 3600); return; }
+    } catch (e) {
+      toast("获取下载进度失败：" + (e.message || "请稍后重试"), 3200);
+      UPDATE_STATE.status = { ...cur, status: "error", error: e.message || "获取下载进度失败" };
+      if (VIEW === "settings") renderUpdateCardDom();
+    }
+  }, 650);
+}
+async function updateDownloadAction() {
+  if (UPDATE_STATE.loading || (UPDATE_STATE.status && UPDATE_STATE.status.status === "downloading")) return;
+  const info = UPDATE_STATE.info;
+  const asset = info && info.recommended_asset ? info.recommended_asset.name : "";
+  try {
+    const r = await api("/api/update/download", { asset });
+    if (!r.ok) { toast(r.error || "开始下载失败", 3600); return; }
+    const a = r.asset || {};
+    if (r.already) {
+      UPDATE_STATE.status = { status: "done", asset: a.name || asset, received: Number(a.size || 0), total: Number(a.size || 0), progress: 100, error: "" };
+      if (UPDATE_STATE.info) UPDATE_STATE.info.downloaded = { name: a.name || asset, size: Number(a.size || 0), downloaded: true };
+      toast("更新包已下载");
+    } else {
+      UPDATE_STATE.status = { status: "downloading", asset: a.name || asset, received: 0, total: Number(a.size || 0), progress: 0, error: "" };
+      toast("开始下载更新包…");
+      startUpdatePoll();
+    }
+  } catch (e) {
+    toast("开始下载失败：" + (e.message || "请稍后重试"), 3600);
+  }
+  if (VIEW === "settings") renderUpdateCardDom();
+}
+async function updateInstallAction(btn) {
+  if (UPDATE_STATE.installing) return;
+  UPDATE_STATE.installing = true;
+  const asset = (btn && btn.dataset && btn.dataset.asset) || (updateDownloadedAsset() || {}).name || "";
+  if (VIEW === "settings") renderUpdateCardDom();
+  try {
+    const r = await api("/api/update/install", { asset });
+    if (!r.ok) toast(r.error || "打开更新包失败", 3600);
+    else toast(r.message || "已打开更新包", 4200);
+  } catch (e) {
+    toast("打开更新包失败：" + (e.message || "请稍后重试"), 3600);
+  }
+  UPDATE_STATE.installing = false;
+  if (VIEW === "settings") renderUpdateCardDom();
+}
+async function updateOpenRelease() {
+  const url = (UPDATE_STATE.info && UPDATE_STATE.info.release_url) || UPDATE_FALLBACK_URL;
+  try { await api("/api/open-url", { url }); toast("已打开最新版本发布页"); }
+  catch (e) { toast(e.message || "打开失败", 3600); }
+}
+
 /* ---------------- 设置 ---------------- */
 let SETTINGS = {
   loaded: false, loading: false, busy: "",
@@ -3537,6 +3720,7 @@ const SET_ICONS = {
   refresh: `<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></svg>`,
   sync: `<svg viewBox="0 0 24 24"><path d="M4 8h13M14 5l3 3-3 3M20 16H7M10 13l-3 3 3 3"/></svg>`,
   ui: `<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>`,
+  update: `<svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 11l4.5 4.5 4.5-4.5M5 20h14"/></svg>`,
 };
 function setTheme(theme) {
   const cur = theme || (document.documentElement.dataset.theme === "dark" ? "light" : "dark");
@@ -3680,6 +3864,10 @@ async function settingsAction(act, btn) {
   if (act === "ck-save") { await setSaveCheckin(); return; }
   if (act === "rf-apply") { await setApplyRefreshAll(); return; }
   if (act === "sync-now") { await setSyncNowAll(); return; }
+  if (act === "update-check") { await updateCheckAction(); return; }
+  if (act === "update-download") { await updateDownloadAction(); return; }
+  if (act === "update-install") { await updateInstallAction(btn); return; }
+  if (act === "update-release") { await updateOpenRelease(); return; }
   if (act === "retry") { await loadSettings(true); return; }
   if (act === "open-platform") {
     const pid = btn?.dataset?.pid;
@@ -3838,7 +4026,7 @@ function renderSettings() {
     </div>
   </div>`;
 
-  el.innerHTML = `<div class="set-grid">${checkinCard}${refreshCard}${syncCard}${uiCard}</div>`;
+  el.innerHTML = `<div class="set-grid">${checkinCard}${refreshCard}${syncCard}${uiCard}${updateCardHtml()}</div>`;
 }
 
 /* ---------------- 会话管理 ---------------- */
@@ -4430,7 +4618,7 @@ function switchView(v) {
   document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("on", a.dataset.view === v));
   document.querySelectorAll(".view").forEach((s) => { s.hidden = s.id !== `view-${v}`; });
   if (v === "accounts") { if (ACC) renderAccounts(); api("/api/accounts").then((r) => { ACC = r; renderAccounts(); renderPlatformNav(); }); }
-  if (v === "settings") loadSettings(true);
+  if (v === "settings") { loadSettings(true); if (!UPDATE_STATE.loaded) loadUpdateInfo(false); }
 }
 
 /* ---------------- 添加账号弹窗 ---------------- */
@@ -5692,6 +5880,7 @@ document.documentElement.dataset.theme = localStorage.getItem("wool-theme")
 }
 
 loadAll().catch((e) => { $("#dash-meta").textContent = "加载失败：" + e.message; });
+setTimeout(() => { initUpdateCheck().catch(() => {}); }, 2500);
 // 后台自动刷新会把最新配额/签到状态写入本地库，前端定时同步一次，避免页面一直显示旧数据
 let UI_POLLING = false;
 let UI_POLL_SIG = "";
