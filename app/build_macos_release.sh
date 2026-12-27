@@ -2,7 +2,8 @@
 # 构建 macOS 发布产物：dist/TokenDeck.app -> release/TokenDeck-<version>-macOS.zip / .dmg
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-0.3.0}"
+VERSION="${1:-$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$ROOT/wooldash/version.py" | head -1)}"
+VERSION="${VERSION:-0.0.0}"
 cd "$ROOT"
 
 bash app/build.sh

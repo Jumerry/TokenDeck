@@ -9,7 +9,7 @@ import urllib.parse
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, wb, xiaohuanxiong
+from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, xiaohuanxiong
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -242,6 +242,15 @@ class Handler(BaseHTTPRequestHandler):
                             "logs": accounts.recent_logs(conn, 40)})
             finally:
                 conn.close()
+            return
+
+        if path == "/api/update/check":
+            force = (qs.get("force") or [""])[0] in ("1", "true", "yes")
+            self._json(updater.check(force=force))
+            return
+
+        if path == "/api/update/status":
+            self._json(updater.download_status())
             return
 
         if path == "/api/logs":
@@ -1086,6 +1095,20 @@ class Handler(BaseHTTPRequestHandler):
                 res = platform_refresh.set_config(conn, plat, qm, am)
             finally:
                 conn.close()
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/update/download":
+            res = updater.start_download(str(payload.get("asset") or "").strip() or None)
+            if res.get("ok"):
+                _rt_log(f"[更新] 开始下载：{(res.get('asset') or {}).get('name') or '安装包'}")
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/update/install":
+            res = updater.install_downloaded(str(payload.get("asset") or "").strip() or None)
+            if res.get("ok"):
+                _rt_log(f"[更新] 打开更新包：{payload.get('asset') or ''}".rstrip("："))
             self._json(res, 200 if res.get("ok") else 400)
             return
 
