@@ -1,0 +1,32 @@
+# 本地数据与凭据（绝不提交）
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.pid
+
+# 构建产物
+dist/
+dist_windows/
+build/
+build_windows/
+release/
+*.dmg
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+Thumbs.db
+
+# 第三方参考副本（体积大且非本项目源码）
+reference/

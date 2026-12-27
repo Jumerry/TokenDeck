@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenDeck</title>
+<link rel="icon" type="image/png" href="icons/app.png">
+<link rel="apple-touch-icon" href="icons/app.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="bg-glow a"></div>
+<div class="bg-glow b"></div>
+
+<div class="app">
+  <aside class="rail" id="rail">
+    <div class="rail-top">
+      <div class="rail-logo" title="TokenDeck"><img src="icons/app.png" alt="TokenDeck" draggable="false"></div>
+      <div class="rail-brand"><b>TokenDeck</b><span>AI Token Workspace</span></div>
+    </div>
+    <div class="rail-body">
+      <div class="rail-sec"><span>工作台</span></div>
+      <nav id="nav">
+        <a data-view="dash" class="on" data-tip="平台总览">
+          <svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg><span class="rail-label">平台总览</span>
+        </a>
+        <a data-view="accounts" data-tip="账号">
+          <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/><circle cx="17" cy="9" r="2.3"/><path d="M16 14.6c2.3.1 4 1.5 4.5 4.4"/></svg><span class="rail-label">账号管理</span><span class="rail-badge" id="nav-acc-count" hidden></span>
+        </a>
+        <a data-view="settings" data-tip="设置">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l1.8-1.4-1.8-3.1-2.1.8a7 7 0 0 0-2-1.2L14.2 3h-4.4l-.6 2.9a7 7 0 0 0-2 1.2l-2.1-.8-1.8 3.1 1.8 1.4a7 7 0 0 0 0 2.4L3.3 14.6l1.8 3.1 2.1-.8a7 7 0 0 0 2 1.2l.6 2.9h4.4l.6-2.9a7 7 0 0 0 2-1.2l2.1.8 1.8-3.1-1.8-1.4c.06-.4.1-.8.1-1.2z"/></svg><span class="rail-label">设置</span>
+        </a>
+      </nav>
+      <div class="rail-sec"><span>平台</span><button class="rail-sec-btn" id="btn-platform-config" title="配置侧栏显示的平台">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l1.8-1.4-1.8-3.1-2.1.8a7 7 0 0 0-2-1.2L14.2 3h-4.4l-.6 2.9a7 7 0 0 0-2 1.2l-2.1-.8-1.8 3.1 1.8 1.4a7 7 0 0 0 0 2.4L3.3 14.6l1.8 3.1 2.1-.8a7 7 0 0 0 2 1.2l.6 2.9h4.4l.6-2.9a7 7 0 0 0 2-1.2l2.1.8 1.8-3.1-1.8-1.4c.06-.4.1-.8.1-1.2z"/></svg>
+      </button></div>
+      <div id="platform-nav" class="platform-nav"></div>
+    </div>
+    <div class="rail-foot">
+      <button class="rail-item logs-btn" id="logs-btn" data-tip="日志">
+        <svg viewBox="0 0 24 24"><path d="M6 4h12a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg><span class="rail-label">日志</span>
+      </button>
+      <button class="rail-item rail-toggle" id="rail-toggle" data-tip="收起侧栏">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="3.5"/><path d="M9 4v16"/><path d="M15.5 9.5L13 12l2.5 2.5"/></svg><span class="rail-label">收起侧栏</span>
+      </button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 平台总览 -->
+    <section class="view" id="view-dash">
+      <header class="page-head">
+        <div>
+          <h1>平台总览 <span class="h-info" title="已接入平台的账号、额度与签到汇总">i</span></h1>
+          <div class="sub" id="dash-meta">加载中…</div>
+        </div>
+        <div class="actions">
+          <button class="btn" id="btn-refresh-all">
+            <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></svg>刷新全部额度</button>
+        </div>
+      </header>
+
+      <div class="stats" id="stats"></div>
+
+      <div class="group-head"><h2>平台汇总 <small>账号 · 今日签到 · 额度状态</small></h2><span class="group-note">TRAE 国内版 / WorkBuddy 系列 / MiniMax Code / 华为云码道 / 商汤小浣熊</span></div>
+      <div class="pf-bridge" id="dash-platforms"></div>
+
+      <div class="group-head"><h2>平台明细 <small id="c-platform-detail"></small></h2><span class="group-note">点击按钮直接管理账号或打开每日签到</span></div>
+      <div class="panel"><div class="pf-detail-list" id="dash-platform-details"></div></div>
+
+    </section>
+
+    <!-- 账号 -->
+    <section class="view" id="view-accounts" hidden>
+      <header class="page-head page-head-accounts">
+        <div class="acc-head-left">
+          <div class="acc-title-line">
+            <h1>
+              <span class="acc-title-dd-wrap" id="acc-title-dd-wrap">
+                <button class="acc-title-dd no-dd" id="acc-title-dd" type="button" aria-haspopup="listbox" aria-expanded="false" disabled>
+                  <span class="acc-title-ico" id="acc-title-ico" aria-hidden="true"></span>
+                  <span id="acc-title">账号管理</span>
+                  <svg class="acc-title-caret" id="acc-title-caret" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+                </button>
+                <div class="acc-title-menu" id="acc-title-menu" role="listbox" hidden></div>
+              </span>
+            </h1>
+          </div>
+        </div>
+        <div class="wb-view-tabs wb-view-tabs-head" id="wb-view-tabs" role="tablist" aria-label="WorkBuddy 页面" hidden>
+          <button class="wb-view-tab on" type="button" role="tab" aria-selected="true" data-wb-tab="accounts">账号管理</button>
+          <button class="wb-view-tab" type="button" role="tab" aria-selected="false" data-wb-tab="sessions">会话管理</button>
+        </div>
+        <div class="acc-head-spacer" aria-hidden="true"></div>
+      </header>
+      <div class="stats" id="acc-stats"></div>
+      <div id="account-grid" class="acc-sections"></div>
+      <div id="wb-sessions-panel" hidden>
+        <div class="sess-panel sess-inline">
+          <div class="sess-toolbar">
+            <label class="sess-search" title="搜索会话标题、工作目录、账号或会话 ID">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              <input type="search" id="sess-search" placeholder="搜索会话标题、目录、账号或 ID…" autocomplete="off">
+            </label>
+            <button class="sess-clear-btn" id="sess-search-clear" type="button" hidden>清除</button>
+            <label class="sess-select" title="按状态筛选">
+              <span>状态</span>
+              <select id="sess-status" aria-label="按状态筛选">
+                <option value="all">全部状态</option>
+                <option value="active">进行中</option>
+                <option value="pending">待处理</option>
+                <option value="completed">已完成</option>
+                <option value="terminated">已终止</option>
+              </select>
+            </label>
+            <label class="sess-select" title="排序方式">
+              <svg viewBox="0 0 24 24"><path d="M7 4v16M7 20l-3-3M7 20l3-3M13 6h7M13 12h5M13 18h3"/></svg>
+              <select id="sess-sort" aria-label="排序方式">
+                <option value="recent">最近更新</option>
+                <option value="oldest">最早更新</option>
+                <option value="title">按标题</option>
+                <option value="size">按文件大小</option>
+              </select>
+            </label>
+            <div class="sess-toolbar-right">
+              <span class="sess-sub" id="sess-sub"></span>
+              <span class="sess-sync-note" id="sess-sync-note" hidden></span>
+              <button class="btn small" id="sess-sync-now" type="button" title="立即把当前平台的本地会话同步到当前登录账号">立即同步</button>
+              <button class="btn small sess-blank-btn" id="sess-del-blank" type="button" title="一键删除所有空白会话及客户端自动创建的空目录">清理空白会话 <b id="sess-blank-count">0</b></button>
+              <button class="btn small" id="sess-toggle-all" type="button" title="展开或收起全部工作区">收起全部</button>
+              <button class="btn small" id="sess-refresh" type="button" title="重新读取本机会话"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></svg>刷新</button>
+            </div>
+          </div>
+          <div class="sess-groups" id="sess-groups">
+            <div class="sess-empty">正在读取本机会话…</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="view" id="view-settings" hidden>
+      <header class="page-head">
+        <div><h1>设置</h1><div class="sub">签到、自动刷新、会话同步与界面偏好</div></div>
+      </header>
+      <div id="settings-body"></div>
+    </section>
+  </main>
+</div>
+
+<!-- 添加账号弹窗（参考 Cockpit Tools 的账号接入弹窗） -->
+<div class="modal-mask" id="modal-login" hidden>
+  <div class="modal modal-add">
+    <button class="modal-close" id="login-close">×</button>
+    <div class="add-head">
+      <div class="add-ico" id="add-ico">🐑</div>
+      <div class="add-head-txt">
+        <h3 id="add-title">添加账号</h3>
+        <p class="modal-desc" id="login-desc">登录成功后会自动回调，账号即添加完成。</p>
+      </div>
+    </div>
+
+    <div id="add-body">
+      <div class="add-callout" id="add-callout">
+        <span class="add-callout-ico">i</span>
+        <div><b id="add-callout-title">账号接入</b><span id="add-callout-text">支持官方授权登录、从本机导入或 JSON 导入；同一账号按 UID 去重，不会重复建卡。</span></div>
+      </div>
+      <div class="mm-region-row" id="mm-region-row" hidden>
+        <span>MiniMax 授权区域</span>
+        <select id="mm-region" aria-label="MiniMax 授权区域">
+          <option value="cn">国内版（code.minimax.cn）</option>
+          <option value="intl">国际版（code.minimax.io）</option>
+        </select>
+      </div>
+      <div class="reauth-panel" id="reauth-panel" hidden>
+        <div class="reauth-account"><span class="reauth-ico" id="reauth-ico">↻</span><div><b id="reauth-acc-name">账号</b><small id="reauth-acc-meta">登录已失效</small></div></div>
+        <div class="reauth-tip" id="reauth-tip">使用原账号完成官方授权后，本工具会自动更新该账号的登录凭据并刷新额度；不会改动其它账号。</div>
+        <div class="reauth-note" id="reauth-note">授权在浏览器中完成，凭据只保存在本机；同一账号在 WorkBuddy / WorkBuddy Code 的副本也会尝试一并恢复。</div>
+        <button class="btn primary" id="btn-reauth-start" type="button">打开授权页面</button>
+      </div>
+      <div class="add-methods" id="add-methods">
+        <div class="add-method add-method-primary" id="add-m-login">
+          <span class="add-method-ico"><svg viewBox="0 0 24 24"><path d="M13 4h5a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-5"/><path d="M3 12h11"/><path d="M10 8l4 4-4 4"/></svg></span>
+          <div class="add-method-txt">
+            <div class="add-method-t">官方授权登录<span class="add-badge">推荐</span></div>
+            <div class="add-method-s" id="add-m-login-desc">打开官方登录页，完成授权后自动添加</div>
+          </div>
+          <button class="btn primary small" id="btn-start-login">开始登录</button>
+        </div>
+        <div class="add-method" id="add-m-local">
+          <span class="add-method-ico"><svg viewBox="0 0 24 24"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M12 11v5"/><path d="M9.5 13.5L12 16l2.5-2.5"/></svg></span>
+          <div class="add-method-txt">
+            <div class="add-method-t">从本机导入</div>
+            <div class="add-method-s" id="add-m-local-desc">读取本机已登录的账号，按 UID 去重后选择导入</div>
+          </div>
+          <button class="btn small" id="add-local-import">选择账号</button>
+        </div>
+        <div class="add-method" id="add-m-cockpit" hidden>
+          <span class="add-method-ico"><svg viewBox="0 0 24 24"><path d="M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z"/><path d="M4 7v5c0 1.7 3.6 3 8 3s8-1.3 8-3V7"/><path d="M4 12v5c0 1.7 3.6 3 8 3s8-1.3 8-3v-5"/></svg></span>
+          <div class="add-method-txt">
+            <div class="add-method-t">从 Cockpit 导入<span class="add-badge">一次性</span></div>
+            <div class="add-method-s" id="add-m-cockpit-desc">读取 Cockpit 中保存的账号，选择后导入到本工具账号库</div>
+          </div>
+          <button class="btn small" id="add-cockpit-import">选择账号</button>
+        </div>
+        <div class="add-method">
+          <span class="add-method-ico"><svg viewBox="0 0 24 24"><path d="M8 4h8l4 4v12H8z"/><path d="M16 4v4h4"/><path d="M11 13l-1.5 2.5L11 18"/><path d="M14 13l1.5 2.5L14 18"/></svg></span>
+          <div class="add-method-txt">
+            <div class="add-method-t">JSON 导入</div>
+            <div class="add-method-s" id="add-m-json-desc">输入或上传之前从 TokenDeck 导出的账号 JSON</div>
+          </div>
+          <button class="btn small" id="add-json-import">JSON 导入</button>
+        </div>
+      </div>
+      <div class="login-steps" id="login-steps" hidden>
+        <div class="add-wait"><span class="dot"></span><b id="add-wait-text">等待完成登录…</b></div>
+        <div class="add-wait-tip" id="add-wait-tip">登录完成后会自动检测并添加。</div>
+        <div class="mm-code-box" id="mm-code-box" hidden>
+          <div class="mm-code-txt"><span>MiniMax 授权码</span><b id="mm-user-code">—</b></div>
+          <button class="btn small" id="btn-copy-code" type="button">复制授权码</button>
+        </div>
+        <div class="login-url" id="login-url"></div>
+        <div class="row-gap">
+          <button class="btn small" id="btn-copy-url">复制链接</button>
+          <button class="btn small" id="btn-reopen">重新打开</button>
+          <button class="btn small" id="btn-wait-sync" hidden>立即检测</button>
+        </div>
+      </div>
+      <div class="login-done" id="login-done" hidden>✓ 已添加，正在刷新列表…</div>
+      <div class="login-err" id="login-err" hidden></div>
+    </div>
+  </div>
+</div>
+
+<!-- 平台显示配置弹窗 -->
+<div class="modal-mask" id="modal-platforms" hidden>
+  <div class="modal">
+    <button class="modal-close" id="platforms-close">×</button>
+    <div class="modal-icon">🧩</div>
+    <h3>侧栏平台</h3>
+    <p class="modal-desc">勾选要在左侧栏显示的平台。</p>
+    <div class="pf-list" id="pf-list"></div>
+    <div class="modal-actions">
+      <button class="btn" id="pf-reset">恢复默认</button>
+      <button class="btn primary" id="pf-save">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 导入账号弹窗（本机 / Cockpit 账号列表） -->
+<div class="modal-mask" id="modal-import" hidden>
+  <div class="modal modal-io">
+    <button class="modal-close" id="import-close">×</button>
+    <div class="io-head">
+      <div class="io-ico import"><svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 11l4.5 4.5 4.5-4.5M5 19h14"/></svg></div>
+      <div><h3 id="import-title">导入账号</h3><div class="io-sub" id="import-sub"></div></div>
+    </div>
+    <div class="io-note" id="import-note"></div>
+    <div class="io-list" id="import-list"></div>
+    <div class="io-actions" id="import-actions" hidden>
+      <label class="io-check"><input type="checkbox" id="import-all"><span>全选</span></label>
+      <div class="io-btns">
+        <button class="btn" id="import-cancel">取消</button>
+        <button class="btn primary" id="import-confirm">导入选中</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- JSON 导入弹窗（独立页面） -->
+<div class="modal-mask" id="modal-json-import" hidden>
+  <div class="modal modal-io modal-json">
+    <button class="modal-close" id="jsonimport-close">×</button>
+    <div class="io-head">
+      <div class="io-ico import"><svg viewBox="0 0 24 24"><path d="M8 4h8l4 4v12H8z"/><path d="M16 4v4h4"/><path d="M11 13l-1.5 2.5L11 18"/><path d="M14 13l1.5 2.5L14 18"/></svg></div>
+      <div><h3 id="jsonimport-title">JSON 导入</h3><div class="io-sub" id="jsonimport-sub"></div></div>
+    </div>
+    <div class="json-drop" id="jsonimport-drop">
+      <div class="json-drop-ico"><svg viewBox="0 0 24 24"><path d="M12 16V5"/><path d="M7.5 9.5L12 5l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg></div>
+      <div class="json-drop-txt">
+        <b>上传 JSON 文件</b>
+        <span id="jsonimport-file-name">选择或拖入 .json 文件，自动读取并导入</span>
+      </div>
+      <label class="btn small io-file-btn" id="jsonimport-file-btn" for="jsonimport-file">选择文件</label>
+      <input type="file" id="jsonimport-file" class="io-file-input" accept=".json,application/json">
+    </div>
+    <div class="json-divider"><span>或输入 JSON 文本</span></div>
+    <div class="io-json io-json-page">
+      <textarea id="jsonimport-text" spellcheck="false" placeholder="在此输入账号 JSON，或拖入 .json 文件…"></textarea>
+      <div class="io-json-row">
+        <span class="login-err" id="jsonimport-err" hidden></span>
+        <div class="io-btns">
+          <button class="btn" id="jsonimport-cancel" type="button">取消</button>
+          <button class="btn primary" id="jsonimport-btn" type="button">导入</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 导出账号弹窗 -->
+<div class="modal-mask" id="modal-export" hidden>
+  <div class="modal modal-io">
+    <button class="modal-close" id="export-close">×</button>
+    <div class="io-head">
+      <div class="io-ico export"><svg viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 19h14"/></svg></div>
+      <div><h3 id="export-title">导出账号</h3><div class="io-sub" id="export-sub"></div></div>
+    </div>
+    <label class="io-mask" id="export-mask-wrap"><input type="checkbox" id="export-mask" checked><span>隐藏登录凭据（token / AK / SK 等）</span></label>
+    <pre class="io-pre" id="export-pre"></pre>
+    <div class="io-actions">
+      <span class="io-count" id="export-count"></span>
+      <div class="io-btns">
+        <button class="btn" id="export-copy">复制 JSON</button>
+        <button class="btn primary" id="export-save">保存到「下载」</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 平台设置弹窗（签到 / 自动刷新 / 会话同步 / 账号 / 应用路径） -->
+<div class="modal-mask" id="modal-pfsettings" hidden>
+  <div class="modal modal-ps">
+    <button class="modal-close" id="ps-close">×</button>
+    <div class="ps-head">
+      <span id="ps-logo"></span>
+      <div class="ps-head-txt">
+        <h3 id="ps-title">平台设置</h3>
+        <div class="ps-sub" id="ps-sub"></div>
+      </div>
+    </div>
+    <div class="ps-body" id="ps-body"></div>
+    <div class="modal-actions ps-foot">
+      <button class="btn" id="ps-done" type="button">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 重命名 / 标签弹窗 -->
+<div class="modal-mask" id="modal-rename" hidden>
+  <div class="modal modal-rename">
+    <button class="modal-close" id="rename-close">×</button>
+    <div class="rs-head">
+      <div class="q-avatar" id="rs-avatar">A</div>
+      <div>
+        <h3>重命名 / 标签</h3>
+        <div class="modal-desc rs-sub" id="rs-sub"></div>
+      </div>
+    </div>
+    <div class="rs-field">
+      <label class="form-label" for="rs-alias">显示名称</label>
+      <input id="rs-alias" type="text" maxlength="40" placeholder="留空则使用原账号名称" autocomplete="off">
+    </div>
+    <div class="rs-field">
+      <label class="form-label" for="rs-tag">标签（可选）</label>
+      <input id="rs-tag" type="text" maxlength="16" placeholder="例如：主号 / 备用 / 公司" autocomplete="off">
+    </div>
+    <p class="rs-note">只修改本工具里显示的名称和标签，不影响账号本身、签到与额度查询。</p>
+    <div class="login-err" id="rs-err" hidden></div>
+    <div class="modal-actions">
+      <button class="btn" id="rename-cancel" type="button">取消</button>
+      <button class="btn primary" id="rename-save" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 平台签到弹窗（每日签到） -->
+<div class="modal-mask" id="modal-checkin" hidden>
+  <div class="modal modal-ck">
+    <button class="modal-close" id="ck-close">×</button>
+    <div class="ck-head">
+      <span id="ck-head-logo"></span>
+      <div>
+        <h3 id="ck-title">每日签到</h3>
+        <div class="ck-head-sub" id="ck-sub"></div>
+      </div>
+    </div>
+    <div class="ck-toolbar">
+      <div class="ck-summary" id="mck-summary"></div>
+      <div class="ck-actions">
+        <button class="btn" id="ck-refresh" type="button"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></svg>刷新状态</button>
+        <button class="btn primary" id="ck-run-all" type="button"><svg viewBox="0 0 24 24"><path d="M20 12v8H4v-8M2 7h20v5H2zM12 22V7M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>一键签到</button>
+      </div>
+    </div>
+    <div class="ck-list" id="mck-list"></div>
+    <div class="ck-note" id="ck-note" hidden></div>
+    <div class="ck-sheet" id="ck-settings" hidden>
+      <div class="ck-sheet-head">
+        <div class="ck-sheet-title">
+          <span class="ck-sheet-ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l1.8-1.4-1.8-3.1-2.1.8a7 7 0 0 0-2-1.2L14.2 3h-4.4l-.6 2.9a7 7 0 0 0-2 1.2l-2.1-.8-1.8 3.1 1.8 1.4a7 7 0 0 0 0 2.4L3.3 14.6l1.8 3.1 2.1-.8a7 7 0 0 0 2 1.2l.6 2.9h4.4l.6-2.9a7 7 0 0 0 2-1.2l2.1.8 1.8-3.1-1.8-1.4c.06-.4.1-.8.1-1.2z"/></svg></span>
+          <div><h4>自动签到</h4><p>所有已接入平台共用此设置（也可在「平台设置 → 签到」中调整）：每天在时间段内为每个账号随机分散一个时刻，失败后按间隔自动重试。</p></div>
+        </div>
+        <div class="switch-wrap"><span class="switch-txt" id="sch-enabled-txt">已开启</span>
+          <label class="switch"><input type="checkbox" id="sch-enabled"><span></span></label>
+        </div>
+      </div>
+      <div class="ck-sheet-grid">
+        <div class="ck-field ck-field-time"><div class="form-label">签到时间段</div>
+          <div class="time-range time-select">
+            <select id="sch-start-h" aria-label="开始小时"></select><span class="tsep">:</span><select id="sch-start-m" aria-label="开始分钟"></select>
+            <span class="time-dash">至</span>
+            <select id="sch-end-h" aria-label="结束小时"></select><span class="tsep">:</span><select id="sch-end-m" aria-label="结束分钟"></select>
+          </div>
+        </div>
+        <div class="ck-field"><div class="form-label">失败重试</div>
+          <div class="ck-unit"><input type="number" id="sch-retries" min="0" max="10" step="1"><span>次</span></div>
+        </div>
+        <div class="ck-field"><div class="form-label">重试间隔</div>
+          <div class="ck-unit"><input type="number" id="sch-interval" min="1" max="240" step="1"><span>分钟</span></div>
+        </div>
+        <div class="ck-sheet-save">
+          <span class="login-err" id="sch-err" hidden></span>
+          <button class="btn primary" id="sch-save" type="button">保存设置</button>
+        </div>
+      </div>
+    </div>
+    <div class="ck-foot">
+      <button class="ck-gear" id="ck-gear" type="button" title="自动签到设置" aria-expanded="false"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l1.8-1.4-1.8-3.1-2.1.8a7 7 0 0 0-2-1.2L14.2 3h-4.4l-.6 2.9a7 7 0 0 0-2 1.2l-2.1-.8-1.8 3.1 1.8 1.4a7 7 0 0 0 0 2.4L3.3 14.6l1.8 3.1 2.1-.8a7 7 0 0 0 2 1.2l.6 2.9h4.4l.6-2.9a7 7 0 0 0 2-1.2l2.1.8 1.8-3.1-1.8-1.4c.06-.4.1-.8.1-1.2z"/></svg><span>自动签到设置</span></button>
+      <span class="ck-foot-note" id="ck-foot-note"></span>
+      <button class="btn" id="ck-foot-close" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 账号签到历史弹窗 -->
+<div class="modal-mask" id="modal-chistory" hidden>
+  <div class="modal modal-ck modal-ckh">
+    <button class="modal-close" id="ckh-close">×</button>
+    <div class="ckh-head" id="ckh-head"></div>
+    <div class="ckh-today" id="ckh-today"></div>
+    <div class="ckh-hist-head"><h4>签到历史</h4><span id="ckh-hist-count"></span></div>
+    <div class="ckh-list" id="ckh-list"></div>
+  </div>
+</div>
+
+<!-- 额度明细弹窗 -->
+<div class="modal-mask" id="modal-credits" hidden>
+  <div class="modal modal-credits">
+    <button class="modal-close" id="credits-close">×</button>
+    <button class="btn small cm-refresh" id="cm-refresh" type="button" title="刷新该账号额度">刷新</button>
+    <div class="cm-head">
+      <div class="cm-acct">
+        <div class="q-avatar" id="cm-avatar"></div>
+        <div class="cm-id">
+          <div class="q-name-line"><h3 id="cm-name"></h3><span id="cm-plan"></span></div>
+          <div class="cm-sub" id="cm-sub"></div>
+        </div>
+      </div>
+      <div class="cm-total"><span>剩余额度</span><div class="cm-total-line"><strong id="cm-total"></strong><em id="cm-cap"></em></div></div>
+    </div>
+    <div class="cm-meta" id="cm-meta"></div>
+    <div class="cm-body" id="cm-body"></div>
+  </div>
+</div>
+
+<!-- 日志弹窗 -->
+<div class="modal-mask" id="modal-logs" hidden>
+  <div class="modal modal-logs">
+    <button class="modal-close" id="logs-close" type="button" aria-label="关闭">×</button>
+    <div class="logs-head">
+      <div class="logs-title">
+        <span class="logs-ico"><svg viewBox="0 0 24 24"><path d="M6 4h12a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg></span>
+        <div><h3>日志</h3><div class="logs-sub" id="logs-sub">签到记录与运行日志</div></div>
+      </div>
+      <div class="logs-acts">
+        <button class="btn small" id="logs-refresh" type="button">刷新</button>
+        <button class="btn small" id="logs-copy" type="button">复制</button>
+        <button class="btn primary small" id="logs-done" type="button">完成</button>
+      </div>
+    </div>
+    <div class="logs-tabs" role="tablist" aria-label="日志类型">
+      <button class="logs-tab on" type="button" role="tab" data-logs-tab="checkin" aria-selected="true">签到记录 <b id="logs-ck-count">0</b></button>
+      <button class="logs-tab" type="button" role="tab" data-logs-tab="runtime" aria-selected="false">运行日志</button>
+    </div>
+    <div class="logs-panel" id="logs-ck-panel">
+      <div class="logs-stats" id="logs-stats"></div>
+      <div class="logs-filters">
+        <label class="logs-search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input id="logs-search" type="search" placeholder="搜索账号、消息、日期…" autocomplete="off"></label>
+        <select id="logs-platform" aria-label="按平台筛选"><option value="">全部平台</option></select>
+        <select id="logs-status" aria-label="按状态筛选">
+          <option value="">全部状态</option>
+          <option value="success">成功</option>
+          <option value="already_checked">已签到</option>
+          <option value="failed">失败</option>
+          <option value="invalid">登录失效</option>
+          <option value="inactive">不可签到</option>
+        </select>
+        <select id="logs-action" aria-label="按方式筛选">
+          <option value="">全部方式</option>
+          <option value="auto">自动签到</option>
+          <option value="manual">手动签到</option>
+        </select>
+      </div>
+      <div class="logs-list" id="logs-list"></div>
+      <div class="logs-more-wrap"><button class="btn small" id="logs-more" type="button" hidden>加载更多</button></div>
+    </div>
+    <div class="logs-panel" id="logs-rt-panel" hidden>
+      <div class="logs-rt-bar">
+        <span class="logs-rt-path" id="logs-rt-meta">data/app-backend.log</span>
+        <input id="logs-rt-search" type="search" placeholder="筛选运行日志…" autocomplete="off">
+      </div>
+      <pre class="logs-rt" id="logs-rt"></pre>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+
+<!-- 账号互转弹窗 -->
+<div class="modal-mask" id="modal-account-sync" hidden>
+  <div class="modal modal-sync">
+    <button class="modal-close" id="sync-close">×</button>
+    <div class="sync-head">
+      <div class="sync-ico"><svg viewBox="0 0 24 24"><path d="M4 8h14M14 4l4 4-4 4M20 16H6M10 12l-4 4 4 4"/></svg></div>
+      <div>
+        <h3>账号互转</h3>
+        <div class="modal-desc" id="sync-sub">在 WorkBuddy 国内版与 WorkBuddy Code 国内版之间同步账号</div>
+      </div>
+    </div>
+    <div class="sync-dirs" id="sync-dirs" role="tablist" aria-label="选择同步方向"></div>
+    <div class="sync-dir" id="sync-dir"></div>
+    <div class="sync-msg">将同步来源中的全部账号，并更新目标列表中已有的同一账号。</div>
+    <div class="sync-preview" id="sync-preview"></div>
+    <label class="sync-opt"><input type="checkbox" id="sync-with-quota" checked><span>同步后立即刷新目标平台额度</span></label>
+    <div class="login-err" id="sync-err" hidden></div>
+    <div class="modal-actions">
+      <button class="btn" id="sync-cancel" type="button">取消</button>
+      <button class="btn primary" id="sync-confirm" type="button">确认同步</button>
+    </div>
+  </div>
+</div>
+
+<!-- 会话详情弹窗 -->
+<div class="modal-mask" id="modal-session-detail" hidden>
+  <div class="modal modal-sdet">
+    <button class="modal-close" id="sdet-close">×</button>
+    <div class="sdet-head">
+      <span id="sdet-logo"></span>
+      <div>
+        <h3 id="sdet-title">会话详情</h3>
+        <div class="modal-desc" id="sdet-sub"></div>
+      </div>
+    </div>
+    <div class="sdet-body" id="sdet-body"></div>
+    <div class="modal-actions">
+      <button class="btn" id="sdet-copy" type="button">复制会话 ID</button>
+      <button class="btn" id="sdet-dir" type="button">打开目录</button>
+      <button class="btn primary" id="sdet-file" type="button">打开会话文件</button>
+    </div>
+  </div>
+</div>
+
+<!-- 更换工作区目录弹窗 -->
+<div class="modal-mask" id="modal-session-rebind" hidden>
+  <div class="modal modal-rebind">
+    <button class="modal-close" id="rebind-close">×</button>
+    <div class="sync-head">
+      <div class="sync-ico folder"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M8 14h8M12 10v8"/></svg></div>
+      <div>
+        <h3>更换工作区目录</h3>
+        <div class="modal-desc">将重绑所选平台中此目录的所有本地会话。应用前请退出对应的客户端。</div>
+      </div>
+    </div>
+    <div class="rebind-info" id="rebind-info"></div>
+    <div class="rs-field">
+      <label class="form-label" for="rebind-new">新的工作目录</label>
+      <div class="rebind-row">
+        <input id="rebind-new" type="text" placeholder="/Users/…/新的工作目录" autocomplete="off" spellcheck="false">
+        <button class="btn" id="rebind-pick" type="button"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>选择…</button>
+      </div>
+    </div>
+    <p class="rs-note">重绑会更新会话的工作目录记录，并把对应的会话文件移动到新目录下；操作前会自动备份数据库。请确认新目录已存在且客户端已退出。</p>
+    <div class="login-err" id="rebind-err" hidden></div>
+    <div class="modal-actions">
+      <button class="btn" id="rebind-cancel" type="button">取消</button>
+      <button class="btn primary" id="rebind-confirm" type="button">确认更换</button>
+    </div>
+  </div>
+</div>
+
+<!-- 删除会话确认弹窗 -->
+<div class="modal-mask" id="modal-session-delete" hidden>
+  <div class="modal modal-del">
+    <button class="modal-close" id="sdel-close">×</button>
+    <div class="sync-head">
+      <div class="sync-ico danger"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6"/></svg></div>
+      <div>
+        <h3 id="sdel-title">删除会话</h3>
+        <div class="modal-desc" id="sdel-desc"></div>
+      </div>
+    </div>
+    <div class="sdel-info" id="sdel-info"></div>
+    <p class="rs-note" id="sdel-note">删除前会自动备份会话数据库，并把会话消息文件移入备份区（可恢复）；不会删除你的工作目录源码。请先退出对应的客户端再确认删除，避免客户端重新写入或锁定数据库。</p>
+    <div class="login-err" id="sdel-err" hidden></div>
+    <div class="modal-actions">
+      <button class="btn" id="sdel-cancel" type="button">取消</button>
+      <button class="btn btn-danger" id="sdel-confirm" type="button">确认删除</button>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
