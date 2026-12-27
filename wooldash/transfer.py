@@ -1,0 +1,1419 @@
+"""账号导入 / 导出：支持从本机 Cockpit Tools 直接导入（解密其本地账号文件）与 JSON 互导。
+
+设计要点（对齐 cockpit-tools 的导入导出体验）：
+- 只读 `~/.cockpit_tools/`，绝不修改 Cockpit 的文件。
+- 从 Cockpit 导入 TRAE 账号时，用本机 `secure-account-storage.key` 解开
+  AES-256-GCM 信封，拿到 access_token / refresh_token / 设备信息。
+- 去重：按平台 + uid（JWT 里的用户 id）归并；同账号出现多条时，按「登录态有效性」
+  打分取最有效的一条（令牌未过期 > 有刷新令牌 > 访问令牌到期时间更晚 > 刷新令牌到期更晚 > 最近使用）。
+- 本地已有同 uid 账号时：如果导入的登录态更有效（或本地已失效），更新登录态；
+  否则保留本地原有的更有效登录态，不重复建卡。
+"""
+from __future__ import annotations
+
+import base64
+import glob
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from datetime import datetime
+
+from . import accounts, aesgcm, trae
+
+COCKPIT_DIR = os.path.expanduser("~/.cockpit_tools")
+TRAE_DIR = os.path.join(COCKPIT_DIR, "trae_accounts")
+KEY_FILE = os.path.join(COCKPIT_DIR, "secure-account-storage.key")
+EXPORT_DIR = os.path.expanduser("~/Downloads/TokenDeck 导出")
+SECRET_FIELDS = ("access_token", "refresh_token", "device_key", "access_key", "secret_key", "security_token", "login_context")
+_CACHE: dict[str, tuple] = {}
+
+
+# ---------------- 基础工具 ----------------
+
+def _jwt_claims(token: str | None) -> dict:
+    if not token or token.count(".") != 2:
+        return {}
+    try:
+        seg = token.split(".")[1]
+        seg += "=" * (-len(seg) % 4)
+        data = json.loads(base64.urlsafe_b64decode(seg))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _jwt_exp(token: str | None) -> int:
+    try:
+        return int(_jwt_claims(token).get("exp") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _read_key() -> str | None:
+    try:
+        with open(KEY_FILE, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _normalize_ms(value) -> int:
+    """统一成秒级时间戳（cockpit 里有的字段是毫秒）。"""
+    try:
+        v = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if v > 10 ** 12:
+        return v // 1000
+    return v
+
+
+def _effective_score(c: dict, now: int):
+    """登录态有效性评分：令牌未过期 > 可刷新 > 访问令牌到期更晚 > 刷新令牌到期更晚 > 最近使用。"""
+    live = 1 if (c.get("access_token") and (c.get("expires_at") or 0) > now) else 0
+    refreshable = 1 if c.get("refresh_token") else 0
+    return (live, refreshable, int(c.get("expires_at") or 0), int(c.get("refresh_expires_at") or 0),
+            int(c.get("last_used") or 0))
+
+
+def _parse_cockpit_file(path: str, key_b64: str) -> dict | None:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            envelope = json.load(fh)
+        payload = json.loads(aesgcm.decrypt_cockpit_envelope(envelope, key_b64))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("trae_auth_raw") or {}
+    ex = ((raw.get("exchangeResponse") or {}).get("Result")) or {}
+    di = raw.get("deviceInfo") or {}
+    dkp = raw.get("deviceKeyPair") or {}
+    access = str(payload.get("access_token") or raw.get("accessToken") or raw.get("token") or "")
+    refresh = str(payload.get("refresh_token") or raw.get("refreshToken") or ex.get("RefreshToken") or "")
+    if not access and not refresh:
+        return None
+    uid = str(payload.get("user_id") or raw.get("userId") or _jwt_claims(access).get("data", {}).get("id") or "")
+    if not uid:
+        return None
+    email = str(payload.get("email") or "")
+    if email.lower() in ("unknown", "none", "null"):
+        email = ""
+    nickname = str(payload.get("nickname") or (raw.get("account") or {}).get("username") or email or uid)
+    expires = int(payload.get("expires_at") or 0) or _normalize_ms(raw.get("expiresAt")) or _jwt_exp(access)
+    refresh_exp = int(_normalize_ms(ex.get("RefreshExpireAt") or raw.get("refreshExpiredAt")) or 0)
+    return {
+        "cockpit_id": str(payload.get("id") or os.path.splitext(os.path.basename(path))[0]),
+        "source_file": path,
+        "uid": uid,
+        "name": nickname,
+        "email": email,
+        "plan": str(payload.get("plan_type") or ""),
+        "access_token": access,
+        "refresh_token": refresh or None,
+        "device_id": str(di.get("DeviceID") or ""),
+        "machine_id": str(di.get("MachineID") or ""),
+        "device_key": str(dkp.get("privateKeyPEM") or ""),
+        "expires_at": int(expires or 0),
+        "refresh_expires_at": int(refresh_exp or 0),
+        "last_used": int(payload.get("last_used") or 0),
+        "created_at": int(payload.get("created_at") or 0),
+    }
+
+
+def read_cockpit_trae_accounts(force: bool = False) -> list[dict]:
+    key = _read_key()
+    if not key or not os.path.isdir(TRAE_DIR):
+        return []
+    out: list[dict] = []
+    for path in sorted(glob.glob(os.path.join(TRAE_DIR, "*.json"))):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        stamp = (st.st_mtime_ns, st.st_size, key)
+        hit = _CACHE.get(path)
+        if not force and hit and hit[0] == stamp:
+            item = hit[1]
+        else:
+            item = _parse_cockpit_file(path, key)
+            _CACHE[path] = (stamp, item)
+        if item:
+            out.append(item)
+    return out
+
+
+def _public_view(c: dict, existing: dict | None, now: int) -> dict:
+    exp = int(c.get("expires_at") or 0)
+    rexp = int(c.get("refresh_expires_at") or 0)
+    return {
+        "cockpit_id": c["cockpit_id"],
+        "uid": c["uid"],
+        "name": c["name"],
+        "email": c["email"],
+        "plan": c["plan"],
+        "expires_at": exp,
+        "access_expired": bool(exp and exp <= now),
+        "refresh_expires_at": rexp,
+        "has_refresh": bool(c.get("refresh_token")),
+        "last_used": c.get("last_used") or 0,
+        "exists": bool(existing),
+        "existing_name": existing.get("name") if existing else None,
+        "existing_invalid": bool(existing and existing.get("status") == "invalid"),
+    }
+
+
+def list_importable(conn: sqlite3.Connection, platform: str = "trae_cn", source: str = "local") -> dict:
+    """列出可导入的账号（不含任何密钥）。默认只读官方客户端本地登录；source=cockpit 时才列 Cockpit 账号。"""
+    now = int(time.time())
+    is_cockpit_source = source == "cockpit"
+    info = {"platform": platform, "source": "cockpit" if is_cockpit_source else "local",
+            "supported": platform == trae.PLATFORM,
+            "dir": TRAE_DIR if is_cockpit_source else (trae.local_storage_dir() if platform == trae.PLATFORM else ""),
+            "key_found": bool(_read_key()) if is_cockpit_source else False,
+            "items": [], "total": 0, "deduped": 0}
+    if platform != trae.PLATFORM:
+        return _list_importable_direct(conn, platform, info)
+    if not is_cockpit_source:
+        raw = trae.read_local_accounts(force=True)
+        info["dir"] = trae.local_storage_dir()
+        info["key_found"] = bool(raw)
+    else:
+        raw = read_cockpit_trae_accounts()
+    info["total"] = len(raw)
+    groups: dict[str, list[dict]] = {}
+    for c in raw:
+        groups.setdefault(c["uid"], []).append(c)
+    picked = [max(v, key=lambda x: _effective_score(x, now)) for v in groups.values()]
+    info["deduped"] = len(raw) - len(picked)
+    picked.sort(key=lambda x: (-_effective_score(x, now)[0], -(x.get("expires_at") or 0)))
+    for c in picked:
+        info["items"].append(_public_view(c, accounts.get_by_uid(conn, platform, c["uid"]), now))
+    return info
+
+
+def _acct_score(a: dict, now: int):
+    exp = int(a.get("expires_at") or 0)
+    live = 1 if (a.get("access_token") and (not exp or exp > now)) else 0
+    refreshable = 1 if a.get("refresh_token") else 0
+    return (live, refreshable, 1 if a.get("access_token") else 0, exp,
+            int(a.get("refresh_expires_at") or 0))
+
+
+def _direct_accounts(platform: str, force: bool = True, source: str = "local") -> list[dict]:
+    """读取 WorkBuddy / WorkBuddy Code / MiniMax Code / 华为云码道的候选导入账号。
+
+    WorkBuddy 系与华为云码道默认只读官方客户端本地登录；source="cockpit" 时仅 WorkBuddy / MiniMax
+    按需读取 Cockpit 文件供一次性导入。
+    """
+    from . import huaweiyundao as hyd_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    if platform == hyd_mod.PLATFORM:
+        if source != "local":
+            return []
+        try:
+            acc = hyd_mod.read_local_account()
+        except Exception:
+            acc = None
+        return [acc] if acc else []
+    if platform == xhx_mod.PLATFORM:
+        if source != "local":
+            return []
+        return xhx_mod.read_local_accounts(force=force)
+    if platform == mm_mod.PLATFORM:
+        if source == "cockpit":
+            return mm_mod.read_cockpit_accounts(force=force)
+        return mm_mod.read_local_accounts(force=force)
+    if platform in wb_mod.SUPPORTED:
+        if source == "cockpit":
+            return wb_mod.read_cockpit_accounts(platform, force=force)
+        return wb_mod.read_local_accounts(platform, force=force)
+    return []
+
+
+def _direct_dir(platform: str, source: str = "local") -> str:
+    from . import huaweiyundao as hyd_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    if platform == hyd_mod.PLATFORM:
+        return os.path.dirname(hyd_mod._state_db_path()) if source == "local" else ""
+    if platform == xhx_mod.PLATFORM:
+        return xhx_mod.local_auth_dir() if source == "local" else ""
+    if platform == mm_mod.PLATFORM:
+        return os.path.join(COCKPIT_DIR, mm_mod.ACCOUNT_DIR) if source == "cockpit" else mm_mod.local_auth_dir()
+    if platform in wb_mod.SUPPORTED:
+        if source == "cockpit":
+            return os.path.join(COCKPIT_DIR, wb_mod.PLATFORM_DIRS.get(platform, ""))
+        return wb_mod.SHARED_AUTH_DIR
+    return ""
+
+
+def _list_importable_direct(conn: sqlite3.Connection, platform: str, info: dict) -> dict:
+    from . import huaweiyundao as hyd_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod, store
+    if not (platform == mm_mod.PLATFORM or platform in wb_mod.SUPPORTED or platform == hyd_mod.PLATFORM
+            or platform == xhx_mod.PLATFORM):
+        return info
+    now = int(time.time())
+    source = info.get("source") or "local"
+    info["source"] = source
+    info["supported"] = (source == "cockpit" and platform in (mm_mod.PLATFORM, *wb_mod.SUPPORTED)) \
+        or platform in wb_mod.SUPPORTED \
+        or platform == mm_mod.PLATFORM \
+        or (platform in (hyd_mod.PLATFORM, xhx_mod.PLATFORM) and source == "local")
+    if not info["supported"]:
+        info["dir"] = ""
+        info["key_found"] = False
+        info["unsupported_reason"] = "official_local_reader_not_supported"
+        return info
+    info["dir"] = _direct_dir(platform, source)
+    if platform == hyd_mod.PLATFORM:
+        info["dir"] = os.path.dirname(hyd_mod._state_db_path())
+    elif platform == xhx_mod.PLATFORM:
+        info["dir"] = xhx_mod.local_auth_dir()
+    if source == "local" and platform in wb_mod.SUPPORTED:
+        dirs = []
+        for auth_path in wb_mod._local_auth_paths(platform):
+            parent = os.path.dirname(auth_path)
+            if parent and os.path.isdir(parent) and parent not in dirs:
+                dirs.append(parent)
+        if dirs:
+            info["dirs"] = dirs
+            info["dir"] = "；".join(dirs)
+    raw = _direct_accounts(platform, force=True, source=source)
+    info["key_found"] = (bool(_read_key()) or bool(raw)) if source == "cockpit" else bool(raw)
+    info["total"] = len(raw)
+    groups: dict[str, list[dict]] = {}
+    for a in raw:
+        key = str(a.get("uid") or a.get("id") or "")
+        if platform == xhx_mod.PLATFORM:
+            key = xhx_mod.subject_of(a) or key
+        if key:
+            groups.setdefault(key, []).append(a)
+    picked = [max(v, key=lambda x: _acct_score(x, now)) for v in groups.values()]
+    info["deduped"] = len(raw) - len(picked)
+    try:
+        existing = {r["account_id"]: r for r in (store.load_accounts(conn).get(platform) or [])}
+    except Exception:
+        existing = {}
+    live_by_uid = {}
+    if platform in wb_mod.SUPPORTED:
+        try:
+            for a in wb_mod.read_accounts(platform, force=True):
+                uid = str(a.get("uid") or "")
+                if uid:
+                    live_by_uid[uid] = a
+        except Exception:
+            live_by_uid = {}
+    elif platform == mm_mod.PLATFORM:
+        try:
+            for a in mm_mod.read_accounts(force=True):
+                uid = str(a.get("uid") or "")
+                if uid:
+                    live_by_uid[uid] = a
+                for k in (a.get("id"), a.get("account_id"), a.get("dedupe_key")):
+                    if k and str(k) not in live_by_uid:
+                        live_by_uid[str(k)] = a
+        except Exception:
+            live_by_uid = {}
+    elif platform == xhx_mod.PLATFORM:
+        try:
+            for a in xhx_mod.read_accounts(force=True):
+                uid = str(a.get("uid") or "")
+                keys = [str(a.get("id") or ""), str(a.get("account_id") or ""),
+                        uid, str(a.get("dedupe_key") or ""), str(a.get("subject") or "")]
+                sub = xhx_mod.subject_of(a)
+                if sub:
+                    keys.append(sub)
+                for k in keys:
+                    if k and k not in live_by_uid:
+                        live_by_uid[k] = a
+        except Exception:
+            live_by_uid = {}
+    for a in picked:
+        aid = str(a.get("id") or a.get("uid") or "")
+        exp = int(a.get("expires_at") or 0)
+        uid = str(a.get("uid") or "")
+        ex = existing.get(aid) or live_by_uid.get(uid)
+        if platform == xhx_mod.PLATFORM and ex:
+            subj = xhx_mod.subject_of(a)
+            cand_name = str(a.get("name") or "")
+            if not cand_name or cand_name in {uid, aid, subj}:
+                try:
+                    ex_name = ex.get("name") or ""
+                except Exception:
+                    ex_name = ""
+                if ex_name:
+                    a = {**a, "name": ex_name}
+        ex_state = "invalid" if ex and ((ex.get("quota") or {}).get("status") == "invalid") else ""
+        info["items"].append({
+            "cockpit_id": aid, "uid": uid,
+            "name": a.get("name") or aid, "email": a.get("email") or "",
+            "plan": "", "expires_at": exp,
+            "access_expired": bool(exp and exp <= now),
+            "refresh_expires_at": int(a.get("refresh_expires_at") or 0),
+            "has_refresh": bool(a.get("refresh_token")), "last_used": 0,
+            "exists": bool(ex), "existing_name": ex.get("name") if ex else None,
+            "existing_invalid": ex_state == "invalid",
+        })
+    return info
+
+
+# ---------------- 合并 / 导入 ----------------
+
+def _merge_one(conn: sqlite3.Connection, c: dict, now: int, source: str) -> dict:
+    """把一条候选账号并入托管库：不存在则新增；已存在则比较登录态有效性后决定更新还是保留。"""
+    uid = c["uid"]
+    existing = accounts.get_by_uid(conn, trae.PLATFORM, uid)
+    payload = {
+        "platform": trae.PLATFORM, "uid": uid, "name": c.get("name") or uid, "email": c.get("email") or "",
+        "access_token": c.get("access_token"), "refresh_token": c.get("refresh_token"),
+        "device_id": c.get("device_id") or "", "machine_id": c.get("machine_id") or "",
+        "device_key": c.get("device_key") or "",
+        "extra": {"source": source,
+                  "cockpit_id": (c.get("cockpit_id") if str(source).startswith("cockpit") else None),
+                  "api_host": "https://api.trae.cn", "plan_type": c.get("plan") or ""},
+    }
+    if existing:
+        # JSON 导入可能只带 access token：保留旧 refresh/设备信息，避免覆盖后无法续期。
+        for key in ("refresh_token", "device_id", "machine_id", "device_key"):
+            if not payload.get(key) and existing.get(key):
+                payload[key] = existing.get(key)
+    if not existing:
+        acc = accounts.upsert_account(conn, payload)
+        return {"id": acc["id"], "uid": uid, "name": acc["name"], "action": "imported"}
+    ex_token = existing.get("access_token") or ""
+    ex_exp = _jwt_exp(ex_token)
+    ex_score = (1 if ex_exp > now else 0, 1 if existing.get("refresh_token") else 0, ex_exp, 0, 0)
+    in_score = _effective_score(c, now)
+    # 本地已失效 / 本地没有完整登录态 / 导入的登录态明显更有效 → 用导入的覆盖登录态
+    better = (existing.get("status") == "invalid" or not ex_token
+              or in_score[:3] > ex_score[:3])
+    if better:
+        acc = accounts.upsert_account(conn, payload)
+        return {"id": acc["id"], "uid": uid, "name": acc["name"], "action": "updated"}
+    return {"id": existing["id"], "uid": uid, "name": existing.get("name"), "action": "kept"}
+
+
+def _refresh_after_import(conn: sqlite3.Connection, ids: list[str]) -> dict:
+    """导入后用真实接口刷新一次积分与今日签到状态；失败不影响导入结果。"""
+    out = {}
+    today = datetime.now().date().isoformat()
+    for acc_id in ids:
+        acc = accounts.get_account(conn, acc_id)
+        if not acc or not acc.get("access_token"):
+            continue
+        try:
+            detail = trae.refresh_account_credits(conn, acc_id, acc)
+            fields = {}
+            if detail.get("plan"):
+                try:
+                    extra = json.loads(acc.get("extra") or "{}")
+                except (TypeError, ValueError):
+                    extra = {}
+                extra["plan_type"] = detail.get("plan")
+                fields["extra"] = json.dumps(extra, ensure_ascii=False)
+            if detail.get("checked_in"):
+                accounts.mark_checked_in(conn, acc_id, today)
+            elif fields or acc.get("status") == "invalid":
+                fields.update({"status": "ok", "last_error": None})
+            if fields:
+                accounts.update_account(conn, acc_id, **fields)
+            out[acc_id] = {"ok": True, "total": detail.get("total")}
+        except Exception as exc:  # 登录态可能已失效，保留导入结果并记录
+            msg = str(exc)[:200]
+            from . import cockpit as cockpit_mod
+            bad = isinstance(exc, trae.TraeAuthError) or cockpit_mod.is_auth_error(msg)
+            try:
+                if bad:
+                    accounts.update_account(conn, acc_id, status="invalid", last_error=msg)
+                else:
+                    accounts.update_account(conn, acc_id, last_error=msg)
+            except Exception:
+                pass
+            out[acc_id] = {"ok": False, "auth": bad, "error": msg}
+    try:
+        from . import report
+        report.sync_platform(conn, trae.PLATFORM)
+    except Exception:
+        pass
+    return out
+
+
+def _refresh_summary(refresh: dict) -> dict:
+    """把导入后的刷新结果分成成功 / 需重新登录 / 其它失败，避免把网络错误算成登录失效。"""
+    q_ok = sum(1 for v in refresh.values() if v.get("ok"))
+    q_invalid = sum(1 for v in refresh.values() if not v.get("ok") and v.get("auth"))
+    q_failed = len(refresh) - q_ok - q_invalid
+    return {"refreshed": bool(refresh), "accounts": len(refresh),
+            "available": q_ok, "invalid": q_invalid, "failed": q_failed}
+
+
+def _refresh_direct_after_import(conn: sqlite3.Connection, platform: str) -> dict:
+    """WorkBuddy / MiniMax 账号落库后立即刷新额度与登录状态；刷新失败不回滚导入结果。"""
+    from . import huaweiyundao as hyd_mod, mm as mm_mod, report, store, wb as wb_mod, xiaohuanxiong as xhx_mod
+    summary = {"refreshed": False, "accounts": 0, "available": 0, "invalid": 0, "failed": 0, "unknown": 0}
+    try:
+        if platform in wb_mod.SUPPORTED:
+            wb_mod.clear_cache(platform)
+        elif platform == mm_mod.PLATFORM:
+            mm_mod.clear_cache()
+        elif platform == hyd_mod.PLATFORM:
+            hyd_mod.clear_cache()
+        elif platform == xhx_mod.PLATFORM:
+            xhx_mod.clear_cache()
+        # mm 的签到状态由 sync_platform 内部刷新；华为/小浣熊在下面显式补一次，避免重复请求。
+        info = report.sync_platform(conn, platform, with_quota=True, refresh_quota=True,
+                                    refresh_status=(platform == mm_mod.PLATFORM))
+        summary["accounts"] = int(info.get("accounts") or 0)
+        # 额度接口已能验证 token；再补一次只读签到/活跃状态，并复用统一的失效状态落库逻辑。
+        if platform in wb_mod.SUPPORTED:
+            try:
+                sts = wb_mod.refresh_status(platform)
+                wb_mod.persist_status(conn, platform, sts.get("items") or {},
+                                      datetime.now().date().isoformat())
+            except Exception:
+                pass
+        elif platform == hyd_mod.PLATFORM:
+            try:
+                sts = hyd_mod.refresh_status(platform)
+                hyd_mod.persist_status(conn, sts.get("items") or {},
+                                       datetime.now().date().isoformat())
+            except Exception:
+                pass
+        elif platform == xhx_mod.PLATFORM:
+            try:
+                sts = xhx_mod.refresh_status(platform)
+                xhx_mod.persist_status(conn, sts.get("items") or {},
+                                       datetime.now().date().isoformat())
+            except Exception:
+                pass
+        # 状态刷新后再汇总，确保额度正常但签到接口鉴权失败的账号也计入失效。
+        rows = store.load_accounts(conn).get(platform) or []
+        for row in rows:
+            q = row.get("quota") or {}
+            st = str(q.get("status") or "").lower()
+            if st in ("invalid", "reauth", "reauth_required"):
+                summary["invalid"] += 1
+            elif st in ("error", "failed"):
+                summary["failed"] += 1
+            elif st in ("available", "ok", "success") or q.get("remaining") is not None:
+                summary["available"] += 1
+            else:
+                summary["unknown"] += 1
+        summary["refreshed"] = True
+    except Exception as exc:
+        summary["error"] = str(exc)[:200]
+    return summary
+
+
+def import_from_cockpit(conn: sqlite3.Connection, platform: str = "trae_cn", ids: list[str] | None = None,
+                        source: str = "local") -> dict:
+    if platform != trae.PLATFORM:
+        return _import_direct(conn, platform, ids, source=source)
+    now = int(time.time())
+    if source == "cockpit":
+        raw = read_cockpit_trae_accounts(force=True)
+    else:
+        raw = trae.read_local_accounts(force=True)
+    if ids:
+        wanted = set(str(i) for i in ids)
+        raw = [c for c in raw if c["cockpit_id"] in wanted or c["uid"] in wanted]
+    if not raw:
+        return {"ok": False, "error": "本机没有可导入的 TRAE 账号（未安装或尚未登录）"}
+    # 同一账号在 Cockpit 里可能存了多条：按 uid 归并，只取最有效的一条
+    groups: dict[str, list[dict]] = {}
+    for c in raw:
+        groups.setdefault(c["uid"], []).append(c)
+    picked = [max(v, key=lambda x: _effective_score(x, now)) for v in groups.values()]
+    deduped = len(raw) - len(picked)
+    results = []
+    touched: list[str] = []
+    for c in picked:
+        r = _merge_one(conn, c, now, "cockpit" if source == "cockpit" else "local")
+        results.append(r)
+        if r["action"] in ("imported", "updated"):
+            touched.append(r["id"])
+    refresh = _refresh_after_import(conn, touched) if touched else {}
+    for r in results:
+        r["refresh"] = refresh.get(r["id"])
+    count = lambda a: sum(1 for r in results if r["action"] == a)  # noqa: E731
+    quota_summary = _refresh_summary(refresh)
+    return {"ok": True, "platform": platform, "imported": count("imported"), "updated": count("updated"),
+            "kept": count("kept"), "deduped": deduped, "results": results,
+            "quota_summary": quota_summary}
+
+
+def _direct_cockpit_import(conn: sqlite3.Connection, platform: str, raw: list[dict], ids: list[str] | None,
+                           now: int) -> dict | None:
+    """把用户明确选择的 Cockpit 账号复制到本工具自己的账号库。"""
+    from . import mm as mm_mod, report, store, wb as wb_mod
+    is_wb = platform in wb_mod.SUPPORTED
+    picked = raw
+    if ids:
+        wanted = set(str(i) for i in ids)
+        picked = [a for a in raw if str(a.get("id")) in wanted or str(a.get("uid")) in wanted
+                  or f"{platform}_local_{a.get('uid')}" in wanted]
+    if not picked:
+        return {"ok": False, "error": "没有找到选中的 Cockpit 账号"}
+
+    existing_rows = store.imported_accounts(conn, platform)
+    by_key: dict[str, dict] = {}
+    for r in existing_rows:
+        for k in (str(r.get("dedupe_key") or ""), str(r.get("account_id") or ""), str(r.get("uid") or "")):
+            if k:
+                by_key[k] = r
+
+    # 合并视图里可能还有官方客户端本地账号、OAuth 账号、互转副本；用于稳定账号 ID 和避免覆盖更新的授权。
+    live_by_key: dict[str, dict] = {}
+    try:
+        live_accounts = wb_mod.read_accounts(platform, force=True) if is_wb else mm_mod.read_accounts(force=True)
+        for a in live_accounts:
+            for k in (str(a.get("uid") or ""), str(a.get("id") or ""), str(a.get("dedupe_key") or "")):
+                if k:
+                    live_by_key.setdefault(k, a)
+    except Exception:
+        live_by_key = {}
+
+    results = []
+    for a in picked:
+        uid = str(a.get("uid") or "")
+        aid = str(a.get("id") or uid)
+        token = str(a.get("access_token") or "")
+        refresh_tok = str(a.get("refresh_token") or "")
+        if not uid and not aid:
+            continue
+        if not token and not refresh_tok:
+            continue
+
+        dedupe_key = uid or aid
+        prev = by_key.get(dedupe_key) or by_key.get(aid) or by_key.get(uid)
+        cur = live_by_key.get(dedupe_key) or live_by_key.get(uid) or live_by_key.get(aid)
+        account_id = str((prev or {}).get("account_id") or (cur or {}).get("id") or aid)
+        nm = a.get("name") or (prev or {}).get("name") or (cur or {}).get("name") or uid or aid
+
+        prev_extra = {}
+        if prev and isinstance(prev.get("extra"), dict):
+            prev_extra = dict(prev.get("extra") or {})
+        old_access = str((prev or {}).get("access_token") or "")
+        old_refresh = str((prev or {}).get("refresh_token") or "")
+        old_exp = int((prev or {}).get("expires_at") or 0)
+        old_rexp = int((prev or {}).get("refresh_expires_at") or 0)
+        new_exp = int(a.get("expires_at") or 0)
+        new_rexp = int(a.get("refresh_expires_at") or 0)
+        cur_src = str((cur or {}).get("source") or "")
+        cur_valid = bool(cur and (str(cur.get("access_token") or "") and
+                                  (not new_exp or int(cur.get("expires_at") or 0) > now)))
+
+        same_token = bool(prev and old_access == token and old_refresh == refresh_tok and old_exp == new_exp)
+        stored_is_newer = bool(prev and (old_exp, old_rexp) > (new_exp, new_rexp) and old_access)
+        # 本工具独立 OAuth 有效时，不用 Cockpit 快照覆盖它；失效 OAuth 仍允许 Cockpit 副本兜底。
+        protect_oauth = bool(cur and cur_src in ("oauth", "own") and cur_valid and not same_token)
+
+        if same_token or stored_is_newer or protect_oauth:
+            results.append({"id": account_id, "uid": uid, "name": str(nm), "action": "kept"})
+            continue
+
+        extra = prev_extra
+        extra.update({
+            "source": "cockpit_import",
+            "cockpit_imported_at": now,
+        })
+        if platform == mm_mod.PLATFORM:
+            extra["region"] = str(a.get("region") or extra.get("region") or "cn")
+        else:
+            extra["domain"] = str(a.get("domain") or extra.get("domain") or "")
+            extra["refresh_expires_at"] = new_rexp
+            for mk in ("profile_type", "plan_type", "payment_type"):
+                if a.get(mk) and not extra.get(mk):
+                    extra[mk] = str(a.get(mk))
+        item = {
+            "dedupe_key": dedupe_key,
+            "account_id": account_id,
+            "uid": uid,
+            "name": str(nm),
+            "email": str(a.get("email") or (prev or {}).get("email") or ""),
+            "access_token": token,
+            "refresh_token": refresh_tok,
+            "token_type": str(a.get("token_type") or "Bearer"),
+            "expires_at": new_exp,
+            "refresh_expires_at": new_rexp,
+            "extra": extra,
+        }
+        store.save_imported_account(conn, platform, item)
+        by_key[dedupe_key] = {"account_id": account_id, "uid": uid, "name": item["name"],
+                              "dedupe_key": dedupe_key, "access_token": token,
+                              "refresh_token": refresh_tok, "expires_at": new_exp,
+                              "refresh_expires_at": new_rexp, "extra": extra}
+        results.append({"id": account_id, "uid": uid, "name": item["name"],
+                        "action": "updated" if prev else "imported"})
+
+    if is_wb:
+        wb_mod.clear_cache(platform)
+    else:
+        mm_mod.clear_cache()
+    quota_summary = _refresh_direct_after_import(conn, platform)
+    once = lambda n: sum(1 for r in results if r["action"] == n)  # noqa: E731
+    return {"ok": True, "platform": platform, "source": "cockpit",
+            "imported": once("imported"), "updated": once("updated"), "kept": once("kept"),
+            "deduped": 0, "results": results, "quota_summary": quota_summary,
+            "note": "已导入到本工具账号库"}
+
+
+def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | None = None,
+                   source: str = "local") -> dict:
+    from . import huaweiyundao as hyd_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod, report, store
+    if not (platform == mm_mod.PLATFORM or platform in wb_mod.SUPPORTED or platform == hyd_mod.PLATFORM
+            or platform == xhx_mod.PLATFORM):
+        return {"ok": False, "error": "该平台暂不支持导入账号"}
+    if platform == hyd_mod.PLATFORM and source != "local":
+        return {"ok": False, "error": "华为云码道请从本机读取导入"}
+    if platform == xhx_mod.PLATFORM and source != "local":
+        return {"ok": False, "error": "商汤小浣熊请从本机读取导入"}
+    if source == "cockpit" and (platform in wb_mod.SUPPORTED or platform == mm_mod.PLATFORM):
+        raw = (wb_mod.read_cockpit_accounts(platform, force=True) if platform in wb_mod.SUPPORTED
+               else mm_mod.read_cockpit_accounts(force=True))
+        if not raw:
+            return {"ok": False, "error": "Cockpit 中没有可导入的账号（未安装或尚未登录）"}
+        return _direct_cockpit_import(conn, platform, raw, ids, int(time.time()))
+    now = int(time.time())
+    raw = _direct_accounts(platform, force=True, source=source)
+    if not raw:
+        msg = ("本机官方客户端没有可导入的账号（尚未登录或未同步）"
+               if platform in wb_mod.SUPPORTED else "本机没有可导入的账号（尚未登录或未同步）")
+        return {"ok": False, "error": msg}
+    groups: dict[str, list[dict]] = {}
+    for a in raw:
+        key = str(a.get("uid") or a.get("id") or "")
+        if platform == xhx_mod.PLATFORM:
+            key = xhx_mod.subject_of(a) or key
+        if key:
+            groups.setdefault(key, []).append(a)
+    picked = [max(v, key=lambda x: _acct_score(x, now)) for v in groups.values()]
+    deduped = len(raw) - len(picked)
+    if ids:
+        wanted = set(str(i) for i in ids)
+        picked = [a for a in picked if str(a.get("id")) in wanted or str(a.get("uid")) in wanted]
+    if not picked:
+        return {"ok": False, "error": "没有找到选中的本机账号"}
+    if platform == xhx_mod.PLATFORM:
+        # 浏览器 cookie / auth.json 拿到的 uid 可能是 JWT sub，与历史网页授权账号的数字 ID 不同；
+        # 用 JWT sub 映射回已存在的原生账号 ID，避免本机导入生成重复账号。
+        try:
+            canon_by_subj: dict[str, tuple[str, str]] = {}
+            for ca in xhx_mod.read_accounts(force=True):
+                subj = xhx_mod.subject_of(ca)
+                cid = str(ca.get("uid") or ca.get("id") or "")
+                if subj and cid:
+                    canon_by_subj[subj] = (cid, str(ca.get("name") or "").strip())
+            normalized = []
+            for a in picked:
+                subj = xhx_mod.subject_of(a)
+                canon, canon_name = canon_by_subj.get(subj) if subj else ("", "")
+                if canon:
+                    a = dict(a)
+                    raw_name = str(a.get("name") or "").strip()
+                    raw_ids = {"", str(a.get("uid") or ""), str(a.get("id") or ""), subj}
+                    if canon_name and raw_name in raw_ids:
+                        a["name"] = canon_name
+                    if str(a.get("uid") or a.get("id") or "") != canon:
+                        a["id"] = canon
+                        a["account_id"] = canon
+                        a["uid"] = canon
+                        a["dedupe_key"] = canon
+                normalized.append(a)
+            picked = normalized
+        except Exception:
+            pass
+    if platform in (mm_mod.PLATFORM, xhx_mod.PLATFORM) and source != "cockpit":
+        existing_rows = store.imported_accounts(conn, platform)
+        for a in picked:
+            uid = str(a.get("uid") or "")
+            aid = str(a.get("id") or a.get("account_id") or "")
+            if not aid and uid:
+                aid = (f"minimax_code_{hashlib.md5(uid.encode('utf-8')).hexdigest()}"
+                       if platform == mm_mod.PLATFORM else uid)
+            if not aid:
+                continue
+            old = next((r for r in existing_rows
+                        if str(r.get("uid") or "") == uid or str(r.get("dedupe_key") or "") == uid
+                        or str(r.get("account_id") or "") == aid), None)
+            rexp = int(a.get("refresh_expires_at") or 0)
+            if not rexp and old:
+                rexp = int(old.get("refresh_expires_at") or 0)
+            extra = dict((old or {}).get("extra") or {}) if isinstance((old or {}).get("extra"), dict) else {}
+            src = "local" if platform == mm_mod.PLATFORM else str(a.get("source") or "local")
+            if src not in ("local", "web", "json", "imported"):
+                src = "local"
+            extra.update({"region": a.get("region") or "cn", "source": src})
+            save_name = a.get("name") or (old or {}).get("name") or uid or aid
+            if platform == xhx_mod.PLATFORM:
+                subj = xhx_mod.subject_of(a)
+                if str(a.get("name") or "") in ("", uid, aid, subj) and (old or {}).get("name"):
+                    save_name = (old or {}).get("name")
+            store.save_imported_account(conn, platform, {
+                "dedupe_key": uid or aid,
+                "account_id": aid,
+                "uid": uid,
+                "name": save_name,
+                "email": a.get("email") or (old or {}).get("email") or "",
+                "access_token": a.get("access_token") or "",
+                "refresh_token": a.get("refresh_token") or "",
+                "token_type": a.get("token_type") or "Bearer",
+                "expires_at": int(a.get("expires_at") or 0),
+                "refresh_expires_at": rexp,
+                "extra": extra,
+            })
+        if platform == mm_mod.PLATFORM:
+            mm_mod.clear_cache()
+        else:
+            xhx_mod.clear_cache()
+    if platform == hyd_mod.PLATFORM and source != "cockpit":
+        # 本机导入同样保存到本工具账号库，避免 CodeArts 登出后副本随之消失。
+        existing_rows = store.imported_accounts(conn, platform)
+        for a in picked:
+            aid = str(a.get("id") or a.get("account_id") or a.get("uid") or "")
+            if not aid:
+                continue
+            old = next((r for r in existing_rows
+                        if str(r.get("dedupe_key") or "") == aid or str(r.get("account_id") or "") == aid
+                        or str(r.get("uid") or "") == aid), None)
+            old_extra = old.get("extra") if isinstance((old or {}).get("extra"), dict) else {}
+            if isinstance((old or {}).get("extra"), str):
+                try:
+                    old_extra = json.loads(old.get("extra") or "{}")
+                except (TypeError, ValueError):
+                    old_extra = {}
+            old_tok = str(old_extra.get("security_token") or (old or {}).get("access_token") or "")
+            new_tok = str(a.get("security_token") or a.get("access_token") or "")
+            tok = new_tok or old_tok
+            lc = a.get("login_context") if isinstance(a.get("login_context"), dict) and a.get("login_context") \
+                else (old_extra.get("login_context") if isinstance(old_extra.get("login_context"), dict) else {})
+            ak = str(a.get("access_key") or old_extra.get("access_key") or "")
+            sk = str(a.get("secret_key") or old_extra.get("secret_key") or "")
+            exp = int(a.get("expires_at") or 0) if new_tok else int((old or {}).get("expires_at") or 0)
+            rexp = int(a.get("refresh_expires_at") or 0) or int((old or {}).get("refresh_expires_at") or 0)
+            extra = dict(old_extra)
+            extra.update({
+                "access_key": ak, "secret_key": sk, "security_token": tok,
+                "login_context": lc,
+                "client_id": str(a.get("client_id") or old_extra.get("client_id") or "codearts-snap"),
+                "domain_id": str(a.get("domain_id") or old_extra.get("domain_id") or ""),
+                "source": "local",
+            })
+            store.save_imported_account(conn, platform, {
+                "dedupe_key": aid, "account_id": aid, "uid": str(a.get("uid") or aid),
+                "name": a.get("name") or (old or {}).get("name") or aid,
+                "email": a.get("email") or (old or {}).get("email") or "",
+                "access_token": tok, "refresh_token": str(a.get("refresh_token") or ""),
+                "token_type": "HuaweiCloud",
+                "expires_at": exp, "refresh_expires_at": rexp, "extra": extra,
+            })
+        hyd_mod.clear_cache()
+    before = {r["account_id"] for r in (store.load_accounts(conn).get(platform) or [])}
+    quota_summary = _refresh_direct_after_import(conn, platform)
+    after_rows = store.load_accounts(conn).get(platform) or []
+    if quota_summary.get("error") and not after_rows:
+        return {"ok": False, "error": "读取本机账号失败，请确认已登录本机客户端后重试"}
+    sync = {"accounts": len(after_rows), "ids": [r["account_id"] for r in after_rows]}
+    after = {r["account_id"]: r for r in after_rows}
+    results = []
+    failed = 0
+    for a in picked:
+        aid = str(a.get("id") or a.get("uid") or "")
+        row = after.get(aid)
+        if row is None:
+            # 同 UID 合并后本地沿用了已有账号 ID，按名字兜底匹配
+            row = next((r for r in after.values() if r.get("name") == (a.get("name") or "")), None)
+            if row:
+                aid = row["account_id"]
+        if row is None:
+            action = "failed"
+            failed += 1
+        elif aid not in before:
+            action = "imported"
+        else:
+            action = "kept"
+        results.append({"id": aid, "uid": str(a.get("uid") or ""), "name": a.get("name") or aid, "action": action})
+    once = lambda n: sum(1 for r in results if r["action"] == n)  # noqa: E731
+    return {"ok": failed == 0, "platform": platform, "imported": once("imported"), "updated": once("updated"),
+            "kept": once("kept"), "failed": failed, "deduped": deduped, "results": results,
+            "quota_summary": quota_summary,
+            **({"error": "部分账号未能同步到本地账号列表"} if failed else {})}
+
+
+def _import_payload_direct(conn: sqlite3.Connection, platform: str, items: list) -> dict:
+    from . import mm as mm_mod, wb as wb_mod, report, store
+    now = int(time.time())
+    cands: list[dict] = []
+    snapshots: list[dict] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        auth_raw = it.get("auth_raw") if isinstance(it.get("auth_raw"), dict) else {}
+        def _cred(v) -> str:
+            t = str(v or "").strip()
+            return "" if not t or t.startswith("•") else t
+        access = _cred(it.get("access_token") or it.get("accessToken") or auth_raw.get("accessToken"))
+        refresh_tok = _cred(it.get("refresh_token") or it.get("refreshToken") or
+                            auth_raw.get("refreshToken") or auth_raw.get("refresh_token"))
+        uid = str(it.get("uid") or it.get("user_id") or auth_raw.get("uid") or "")
+        aid = str(it.get("id") or it.get("account_id") or "")
+        name = str(it.get("name") or it.get("nickname") or it.get("email") or uid or aid or "")
+        exp = _normalize_ms(it.get("expires_at") or it.get("expiresAt")) or _jwt_exp(access)
+        refresh_exp = (_normalize_ms(it.get("refresh_expires_at") or it.get("refreshExpiresAt"))
+                       or _jwt_exp(refresh_tok))
+        if not refresh_exp:
+            try:
+                inc = int(auth_raw.get("refreshExpiresIn") or 0)
+                if inc > 0:
+                    refresh_exp = now + inc
+            except (TypeError, ValueError):
+                refresh_exp = 0
+        if access or refresh_tok:
+            tok_hash = hashlib.sha1((access or refresh_tok).encode("utf-8")).hexdigest()[:12]
+            dedupe_key = uid or aid or ("tok_" + tok_hash)
+            account_id = aid or (uid if uid else "imp_" + tok_hash)
+            extra = {}
+            if platform == mm_mod.PLATFORM:
+                extra["region"] = str(it.get("region") or "cn")
+            else:
+                extra["domain"] = str(it.get("domain") or auth_raw.get("domain") or "")
+                extra["refresh_expires_at"] = int(refresh_exp or 0)
+                for mk in ("profile_type", "plan_type", "payment_type"):
+                    val = it.get(mk) or auth_raw.get(mk)
+                    if val:
+                        extra[mk] = str(val)
+            cands.append({
+                "dedupe_key": dedupe_key, "account_id": account_id, "uid": uid,
+                "name": name or account_id, "email": str(it.get("email") or ""),
+                "access_token": access, "refresh_token": refresh_tok,
+                "token_type": str(it.get("token_type") or it.get("tokenType") or auth_raw.get("tokenType") or "Bearer"),
+                "expires_at": exp, "refresh_expires_at": int(refresh_exp or 0), "extra": extra,
+            })
+        elif uid or aid or name:
+            snapshots.append({"uid": uid, "id": aid, "name": name})
+    if not cands and not snapshots:
+        return {"ok": False, "error": "没有解析到有效账号：需要包含 access_token 等登录凭据，或输入本工具导出的账号 JSON"}
+
+    groups: dict[str, list[dict]] = {}
+    for c in cands:
+        groups.setdefault(c["dedupe_key"], []).append(c)
+    picked = [max(v, key=lambda x: _acct_score(x, now)) for v in groups.values()]
+    deduped = len(cands) - len(picked)
+
+    if platform == mm_mod.PLATFORM:
+        existing_accs = mm_mod.read_accounts(force=True)
+    else:
+        existing_accs = wb_mod.read_accounts(platform, force=True)
+    by_key: dict[str, dict] = {}
+    for a in existing_accs:
+        for k in (str(a.get("uid") or ""), str(a.get("id") or ""), str(a.get("dedupe_key") or "")):
+            if k:
+                by_key.setdefault(k, a)
+
+    results = []
+    for c0 in picked:
+        c = dict(c0)
+        if platform in wb_mod.SUPPORTED:
+            c.setdefault("extra", {})["source"] = "json"
+        cur = by_key.get(c["dedupe_key"]) or by_key.get(c["account_id"]) or by_key.get(c["uid"] or "")
+        if cur is None:
+            store.save_imported_account(conn, platform, c)
+            results.append({"id": c["account_id"], "uid": c["uid"], "name": c["name"], "action": "imported"})
+        else:
+            c["account_id"] = str(cur.get("id") or c.get("account_id") or "")
+            c_score = _acct_score({**c, "source": "json"}, now)
+            cur_score = _acct_score(cur, now)
+            if c_score > cur_score or (c.get("refresh_token") and c.get("expires_at", 0) >= int(cur.get("expires_at") or 0)
+                                       and str(c.get("access_token") or "") != str(cur.get("access_token") or "")):
+                store.save_imported_account(conn, platform, c)
+                results.append({"id": c["account_id"], "uid": c["uid"], "name": c["name"], "action": "updated"})
+            else:
+                results.append({"id": c["account_id"], "uid": c["uid"], "name": cur.get("name") or c["name"], "action": "kept"})
+
+    # 仅粘贴了不含凭据的导出快照：确认这些账号在本地已存在即可
+    if not cands:
+        matched = 0
+        for sn in snapshots:
+            hit = by_key.get(sn.get("uid") or "") or by_key.get(sn.get("id") or "") or next((a for a in existing_accs if a.get("name") == sn.get("name")), None)
+            if hit:
+                matched += 1
+                results.append({"id": hit.get("id"), "uid": hit.get("uid") or "", "name": hit.get("name"), "action": "kept"})
+        if not matched:
+            return {"ok": False, "error": "输入的 JSON 不含登录凭据（access_token），且本机也没有匹配的账号，无法导入"}
+
+    quota_summary = _refresh_direct_after_import(conn, platform) if (cands or results) else None
+    once = lambda n: sum(1 for r in results if r["action"] == n)  # noqa: E731
+    return {"ok": True, "platform": platform, "imported": once("imported"), "updated": once("updated"),
+            "kept": once("kept"), "deduped": deduped, "results": results,
+            "quota_summary": quota_summary}
+
+
+def import_payload(conn: sqlite3.Connection, platform: str, obj) -> dict:
+    """导入导出的 JSON（支持本工具格式与 cockpit 风格的账号数组）。"""
+    if platform != trae.PLATFORM:
+        from . import huaweiyundao as hyd_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+        if isinstance(obj, dict):
+            _items = obj.get("accounts") if isinstance(obj.get("accounts"), list) else [obj]
+        elif isinstance(obj, list):
+            _items = obj
+        else:
+            _items = []
+        if platform == hyd_mod.PLATFORM:
+            return _import_payload_huaweiyundao(conn, _items)
+        if platform == xhx_mod.PLATFORM:
+            return _import_payload_xiaohuanxiong(conn, _items)
+        if not (platform == mm_mod.PLATFORM or platform in wb_mod.SUPPORTED):
+            return {"ok": False, "error": "该平台暂不支持导入 JSON"}
+        if isinstance(obj, dict):
+            items = obj.get("accounts") if isinstance(obj.get("accounts"), list) else [obj]
+        elif isinstance(obj, list):
+            items = obj
+        else:
+            return {"ok": False, "error": "JSON 格式无法识别"}
+        return _import_payload_direct(conn, platform, items)
+    if isinstance(obj, dict):
+        items = obj.get("accounts") if isinstance(obj.get("accounts"), list) else [obj]
+    elif isinstance(obj, list):
+        items = obj
+    else:
+        return {"ok": False, "error": "JSON 格式无法识别"}
+    now = int(time.time())
+    cands: list[dict] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        def _cred(v) -> str:
+            t = str(v or "").strip()
+            return "" if not t or t.startswith("•") else t
+        access = _cred(it.get("access_token") or (it.get("trae_auth_raw") or {}).get("accessToken"))
+        refresh = _cred(it.get("refresh_token") or (it.get("trae_auth_raw") or {}).get("refreshToken"))
+        uid = str(it.get("uid") or it.get("user_id") or _jwt_claims(access).get("data", {}).get("id") or "")
+        if not uid or (not access and not refresh):
+            continue
+        pl = str(it.get("plan") or it.get("plan_type") or "")
+        exp = int(it.get("expires_at") or 0) or _jwt_exp(access)
+        cands.append({
+            "cockpit_id": it.get("cockpit_id") or it.get("id"), "uid": uid,
+            "name": str(it.get("name") or it.get("nickname") or uid), "email": str(it.get("email") or ""),
+            "plan": pl, "access_token": access, "refresh_token": refresh or None,
+            "device_id": str(it.get("device_id") or ""), "machine_id": str(it.get("machine_id") or ""),
+            "device_key": str(it.get("device_key") or ""), "expires_at": exp,
+            "refresh_expires_at": int(it.get("refresh_expires_at") or 0),
+            "last_used": int(it.get("last_used") or 0),
+        })
+    if not cands:
+        return {"ok": False, "error": "没有解析到有效的 TRAE 账号（需要包含 uid 和 access_token/refresh_token）"}
+    groups: dict[str, list[dict]] = {}
+    for c in cands:
+        groups.setdefault(c["uid"], []).append(c)
+    picked = [max(v, key=lambda x: _effective_score(x, now)) for v in groups.values()]
+    results, touched = [], []
+    for c in picked:
+        r = _merge_one(conn, c, now, "json")
+        results.append(r)
+        if r["action"] in ("imported", "updated"):
+            touched.append(r["id"])
+    refresh = _refresh_after_import(conn, touched) if touched else {}
+    for r in results:
+        r["refresh"] = refresh.get(r["id"])
+    count = lambda a: sum(1 for r in results if r["action"] == a)  # noqa: E731
+    quota_summary = _refresh_summary(refresh)
+    return {"ok": True, "platform": platform, "imported": count("imported"), "updated": count("updated"),
+            "kept": count("kept"), "deduped": len(cands) - len(picked), "results": results,
+            "quota_summary": quota_summary}
+
+
+# ---------------- 导出 ----------------
+
+def _export_filename(platform: str) -> str:
+    return f"{platform}_accounts_{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+
+
+def _import_payload_huaweiyundao(conn: sqlite3.Connection, items: list) -> dict:
+    """导入华为云码道账号 JSON（含 AK/SK、STS securitytoken、refresh_token 与登录上下文）。
+
+    支持部分更新：同一账号仅导入部分字段时，未提供的 AK/SK/security_token/login_context/
+    client_id/domain_id 与旧的 refresh_expires_at 会保留，不会被空值覆盖。
+    """
+    from . import huaweiyundao as hyd_mod, store
+    rows = store.imported_accounts(conn, hyd_mod.PLATFORM)
+    by_key: dict[str, dict] = {}
+    for r in rows:
+        for k in (r.get("dedupe_key"), r.get("account_id"), r.get("uid")):
+            if k:
+                by_key.setdefault(str(k), r)
+
+    def _cred(v) -> str:
+        t = str(v or "").strip()
+        return "" if not t or t.startswith("•") else t
+
+    results = []
+    imported = updated = 0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        extra_in = it.get("extra") if isinstance(it.get("extra"), dict) else {}
+        aid = str(it.get("id") or it.get("account_id") or it.get("uid") or "").strip()
+        uid = str(it.get("uid") or it.get("account_id") or aid).strip()
+        if not (aid or uid):
+            continue
+        aid = aid or uid
+        prev = by_key.get(aid) or by_key.get(uid)
+        prev_extra = prev.get("extra") if isinstance((prev or {}).get("extra"), dict) else {}
+        if isinstance((prev or {}).get("extra"), str):
+            try:
+                prev_extra = json.loads(prev.get("extra") or "{}")
+            except (TypeError, ValueError):
+                prev_extra = {}
+        if prev:
+            aid = str(prev.get("account_id") or aid)
+        dedupe_key = str((prev or {}).get("dedupe_key") or aid)
+        existed = prev is not None
+
+        lc_in = it.get("login_context") or it.get("loginContext") or extra_in.get("login_context")
+        if isinstance(lc_in, str):
+            try:
+                lc_in = json.loads(lc_in)
+            except (TypeError, ValueError):
+                lc_in = {}
+        if not isinstance(lc_in, dict):
+            lc_in = {}
+        prev_lc = prev_extra.get("login_context") if isinstance(prev_extra.get("login_context"), dict) else {}
+
+        ak_in = _cred(it.get("access_key") or it.get("accessKey") or extra_in.get("access_key"))
+        sk_in = _cred(it.get("secret_key") or it.get("secretKey") or extra_in.get("secret_key"))
+        tok_in = _cred(it.get("security_token") or it.get("securityToken") or extra_in.get("security_token")
+                       or it.get("access_token") or it.get("accessToken") or extra_in.get("access_token"))
+        rt_in = _cred(it.get("refresh_token") or extra_in.get("refresh_token"))
+
+        old_tok = _cred(prev_extra.get("security_token") or (prev or {}).get("access_token") or "")
+        old_rt = _cred((prev or {}).get("refresh_token") or "")
+        tok = tok_in or old_tok
+        rt = rt_in or old_rt
+        ak = ak_in or _cred(prev_extra.get("access_key"))
+        sk = sk_in or _cred(prev_extra.get("secret_key"))
+        lc = lc_in if lc_in else prev_lc
+        if not isinstance(lc, dict):
+            lc = {}
+
+        name = str(it.get("name") or it.get("nickname") or (prev or {}).get("name") or aid)
+        email = str(it.get("email") or (prev or {}).get("email") or "")
+        lc_ok = hyd_mod.login_context_ready(lc)
+        has_tok = bool(tok)
+        has_rt = bool(rt)
+        has_keys = bool(ak and sk)
+
+        if not has_tok and not has_rt:
+            results.append({"id": aid, "uid": uid, "name": name, "action": "skipped",
+                            "error": "缺少登录凭据（security_token / refresh_token）"})
+            continue
+        if has_rt and not lc_ok and not (has_tok and has_keys):
+            results.append({"id": aid, "uid": uid, "name": name, "action": "skipped",
+                            "error": "仅含 refresh_token 但缺少完整 login_context（DPoP/PKCE），无法续期；"
+                                     "请从 CodeArts Agent 重新导入，或补充 access_key/secret_key/security_token"})
+            continue
+        if has_tok and not has_keys and not (has_rt and lc_ok):
+            results.append({"id": aid, "uid": uid, "name": name, "action": "skipped",
+                            "error": "缺少 access_key / secret_key，无法签名调用接口；请从 CodeArts Agent 完整导出后导入"})
+            continue
+
+        exp_in = hyd_mod._parse_exp(it.get("expires_at")) or 0
+        old_exp = int((prev or {}).get("expires_at") or 0)
+        if tok_in:
+            exp = exp_in or (old_exp if tok_in == old_tok else 0)
+        else:
+            exp = exp_in or old_exp
+        rexp_in = hyd_mod._parse_exp(it.get("refresh_expires_at")) or 0
+        old_rexp = int((prev or {}).get("refresh_expires_at") or 0)
+        jwt_rexp = hyd_mod._parse_exp((hyd_mod.crypto.jwt_payload(rt) or {}).get("exp")) if rt else 0
+        if rt_in:
+            rexp = rexp_in or jwt_rexp or (old_rexp if rt_in == old_rt else 0)
+        else:
+            rexp = rexp_in or jwt_rexp or old_rexp
+        cid_in = str(it.get("client_id") or extra_in.get("client_id") or "").strip()
+        cid = (cid_in or str(prev_extra.get("client_id") or "")
+               or ((hyd_mod.crypto.jwt_payload(rt) or {}).get("client_id") if rt else "") or "codearts-snap")
+        domain = (str(it.get("domain_id") or extra_in.get("domain_id") or "").strip()
+                  or str(prev_extra.get("domain_id") or ""))
+        source = str(prev_extra.get("source") or "json")
+        extra = dict(prev_extra)
+        extra.update({
+            "access_key": ak, "secret_key": sk, "security_token": tok,
+            "login_context": lc, "client_id": cid, "domain_id": domain, "source": source,
+        })
+        store.save_imported_account(conn, hyd_mod.PLATFORM, {
+            "dedupe_key": dedupe_key, "account_id": aid, "uid": uid, "name": name,
+            "email": email,
+            "access_token": tok, "refresh_token": rt, "token_type": "HuaweiCloud",
+            "extra": extra,
+            "expires_at": exp, "refresh_expires_at": rexp,
+        })
+        row_like = {"dedupe_key": dedupe_key, "account_id": aid, "uid": uid, "name": name,
+                    "email": email, "access_token": tok, "refresh_token": rt,
+                    "expires_at": exp, "refresh_expires_at": rexp, "extra": extra}
+        for k in (dedupe_key, aid, uid):
+            if k:
+                by_key[k] = row_like
+        res_item = {"id": aid, "uid": uid, "name": name, "action": "updated" if existed else "imported"}
+        if not (has_rt and lc_ok):
+            res_item["warning"] = "缺少 refresh_token 或完整 login_context，凭据到期后无法自动续期"
+        results.append(res_item)
+        if existed:
+            updated += 1
+        else:
+            imported += 1
+    if not results:
+        return {"ok": False, "error": "没有解析到有效账号：需要包含 access_key、secret_key、security_token 或 refresh_token"}
+    hyd_mod.clear_cache()
+    quota_summary = _refresh_direct_after_import(conn, hyd_mod.PLATFORM)
+    skipped = sum(1 for r in results if r.get("action") == "skipped")
+    out = {"ok": imported + updated > 0, "platform": hyd_mod.PLATFORM, "imported": imported,
+           "updated": updated, "kept": 0, "results": results, "quota_summary": quota_summary}
+    if skipped and imported + updated == 0:
+        errs = [str(r.get("error") or "") for r in results if r.get("action") == "skipped" and r.get("error")]
+        out["error"] = errs[0] if errs else "输入的 JSON 不含有效登录凭据"
+    return out
+
+def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict:
+    """JSON 导入小浣熊 token / cookie（支持本工具导出格式或手写 access_token / xhx_token）。"""
+    from . import store, xiaohuanxiong as xhx_mod
+    results = []
+    imported = updated = skipped = 0
+    after_items = []
+    for raw in items:
+        if isinstance(raw, dict):
+            # 导出摘要/快照如果没有凭据则跳过
+            payload = raw
+        elif isinstance(raw, str):
+            payload = raw
+        else:
+            skipped += 1
+            continue
+        acc = xhx_mod.parse_token_input(payload)
+        if not acc:
+            skipped += 1
+            results.append({"id": "", "uid": "", "name": "", "action": "skipped",
+                            "error": "缺少可用的 access_token / xhx_token"})
+            continue
+        uid = acc["uid"]
+        old_rows = store.imported_accounts(conn, xhx_mod.PLATFORM)
+        old = next((r for r in old_rows if str(r.get("uid") or "") == uid
+                    or str(r.get("account_id") or "") == acc["id"]), None)
+        if old is None:
+            subj = xhx_mod.subject_of(acc)
+            if subj:
+                old = next((r for r in old_rows
+                            if xhx_mod.subject_of({"access_token": r.get("access_token") or "",
+                                                   "refresh_token": r.get("refresh_token") or ""}) == subj),
+                           None)
+            if old is not None:
+                canon = str(old.get("uid") or old.get("account_id") or uid).strip()
+                if canon:
+                    uid = canon
+                    acc["id"] = canon
+                    acc["uid"] = canon
+        dedupe_key = str((old or {}).get("dedupe_key") or uid)
+        if not acc.get("refresh_token") and old:
+            acc["refresh_token"] = str(old.get("refresh_token") or "")
+        rexp = int(acc.get("refresh_expires_at") or 0)
+        if not rexp and old:
+            rexp = int(old.get("refresh_expires_at") or 0)
+        source = str((payload.get("source") if isinstance(payload, dict) else "") or acc.get("source") or "web")
+        if source not in ("local", "web", "json", "imported"):
+            source = "web"
+        save_name = acc.get("name") or (old or {}).get("name") or uid
+        if old:
+            subj = xhx_mod.subject_of(acc)
+            if str(acc.get("name") or "") in ("", uid, str(acc.get("id") or ""), subj) and old.get("name"):
+                save_name = old.get("name")
+        store.save_imported_account(conn, xhx_mod.PLATFORM, {
+            "dedupe_key": dedupe_key,
+            "account_id": acc["id"],
+            "uid": uid,
+            "name": save_name,
+            "email": acc.get("email") or (old or {}).get("email") or "",
+            "access_token": acc.get("access_token") or "",
+            "refresh_token": acc.get("refresh_token") or "",
+            "token_type": "Bearer",
+            "expires_at": int(acc.get("expires_at") or 0),
+            "refresh_expires_at": rexp,
+            "extra": {"region": "cn", "source": source},
+        })
+        if old:
+            updated += 1
+            action = "updated"
+        else:
+            imported += 1
+            action = "imported"
+        results.append({"id": acc["id"], "uid": uid, "name": save_name or acc.get("name") or uid, "action": action})
+        after_items.append(acc)
+    if not after_items:
+        return {"ok": False, "error": "没有解析到有效账号：需要包含 access_token / xhx_token 或本工具导出的账号 JSON",
+                "results": results, "imported": 0, "updated": 0, "kept": 0, "platform": xhx_mod.PLATFORM}
+    xhx_mod.clear_cache()
+    quota_summary = _refresh_direct_after_import(conn, xhx_mod.PLATFORM)
+    return {"ok": True, "platform": xhx_mod.PLATFORM, "imported": imported, "updated": updated,
+            "kept": 0, "skipped": skipped, "results": results, "quota_summary": quota_summary}
+
+
+def export_accounts(conn: sqlite3.Connection, platform: str) -> dict:
+    """导出某平台的账号 JSON。托管平台导出可重新导入的完整数据（含凭据）；只读平台导出脱敏快照。"""
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    if platform == trae.PLATFORM:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM my_accounts WHERE platform = ? ORDER BY created_at", (platform,)).fetchall()]
+        items = []
+        for r in rows:
+            try:
+                extra = json.loads(r.get("extra") or "{}")
+            except (TypeError, ValueError):
+                extra = {}
+            try:
+                cd = json.loads(r.get("credits_json") or "null") or {}
+            except (TypeError, ValueError):
+                cd = {}
+            items.append({
+                "kind": "trae", "platform": platform, "uid": r.get("uid"), "name": r.get("name"),
+                "email": r.get("email") or "", "plan": cd.get("plan") or extra.get("plan_type") or "",
+                "access_token": r.get("access_token"), "refresh_token": r.get("refresh_token"),
+                "device_id": r.get("device_id") or "", "machine_id": r.get("machine_id") or "",
+                "device_key": r.get("device_key") or "",
+                "credits": r.get("credits"), "status": r.get("status"),
+                "last_checkin_date": r.get("last_checkin_date"),
+                "last_checkin_status": r.get("last_checkin_status"),
+            })
+        doc = {"format": "tokenwool-accounts-v1", "exported_at": now_iso, "platform": platform,
+               "platform_label": "TRAE 国内版", "count": len(items), "accounts": items}
+        return {"filename": _export_filename(platform), "count": len(items), "sensitive": True,
+                "platform": platform, "json": json.dumps(doc, ensure_ascii=False, indent=2)}
+    # 非托管平台：导出可重新导入的完整账号（含登录凭据）；其它未适配平台导出额度快照
+    from . import store
+    from . import huaweiyundao as hyd_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    if platform == xhx_mod.PLATFORM:
+        accs = xhx_mod.read_accounts(force=True)
+        snap = {r["account_id"]: r for r in (store.load_accounts(conn).get(platform) or [])}
+        items = []
+        for a in accs:
+            aid = a.get("id") or a.get("uid") or ""
+            q = (snap.get(aid) or {}).get("quota") or {}
+            items.append({
+                "kind": "xiaohuanxiong", "platform": platform, "id": aid,
+                "uid": a.get("uid") or aid, "name": a.get("name") or aid,
+                "email": a.get("email") or "",
+                "access_token": a.get("access_token") or "",
+                "refresh_token": a.get("refresh_token") or "",
+                "source": a.get("source") or "local",
+                "expires_at": int(a.get("expires_at") or 0),
+                "refresh_expires_at": int(a.get("refresh_expires_at") or 0),
+                "remaining": q.get("remaining"), "total": q.get("total"),
+                "next_expiry": q.get("next_expiry") or "",
+            })
+        doc = {"format": "tokenwool-accounts-v1", "exported_at": now_iso, "platform": platform,
+               "platform_label": "商汤小浣熊", "count": len(items), "accounts": items}
+        return {"filename": _export_filename(platform), "count": len(items), "sensitive": True,
+                "platform": platform, "json": json.dumps(doc, ensure_ascii=False, indent=2)}
+    if platform == hyd_mod.PLATFORM:
+        accs = hyd_mod.read_accounts(force=True)
+        snap = {r["account_id"]: r for r in (store.load_accounts(conn).get(platform) or [])}
+        items = []
+        for a in accs:
+            aid = a.get("id") or a.get("uid") or ""
+            q = (snap.get(aid) or {}).get("quota") or {}
+            items.append({
+                "kind": "huaweiyundao", "platform": platform, "id": aid,
+                "uid": a.get("uid") or aid, "name": a.get("name") or aid,
+                "email": a.get("email") or "",
+                "access_key": a.get("access_key") or "", "secret_key": a.get("secret_key") or "",
+                "security_token": a.get("security_token") or "",
+                "refresh_token": a.get("refresh_token") or "",
+                "login_context": a.get("login_context") or {},
+                "client_id": a.get("client_id") or "", "domain_id": a.get("domain_id") or "",
+                "expires_at": int(a.get("expires_at") or 0),
+                "refresh_expires_at": int(a.get("refresh_expires_at") or 0),
+                "remaining": q.get("remaining"), "total": q.get("total"),
+                "next_expiry": q.get("next_expiry") or "",
+            })
+        doc = {"format": "tokenwool-accounts-v1", "exported_at": now_iso, "platform": platform,
+               "platform_label": "华为云码道", "count": len(items), "accounts": items}
+        return {"filename": _export_filename(platform), "count": len(items), "sensitive": True,
+                "platform": platform, "json": json.dumps(doc, ensure_ascii=False, indent=2)}
+    if platform == mm_mod.PLATFORM or platform in wb_mod.SUPPORTED:
+        # 导出的是工具运行时实际使用的账号副本；MiniMax 不再回读 Cockpit 目录。
+        accs = mm_mod.read_accounts(force=True) if platform == mm_mod.PLATFORM \
+            else wb_mod.read_accounts(platform, force=True)
+        snap = {r["account_id"]: r for r in (store.load_accounts(conn).get(platform) or [])}
+        label = {"minimaxcode": "MiniMax Code", "workbuddy": "WorkBuddy 国内版", "workbuddy_ai": "WorkBuddy 国际版",
+                 "codebuddy_cn": "WorkBuddy Code 国内版", "codebuddy": "WorkBuddy Code 国际版"}.get(platform, platform)
+        items = []
+        for a in accs:
+            aid = a.get("id") or a.get("uid") or ""
+            q = (snap.get(aid) or {}).get("quota") or {}
+            it = {
+                "kind": "minimax" if platform == mm_mod.PLATFORM else "wb",
+                "platform": platform, "id": aid, "uid": a.get("uid") or "",
+                "name": a.get("name"), "email": a.get("email") or "",
+                "access_token": a.get("access_token") or "",
+                "refresh_token": a.get("refresh_token") or "",
+                "token_type": a.get("token_type") or "Bearer",
+                "expires_at": int(a.get("expires_at") or 0),
+                "refresh_expires_at": int(a.get("refresh_expires_at") or 0),
+                "remaining": q.get("remaining"), "total": q.get("total"), "next_expiry": q.get("next_expiry") or "",
+            }
+            if platform == mm_mod.PLATFORM:
+                it["region"] = a.get("region") or "cn"
+            else:
+                it["domain"] = a.get("domain") or ""
+            items.append(it)
+        doc = {"format": "tokenwool-accounts-v1", "exported_at": now_iso, "platform": platform,
+               "platform_label": label, "count": len(items), "accounts": items}
+        return {"filename": _export_filename(platform), "count": len(items), "sensitive": True,
+                "platform": platform, "json": json.dumps(doc, ensure_ascii=False, indent=2)}
+    rows = store.load_accounts(conn).get(platform) or []
+    items = []
+    for a in rows:
+        q = a.get("quota") or {}
+        items.append({
+            "platform": platform, "id": a.get("account_id"), "name": a.get("name"), "plan": a.get("plan") or "",
+            "remaining": q.get("remaining"), "total": q.get("total"), "next_expiry": q.get("next_expiry") or "",
+            "status": q.get("status") or "", "updated_at": a.get("updated_at") or "",
+        })
+    doc = {"format": "tokenwool-snapshot-v1", "exported_at": now_iso, "platform": platform,
+           "count": len(items), "readonly": True, "accounts": items}
+    return {"filename": _export_filename(platform), "count": len(items), "sensitive": False,
+            "platform": platform, "json": json.dumps(doc, ensure_ascii=False, indent=2)}
+
+
+def _redact_doc(o):
+    if isinstance(o, list):
+        return [_redact_doc(x) for x in o]
+    if isinstance(o, dict):
+        out = {}
+        for k, v in o.items():
+            if k in SECRET_FIELDS:
+                out[k] = ""
+            else:
+                out[k] = _redact_doc(v)
+        return out
+    return o
+
+
+def save_export(conn: sqlite3.Connection, platform: str, masked: bool = False) -> dict:
+    res = export_accounts(conn, platform)
+    text = res["json"]
+    if masked and res.get("sensitive"):
+        try:
+            doc = _redact_doc(json.loads(text))
+            doc["masked"] = True
+            text = json.dumps(doc, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            pass
+    try:
+        os.makedirs(EXPORT_DIR, exist_ok=True)
+        path = os.path.join(EXPORT_DIR, res["filename"])
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return {"ok": True, "path": path, "filename": res["filename"], "count": res["count"],
+                "masked": bool(masked and res.get("sensitive"))}
+    except OSError as exc:
+        return {"ok": False, "error": f"保存失败：{exc}"}

@@ -1,0 +1,1264 @@
+"""本地服务：只监听 127.0.0.1。"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import urllib.parse
+from datetime import date, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, wb, xiaohuanxiong
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
+MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
+        ".png": "image/png", ".webp": "image/webp", ".ico": "image/x-icon"}
+_sync_lock = threading.Lock()
+
+
+def _rt_log(msg: str) -> None:
+    """写入运行日志（由 App 壳重定向到 data/app-backend.log）。"""
+    try:
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+    except Exception:
+        pass
+
+
+def _app_overrides(conn) -> dict:
+    raw = store.meta_get(conn, "app_paths")
+    try:
+        d = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def _store_app_override(conn, platform: str, path: str) -> dict:
+    d = _app_overrides(conn)
+    if path:
+        d[platform] = path
+    else:
+        d.pop(platform, None)
+    store.meta_set(conn, "app_paths", json.dumps(d, ensure_ascii=False))
+    return d
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "wooldash"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, data, code: int = 200):
+        self._send(code, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    # ---------- GET ----------
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/ping":
+            self._json({"ok": True})
+            return
+
+        if path == "/api/overview":
+            conn = store.connect()
+            try:
+                self._json(report.build_overview(conn))
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/digest":
+            conn = store.connect()
+            try:
+                self._json({"text": report.digest(conn)})
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/accounts":
+            conn = store.connect()
+            try:
+                ameta = store.account_meta(conn)
+                managed = []
+                for a in accounts.list_accounts(conn):
+                    m = ameta.get(f"{a['platform']}::{a['id']}") or {}
+                    managed.append({**a, "alias": m.get("alias") or "", "tag": m.get("tag") or ""})
+                hidden = store.hidden_ro_accounts(conn)
+                cockpit_view = []
+                for plat, rows in store.load_accounts(conn).items():
+                    if hidden:
+                        rows = [r for r in rows if f"{plat}::{r['account_id']}" not in hidden]
+                    cockpit_view.append({"platform": plat, "label": report.label(plat), "count": len(rows),
+                                         "names": [r["name"] for r in rows]})
+                cockpit_view.sort(key=lambda x: -x["count"])
+            finally:
+                conn.close()
+            self._json({"managed": managed, "cockpit": cockpit_view})
+            return
+
+        if path == "/api/apps":
+            conn = store.connect()
+            try:
+                app_paths = _app_overrides(conn)
+            finally:
+                conn.close()
+            self._json({"apps": apps.all_apps(app_paths)})
+            return
+
+        if path == "/api/app-info":
+            plat = (qs.get("platform") or [""])[0]
+            force = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
+            conn = store.connect()
+            try:
+                app_paths = _app_overrides(conn)
+            finally:
+                conn.close()
+            info = apps.app_info(plat, app_paths.get(plat), force=force)
+            self._json({"ok": True, "info": info})
+            return
+
+        if path == "/api/open-url":
+            res = apps.open_url((qs.get("url") or [""])[0])
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/import/cockpit":
+            plat = (qs.get("platform") or ["trae_cn"])[0]
+            source = (qs.get("source") or ["local"])[0]
+            conn = store.connect()
+            try:
+                self._json(transfer.list_importable(conn, plat, source=source))
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/export/accounts":
+            plat = (qs.get("platform") or [""])[0]
+            conn = store.connect()
+            try:
+                res = transfer.export_accounts(conn, plat)
+            finally:
+                conn.close()
+            self._json(res)
+            return
+
+        if path == "/api/accounts/trae/login/poll":
+            self._json(trae.poll_login((qs.get("id") or [""])[0]))
+            return
+
+        if path == "/api/accounts/oauth/poll":
+            self._json(oauth_login.poll_login((qs.get("id") or [""])[0]))
+            return
+
+        if path == "/api/accounts/minimax/login/poll":
+            login_id = (qs.get("id") or [""])[0]
+            res = mm_oauth.poll_login(login_id)
+            if res.get("status") == "done" and mm_oauth.claim_sync(login_id):
+                conn = store.connect()
+                synced_ok = False
+                try:
+                    synced = report.sync_platform(conn, mm.PLATFORM, with_quota=True, refresh_status=True) or {}
+                    res["account_count"] = synced.get("accounts", 0)
+                    synced_ok = synced.get("ok") is not False
+                    if not synced_ok:
+                        warn_msg = (synced.get("error")
+                                    or next((str(w) for w in (synced.get("warnings") or []) if w), "")
+                                    or "未知错误")
+                        res["warning"] = f"授权成功，但刷新额度失败：{warn_msg}"
+                except Exception as exc:
+                    res["warning"] = f"授权成功，但刷新额度失败：{exc}"
+                finally:
+                    conn.close()
+                    if not synced_ok:
+                        # 本次同步失败，释放 claim，下一次 done 轮询会重试全量同步。
+                        mm_oauth.release_sync(login_id)
+            self._json(res)
+            return
+
+        if path == "/api/accounts/xiaohuanxiong/login/poll":
+            self._json(xiaohuanxiong.poll_login((qs.get("id") or [""])[0]))
+            return
+
+        if path == "/api/accounts/oauth/reauth-target":
+            plat = (qs.get("platform") or [""])[0]
+            aid = (qs.get("account_id") or [""])[0]
+            acc = wb.find_account(plat, aid) if plat and aid else None
+            self._json({"ok": bool(acc), "platform": plat, "account_id": aid,
+                        "uid": (acc or {}).get("uid") or "", "name": (acc or {}).get("name") or ""})
+            return
+
+        if path == "/api/ro/hidden":
+            plat = (qs.get("platform") or [""])[0]
+            conn = store.connect()
+            try:
+                hidden = store.hidden_ro_accounts(conn)
+                rows = (store.load_accounts(conn).get(plat) or []) if plat else []
+                items = [{"account_id": r["account_id"], "name": r.get("name") or r["account_id"]}
+                         for r in rows if f"{plat}::{r['account_id']}" in hidden]
+                known = {it["account_id"] for it in items}
+                prefix = f"{plat}::" if plat else ""
+                for key in sorted(hidden):
+                    if plat and not key.startswith(prefix):
+                        continue
+                    p, _, aid = key.partition("::")
+                    if p and aid and aid not in known and (not plat or p == plat):
+                        items.append({"account_id": aid, "name": aid})
+            finally:
+                conn.close()
+            self._json({"ok": True, "items": items})
+            return
+
+        if path == "/api/tasks":
+            conn = store.connect()
+            try:
+                cfg = accounts.get_checkin_config(conn)
+                today = date.today().isoformat()
+                schedules = {}
+                for plat in scheduler.RO_PLATFORMS:
+                    for acc in scheduler._ro_accounts(plat, force=True):
+                        aid = str(acc.get("id") or "")
+                        if not aid:
+                            continue
+                        minute = accounts.ensure_ro_schedule(conn, plat, aid, cfg)
+                        schedules[f"{plat}::{aid}"] = {"minute": minute, "date": today}
+                self._json({"stats": report.checkin_stats(conn),
+                            "config": cfg,
+                            "accounts": [a for a in accounts.list_accounts(conn) if a.get("platform") == trae.PLATFORM],
+                            "schedules": schedules,
+                            "logs": accounts.recent_logs(conn, 40)})
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/logs":
+            try:
+                limit = int((qs.get("limit") or ["200"])[0])
+            except (TypeError, ValueError):
+                limit = 200
+            try:
+                offset = int((qs.get("offset") or ["0"])[0])
+            except (TypeError, ValueError):
+                offset = 0
+            conn = store.connect()
+            try:
+                res = logs_mod.list_checkin_logs(
+                    conn, limit=limit, offset=offset,
+                    platform=(qs.get("platform") or [""])[0].strip(),
+                    status=(qs.get("status") or [""])[0].strip(),
+                    action=(qs.get("action") or [""])[0].strip(),
+                    q=(qs.get("q") or [""])[0],
+                )
+            finally:
+                conn.close()
+            self._json(res)
+            return
+
+        if path == "/api/logs/runtime":
+            try:
+                lines = int((qs.get("lines") or ["400"])[0])
+            except (TypeError, ValueError):
+                lines = 400
+            self._json(logs_mod.read_runtime_log(lines=lines))
+            return
+
+        if path == "/api/checkin/config":
+            conn = store.connect()
+            try:
+                self._json(accounts.get_checkin_config(conn))
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/checkin/history":
+            plat = (qs.get("platform") or [""])[0]
+            acc_id = (qs.get("account_id") or [""])[0]
+            recs = {}
+
+            def _better(cur, new):
+                if cur is None:
+                    return True
+                cur_ok = cur.get("status") in ("success", "already_checked")
+                new_ok = new.get("status") in ("success", "already_checked")
+                return (not cur_ok and new_ok) or (cur_ok == new_ok and (new.get("at") or "") > (cur.get("at") or ""))
+
+            conn = store.connect()
+            try:
+                for l in store.account_checkin_logs(conn, acc_id, 60):
+                    d = l.get("date") or str(l.get("ts") or "")[:10]
+                    rec = {"date": d, "status": l.get("status") or "", "credit": l.get("credit"),
+                           "message": l.get("message") or "", "at": str(l.get("ts") or "")[11:19],
+                           "source": "local"}
+                    if _better(recs.get(d), rec):
+                        recs[d] = rec
+                st = store.ro_checkin_state(conn).get(f"{plat}::{acc_id}")
+                if st and st.get("date"):
+                    d = st["date"]
+                    rec = {"date": d, "status": st.get("status") or "", "credit": st.get("credit"),
+                           "message": st.get("message") or "", "at": (st.get("at") or "")[11:19],
+                           "source": "local"}
+                    if _better(recs.get(d), rec):
+                        recs[d] = rec
+            finally:
+                conn.close()
+            match_names: list[str] = []
+            extra_ids: list[str] = []
+            conn2 = store.connect()
+            try:
+                if plat == trae.PLATFORM:
+                    m = accounts.get_account(conn2, acc_id)
+                    if m:
+                        if m.get("name"):
+                            match_names.append(str(m["name"]))
+                        try:
+                            extra = json.loads(m.get("extra") or "{}")
+                        except (TypeError, ValueError):
+                            extra = {}
+                        if isinstance(extra, dict) and extra.get("cockpit_id"):
+                            extra_ids.append(str(extra["cockpit_id"]))
+                else:
+                    for r in (store.load_accounts(conn2).get(plat) or []):
+                        if r.get("account_id") == acc_id and r.get("name"):
+                            match_names.append(str(r["name"]))
+                            break
+            finally:
+                conn2.close()
+            for c in cockpit.account_checkin_history(plat, acc_id, 60,
+                                                     match_names=match_names, extra_ids=extra_ids):
+                d = c.get("date")
+                if d and _better(recs.get(d), c):
+                    recs[d] = c
+            cutoff = (date.today() - timedelta(days=13)).isoformat()
+            hist = sorted(recs.values(), key=lambda x: (x["date"], x.get("at") or ""), reverse=True)
+            hist = [h for h in hist if (h.get("date") or "") >= cutoff][:14]
+            self._json({"ok": True, "platform": plat, "account_id": acc_id, "history": hist, "days": 14})
+            return
+
+        if path == "/api/account-sync/preview":
+            src = (qs.get("source") or [""])[0]
+            self._json(convert.preview(src))
+            return
+
+        if path == "/api/sessions":
+            try:
+                self._json(sessions.list_sessions())
+            except Exception as exc:
+                self._json({"ok": False, "error": f"读取本机会话失败：{exc}"}, 500)
+            return
+
+        if path == "/api/sessions/sync-config":
+            try:
+                self._json(sessions.get_sync_config())
+            except Exception as exc:
+                self._json({"ok": False, "error": f"读取会话同步配置失败：{exc}"}, 500)
+            return
+
+        if path == "/api/sessions/pick-folder":
+            prompt = (qs.get("prompt") or ["选择新的工作区目录"])[0]
+            default = (qs.get("default") or [""])[0]
+            res = sessions.pick_folder(prompt=prompt, default_dir=default)
+            self._json(res, 200 if res.get("ok") or res.get("cancelled") else 400)
+            return
+
+        if path == "/api/platform-refresh/config":
+            conn = store.connect()
+            try:
+                self._json(platform_refresh.get_public(conn))
+            except Exception as exc:
+                self._json({"ok": False, "error": f"读取刷新配置失败：{exc}"}, 500)
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/xhx/claim/config":
+            key = (qs.get("key") or [""])[0]
+            res = xiaohuanxiong.get_claim_config(key)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/xhx/claim/status":
+            key = (qs.get("key") or [""])[0]
+            res = xiaohuanxiong.claim_status(key)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/xhx-claim":
+            key = (qs.get("key") or [""])[0]
+            if not xiaohuanxiong.claim_session_valid(key):
+                self._send(404, ("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">"
+                                 "<title>领取会话无效</title><body style=\"font-family:-apple-system,sans-serif;padding:40px;color:#374151\">"
+                                 "<h2>领取会话无效或已过期</h2><p>请回到 TokenDeck 重新点击「领取每日积分」。</p>"
+                                 "</body></html>").encode("utf-8"), "text/html; charset=utf-8")
+                return
+            full = os.path.join(WEB_DIR, "xhx_claim.html")
+            try:
+                with open(full, "rb") as fh:
+                    self._send(200, fh.read(), "text/html; charset=utf-8")
+            except OSError:
+                self._send(500, b"claim page missing", "text/plain; charset=utf-8")
+            return
+
+        name = "index.html" if path in ("/", "") else path.lstrip("/")
+        full = os.path.normpath(os.path.join(WEB_DIR, name))
+        if not full.startswith(WEB_DIR) or not os.path.isfile(full):
+            self._send(404, b"not found", "text/plain; charset=utf-8")
+            return
+        ext = os.path.splitext(full)[1]
+        with open(full, "rb") as fh:
+            self._send(200, fh.read(), MIME.get(ext, "application/octet-stream"))
+
+    # ---------- POST ----------
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"ok": False, "error": "请求体不是有效的 JSON"}, 400)
+            return
+        if not isinstance(payload, dict):
+            self._json({"ok": False, "error": "请求体必须是 JSON 对象"}, 400)
+            return
+
+        if path == "/api/xhx/claim/complete":
+            res = xiaohuanxiong.complete_claim(
+                str(payload.get("key") or ""),
+                granted_points=payload.get("granted_points"),
+                available_points=payload.get("available_points"),
+                already=bool(payload.get("already")),
+            )
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/accounts/xiaohuanxiong/claim/start":
+            res = xiaohuanxiong.create_claim_session(str(payload.get("account_id") or ""))
+            if res.get("ok"):
+                port = getattr(self.server, "server_port", 8765)
+                res["url"] = f"http://127.0.0.1:{port}/xhx-claim?key={res.get('key')}"
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/open-url":
+            res = apps.open_url(payload.get("url"))
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/accounts/oauth/start":
+            try:
+                res = oauth_login.start_login(str(payload.get("platform") or ""),
+                                              str(payload.get("reauth_account_id") or "") or None)
+            except oauth_login.OAuthError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"发起授权失败：{exc}"}, 400)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/accounts/oauth/cancel":
+            self._json(oauth_login.cancel_login(str(payload.get("login_id") or "")))
+            return
+
+        if path == "/api/accounts/minimax/login/start":
+            try:
+                res = mm_oauth.start_login(str(payload.get("reauth_account_id") or "") or None,
+                                           str(payload.get("region") or "") or None)
+            except mm_oauth.MMPollError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"发起 MiniMax 授权失败：{exc}"}, 400)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/accounts/minimax/login/cancel":
+            self._json(mm_oauth.cancel_login(str(payload.get("login_id") or "")))
+            return
+
+        if path == "/api/accounts/xiaohuanxiong/login/start":
+            try:
+                self._json(xiaohuanxiong.start_login(str(payload.get("reauth_account_id") or "") or None))
+            except Exception as exc:
+                self._json({"ok": False, "error": f"发起商汤小浣熊授权失败：{exc}"}, 400)
+            return
+
+        if path == "/api/accounts/xiaohuanxiong/login/cancel":
+            self._json(xiaohuanxiong.cancel_login(str(payload.get("login_id") or "")))
+            return
+
+        if path == "/api/sync":
+            if not _sync_lock.acquire(blocking=False):
+                self._json({"error": "正在同步中"}, 429)
+                return
+            try:
+                conn = store.connect()
+                try:
+                    try:
+                        info = report.sync(conn, with_quota=bool(payload.get("quota") or payload.get("refresh")),
+                                           refresh_quota=bool(payload.get("refresh")))
+                    except Exception as exc:
+                        info = {"ok": False, "warnings": [f"同步失败：{exc}"], "error": str(exc)}
+                finally:
+                    conn.close()
+                self._json(info)
+            finally:
+                _sync_lock.release()
+            return
+
+        if path == "/api/accounts/trae/login/start":
+            try:
+                self._json(trae.start_login())
+            except Exception as exc:
+                self._json({"error": f"发起登录失败：{exc}"}, 500)
+            return
+
+        # ---- 平台账号：单账号刷新 / 签到 / 隐藏 ----
+        if path == "/api/ro/refresh":
+            plat = str(payload.get("platform") or "")
+            acc_id = str(payload.get("account_id") or "")
+            if not plat or not acc_id:
+                self._json({"ok": False, "error": "缺少参数"}, 400)
+                return
+            if plat not in ({trae.PLATFORM, mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM, *wb.SUPPORTED}):
+                self._json({"ok": False, "error": "该平台暂不支持刷新额度"}, 400)
+                return
+            if plat == trae.PLATFORM:
+                conn = store.connect()
+                try:
+                    acc = accounts.get_account(conn, acc_id)
+                    if not acc:
+                        self._json({"ok": False, "error": "未找到该账号的登录凭据"}, 400)
+                        return
+                    try:
+                        detail = trae.refresh_account_credits(conn, acc_id, acc)
+                    except Exception as exc:
+                        try:
+                            report.sync_platform(conn, plat)
+                        except Exception:
+                            pass
+                        self._json({"ok": False, "error": str(exc) or "额度查询失败"}, 400)
+                        return
+                    if detail.get("checked_in"):
+                        accounts.mark_checked_in(conn, acc_id)
+                    report.sync_platform(conn, plat)
+                finally:
+                    conn.close()
+                self._json({"ok": True, "remaining": detail.get("total"), "total": detail.get("total_amount"),
+                            "next_expiry": trae.earliest_expiry(detail)})
+                return
+            if plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM):
+                mod = mm if plat == mm.PLATFORM else (huaweiyundao if plat == huaweiyundao.PLATFORM else xiaohuanxiong)
+                dacc = mod.find_account(acc_id, force=True)
+                if not dacc:
+                    if plat == mm.PLATFORM:
+                        msg_missing = "未找到该账号的登录凭据，请点击重新授权"
+                    elif plat == huaweiyundao.PLATFORM:
+                        msg_missing = "未找到该账号的登录凭据，请打开 CodeArts Agent 重新登录"
+                    else:
+                        msg_missing = "未找到该账号的登录凭据，请打开商汤小浣熊客户端重新登录"
+                    self._json({"ok": False, "error": msg_missing}, 400)
+                    return
+                raw = mod.quota(dacc)
+                sq = cockpit.summarize_quota(plat, raw)
+                if raw.get("error") or sq.get("error") or sq.get("status") in ("error", "failed", "invalid"):
+                    msg = raw.get("error") or sq.get("error") or "额度查询失败，请检查该账号登录状态"
+                    if raw.get("auth") or sq.get("status") == "invalid" or cockpit.is_auth_error(msg):
+                        if plat == mm.PLATFORM:
+                            msg = "登录已过期，请点击重新授权"
+                        elif plat == huaweiyundao.PLATFORM:
+                            msg = "华为云码道登录已过期，请打开 CodeArts Agent 重新登录"
+                        else:
+                            msg = "小浣熊登录已过期，请打开商汤小浣熊客户端重新登录"
+                    conn = store.connect()
+                    try:
+                        existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(plat) or [])}
+                        oldq = (existing.get(acc_id) or {}).get("quota") or {}
+                        merged = dict(oldq)
+                        invalid = sq.get("status") == "invalid" or cockpit.is_auth_error(msg)
+                        merged["status"] = "invalid" if invalid else "error"
+                        merged["error"] = msg
+                        merged["checked_at"] = int(time.time())
+                        store.update_account_quota(conn, plat, acc_id, merged)
+                    finally:
+                        conn.close()
+                    self._json({"ok": False, "error": msg}, 400)
+                    return
+                conn = store.connect()
+                try:
+                    store.update_account_quota(conn, plat, acc_id, sq)
+                    try:
+                        st = mod.status_for(dacc)
+                        mod.persist_status(conn, {acc_id: st}, date.today().isoformat())
+                    except Exception:
+                        pass
+                finally:
+                    conn.close()
+                self._json({"ok": True, "remaining": sq.get("remaining"), "total": sq.get("total"),
+                            "next_expiry": sq.get("next_expiry")})
+                return
+            if plat in cockpit.WB_RESOURCE_PLATFORMS:
+                wacc = wb.find_account(plat, acc_id, force=True)
+                if not wacc:
+                    self._json({"ok": False, "error": "未找到该账号的本地登录数据，请确认已在客户端登录或重新导入"}, 400)
+                    return
+                sq = cockpit.wb_resource_quota(plat, acc_id)
+                raw = sq
+            else:
+                self._json({"ok": False, "error": "该平台暂不支持刷新额度"}, 400)
+                return
+            if raw.get("error") or sq.get("status") in ("error", "failed", "invalid"):
+                # 刷新失败也要把失效/异常状态写回账号库，避免继续保留旧的“正常”快照
+                if plat in cockpit.WB_RESOURCE_PLATFORMS:
+                    conn = store.connect()
+                    try:
+                        existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(plat) or [])}
+                        oldq = (existing.get(acc_id) or {}).get("quota") or {}
+                        merged = dict(oldq)
+                        msg = raw.get("error") or "额度查询失败"
+                        invalid = sq.get("status") == "invalid" or cockpit.is_auth_error(msg)
+                        merged["status"] = "invalid" if invalid else "error"
+                        merged["error"] = msg
+                        merged["checked_at"] = sq.get("checked_at") or int(time.time())
+                        store.update_account_quota(conn, plat, acc_id, merged)
+                    finally:
+                        conn.close()
+                self._json({"ok": False, "error": raw.get("error") or "额度查询失败，请检查该账号登录状态后重试"}, 400)
+                return
+            conn = store.connect()
+            try:
+                store.update_account_quota(conn, plat, acc_id, sq)
+                if plat in wb.SUPPORTED:
+                    try:
+                        wacc = wb.find_account(plat, acc_id)
+                        st = wb.status_for(plat, wacc) if wacc else {}
+                        wb.persist_status(conn, plat, {acc_id: st}, date.today().isoformat())
+                    except Exception:
+                        pass
+            finally:
+                conn.close()
+            self._json({"ok": True, "remaining": sq.get("remaining"), "total": sq.get("total"),
+                        "next_expiry": sq.get("next_expiry")})
+            return
+
+        if path == "/api/ro/checkin":
+            plat = str(payload.get("platform") or "")
+            acc_id = str(payload.get("account_id") or "")
+            if plat in wb.SUPPORTED or plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM):
+                conn = store.connect()
+                try:
+                    res = scheduler.run_ro_checkin(conn, plat, acc_id, action="manual")
+                finally:
+                    conn.close()
+                if res.get("ok"):
+                    self._json(res)
+                else:
+                    self._json({"ok": False, "error": res.get("message") or res.get("error") or "签到失败",
+                                "auth": bool(res.get("auth") or res.get("status") == "invalid")}, 400)
+                return
+            if plat != trae.PLATFORM:
+                self._json({"ok": False, "error": "该平台暂不支持直接签到"}, 400)
+                return
+            conn = store.connect()
+            try:
+                managed = accounts.get_account(conn, acc_id)
+            finally:
+                conn.close()
+            if managed and managed.get("platform") == trae.PLATFORM:
+                conn = store.connect()
+                try:
+                    res = scheduler.run_checkin(conn, acc_id, action="manual")
+                    report.sync_platform(conn, trae.PLATFORM)
+                finally:
+                    conn.close()
+                if res.get("ok"):
+                    self._json(res)
+                else:
+                    self._json({"ok": False, **res,
+                                "error": res.get("error") or res.get("message") or "签到失败",
+                                "auth": bool(res.get("auth") or res.get("status") == "invalid")}, 400)
+                return
+            cands = transfer.read_cockpit_trae_accounts(force=True)
+            cand = next((c for c in cands if c["cockpit_id"] == acc_id or c["uid"] == acc_id), None)
+            if not cand:
+                # 兼容 cockpit 账号 id 与本地文件 id 不一致的情况：用 overview 里的名字兜底匹配
+                conn0 = store.connect()
+                try:
+                    rows = store.load_accounts(conn0).get(plat) or []
+                    row = next((r for r in rows if r["account_id"] == acc_id), None)
+                finally:
+                    conn0.close()
+                if row:
+                    cand = next((c for c in cands if c["name"] == row["name"]), None)
+            if not cand:
+                self._json({"ok": False, "error": "未找到该账号的登录数据，无法完成签到"}, 400)
+                return
+            conn = store.connect()
+            try:
+                imp = transfer.import_from_cockpit(conn, plat, [cand["cockpit_id"]], source="cockpit")
+                if not imp.get("ok") or not imp.get("results"):
+                    self._json({"ok": False, "error": imp.get("error") or "导入失败"}, 400)
+                    return
+                managed_id = imp["results"][0]["id"]
+                res = scheduler.run_checkin(conn, managed_id, action="manual")
+                report.sync_platform(conn, plat)
+                res["managed_id"] = managed_id
+                res["import_action"] = imp["results"][0]["action"]
+                res["refresh"] = imp["results"][0].get("refresh")
+            finally:
+                conn.close()
+            if res.get("ok"):
+                self._json(res)
+            else:
+                self._json({"ok": False, **res,
+                            "error": res.get("error") or res.get("message") or "签到失败",
+                            "auth": bool(res.get("auth") or res.get("status") == "invalid")}, 400)
+            return
+
+        if path == "/api/wb/checkin-all":
+            plat = str(payload.get("platform") or "")
+            if plat not in wb.SUPPORTED:
+                self._json({"ok": False, "error": "该平台暂不支持本工具直接签到"}, 400)
+                return
+            conn = store.connect()
+            try:
+                items = scheduler.run_ro_all(conn, plat, action="manual")
+            finally:
+                conn.close()
+            res = {
+                "ok": True, "total": len(items),
+                "success": sum(1 for r in items if r.get("ok") and not r.get("skipped") and r.get("status") == "success"),
+                "already": sum(1 for r in items if r.get("status") == "already_checked"),
+                "inactive": sum(1 for r in items if r.get("status") == "inactive"),
+                "failed": sum(1 for r in items if not r.get("ok") and r.get("status") != "inactive"),
+                "items": items,
+            }
+            self._json(res)
+            return
+
+        if path == "/api/wb/refresh-status":
+            plat = str(payload.get("platform") or "")
+            if plat not in wb.SUPPORTED:
+                self._json({"ok": False, "error": "该平台暂不支持签到状态刷新"}, 400)
+                return
+            res = wb.refresh_status(plat)
+            conn = store.connect()
+            try:
+                wb.persist_status(conn, plat, res.get("items") or {}, date.today().isoformat())
+            finally:
+                conn.close()
+            self._json(res)
+            return
+
+        if path == "/api/mm/checkin-all":
+            plat = mm.PLATFORM
+            conn = store.connect()
+            try:
+                items = scheduler.run_ro_all(conn, plat, action="manual")
+            finally:
+                conn.close()
+            res = {
+                "ok": True, "total": len(items),
+                "success": sum(1 for r in items if r.get("ok") and not r.get("skipped") and r.get("status") == "success"),
+                "already": sum(1 for r in items if r.get("status") == "already_checked"),
+                "inactive": sum(1 for r in items if r.get("status") == "inactive"),
+                "failed": sum(1 for r in items if not r.get("ok") and r.get("status") != "inactive"),
+                "items": items,
+            }
+            self._json(res)
+            return
+
+        if path == "/api/mm/refresh-status":
+            plat = mm.PLATFORM
+            res = mm.refresh_status(plat)
+            conn = store.connect()
+            try:
+                mm.persist_status(conn, res.get("items") or {}, date.today().isoformat())
+            finally:
+                conn.close()
+            self._json(res)
+            return
+
+        if path == "/api/open-cockpit":
+            res = apps.open_cockpit()
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/account-meta":
+            plat = str(payload.get("platform") or "").strip()
+            acc_id = str(payload.get("account_id") or "").strip()
+            if not plat or not acc_id:
+                self._json({"ok": False, "error": "缺少参数"}, 400)
+                return
+            conn = store.connect()
+            try:
+                item = store.set_account_meta(conn, plat, acc_id,
+                                              payload.get("alias"), payload.get("tag"))
+            finally:
+                conn.close()
+            self._json({"ok": True, "meta": item})
+            return
+
+        if path == "/api/ro/hide":
+            plat = str(payload.get("platform") or "")
+            acc_id = str(payload.get("account_id") or "")
+            if not plat or not acc_id:
+                self._json({"ok": False, "error": "缺少参数"}, 400)
+                return
+            hidden = payload.get("hidden", True) is not False
+            conn = store.connect()
+            try:
+                store.set_ro_hidden(conn, plat, acc_id, hidden)
+            finally:
+                conn.close()
+            self._json({"ok": True})
+            return
+
+        if path == "/api/platform-sync":
+            plat = str(payload.get("platform") or "").strip()
+            if not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)):
+                self._json({"ok": False, "error": "该平台暂不支持自动检测账号"}, 400)
+                return
+            conn = store.connect()
+            try:
+                # 添加账号轮询只检测新增账号，福利/签到状态刷新交给后台 platform_refresh，避免反复请求。
+                res = report.sync_platform(conn, plat, with_quota=False, refresh_status=False)
+            finally:
+                conn.close()
+            self._json({"ok": True, "platform": plat, "accounts": res.get("accounts", 0),
+                        "ids": res.get("ids") or []})
+            return
+
+        if path == "/api/import/cockpit":
+            plat = str(payload.get("platform") or trae.PLATFORM)
+            source = str(payload.get("source") or "local")
+            conn = store.connect()
+            try:
+                res = transfer.import_from_cockpit(conn, plat, payload.get("ids"), source=source)
+            finally:
+                conn.close()
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/import/json":
+            plat = str(payload.get("platform") or trae.PLATFORM)
+            raw_text = str(payload.get("text") or "").strip()
+            try:
+                obj = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                self._json({"ok": False, "error": f"JSON 解析失败：{exc}"}, 400)
+                return
+            conn = store.connect()
+            try:
+                res = transfer.import_payload(conn, plat, obj)
+            finally:
+                conn.close()
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/export/save":
+            plat = str(payload.get("platform") or trae.PLATFORM)
+            masked = bool(payload.get("masked"))
+            conn = store.connect()
+            try:
+                res = transfer.save_export(conn, plat, masked=masked)
+            finally:
+                conn.close()
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/open-app":
+            plat = str(payload.get("platform") or "").strip()
+            conn = store.connect()
+            try:
+                app_paths = _app_overrides(conn)
+            finally:
+                conn.close()
+            res = apps.open_platform(plat, app_paths.get(plat))
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/app-path":
+            plat = str(payload.get("platform") or "").strip()
+            raw = str(payload.get("path") or "").strip()
+            if not plat or plat not in apps.PLATFORM_APPS:
+                self._json({"ok": False, "error": "未知平台"}, 400)
+                return
+            if raw:
+                p = os.path.expanduser(raw)
+                if not p.endswith(".app") or not os.path.isdir(p):
+                    self._json({"ok": False, "error": "请填写有效的 .app 应用路径（例如 /Applications/Trae CN.app）"}, 400)
+                    return
+                raw = p
+            conn = store.connect()
+            try:
+                app_paths = _store_app_override(conn, plat, raw)
+                info = apps.app_info(plat, app_paths.get(plat), force=True)
+            finally:
+                conn.close()
+            self._json({"ok": True, "info": info})
+            return
+
+        if path == "/api/app-path/pick":
+            plat = str(payload.get("platform") or "").strip()
+            if not plat or plat not in apps.PLATFORM_APPS:
+                self._json({"ok": False, "error": "未知平台"}, 400)
+                return
+            label = report.label(plat) if plat in apps.PLATFORM_APPS else plat
+            picked = apps.pick_app(f"为「{label}」选择本机应用")
+            if not picked.get("ok"):
+                self._json(picked, 400 if not picked.get("cancelled") else 200)
+                return
+            conn = store.connect()
+            try:
+                app_paths = _store_app_override(conn, plat, picked["path"])
+                info = apps.app_info(plat, app_paths.get(plat), force=True)
+            finally:
+                conn.close()
+            self._json({"ok": True, "info": info, "picked": picked["path"]})
+            return
+
+        if path == "/api/checkin/config":
+            conn = store.connect()
+            try:
+                cfg, err = accounts.set_checkin_config(conn, payload or {})
+            finally:
+                conn.close()
+            if err:
+                self._json({"error": err}, 400)
+                return
+            scheduler.reset_state()
+            self._json({"ok": True, "config": cfg})
+            return
+
+        if path == "/api/checkin/run-all":
+            plat = payload.get("platform") or None
+            if plat is not None and plat not in ({trae.PLATFORM, *wb.SUPPORTED, mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM}):
+                self._json({"ok": False, "error": "不支持的签到平台"}, 400)
+                return
+            conn = store.connect()
+            try:
+                res = scheduler.run_all(conn, only_due=False, platform=plat)
+                if not plat or plat == trae.PLATFORM:
+                    report.sync_platform(conn, trae.PLATFORM)
+            finally:
+                conn.close()
+            done = sum(1 for x in res if x.get("ok") and not x.get("skipped") and x.get("status") != "inactive")
+            skipped = sum(1 for x in res if x.get("skipped") and x.get("status") != "inactive")
+            inactive = sum(1 for x in res if x.get("status") == "inactive")
+            failed = sum(1 for x in res if not x.get("ok") and x.get("status") != "inactive")
+            _rt_log(f"[签到] {plat or '全部平台'}：成功 {done} · 跳过 {skipped} · 不可签到 {inactive} · 失败 {failed}")
+            self._json({"results": res})
+            return
+
+        if path == "/api/checkin/refresh-status":
+            conn = store.connect()
+            results = {}
+            today = date.today().isoformat()
+            try:
+                for acc in accounts.list_accounts(conn):
+                    if acc.get("platform") != trae.PLATFORM or not acc.get("has_token"):
+                        continue
+                    full = accounts.get_account(conn, acc["id"])
+                    try:
+                        detail = trae.refresh_account_credits(conn, acc["id"], full)
+                        checked = bool(detail.get("checked_in"))
+                        fields = {"status": "ok", "last_error": None}
+                        if checked:
+                            accounts.update_account(conn, acc["id"], **fields)
+                            accounts.mark_checked_in(conn, acc["id"], today)
+                        elif acc.get("last_checkin_date") != today:
+                            fields.update({"last_checkin_date": today,
+                                           "last_checkin_status": "pending",
+                                           "last_checkin_message": "尚未签到"})
+                            accounts.update_account(conn, acc["id"], **fields)
+                        else:
+                            accounts.update_account(conn, acc["id"], **fields)
+                        results[acc["id"]] = {"ok": True, "checked_in": checked, "total": detail.get("total")}
+                    except trae.TraeAuthError as exc:
+                        accounts.update_account(conn, acc["id"], status="invalid", last_error=str(exc)[:300])
+                        results[acc["id"]] = {"ok": False, "auth": True, "error": str(exc)}
+                    except Exception as exc:
+                        results[acc["id"]] = {"ok": False, "error": str(exc)}
+                report.sync_platform(conn, trae.PLATFORM)
+            finally:
+                conn.close()
+            self._json({"ok": True, "results": results})
+            return
+
+        if path == "/api/accounts/credits/refresh":
+            only_pf = payload.get("platform") or None
+            if only_pf and only_pf != trae.PLATFORM:
+                self._json({"ok": False, "error": "该平台暂无积分查询"}, 400)
+                return
+            conn = store.connect()
+            results = {}
+            try:
+                for acc in accounts.list_accounts(conn):
+                    if acc.get("platform") != trae.PLATFORM or not acc.get("has_token"):
+                        continue
+                    if only_pf and acc.get("platform") != only_pf:
+                        continue
+                    full = accounts.get_account(conn, acc["id"])
+                    try:
+                        detail = trae.refresh_account_credits(conn, acc["id"], full)
+                        if detail.get("checked_in"):
+                            accounts.mark_checked_in(conn, acc["id"])
+                        results[acc["id"]] = {"ok": True, "total": detail.get("total")}
+                    except trae.TraeAuthError as exc:
+                        accounts.update_account(conn, acc["id"], status="invalid", last_error=str(exc)[:300])
+                        results[acc["id"]] = {"ok": False, "auth": True, "error": str(exc)}
+                    except Exception as exc:
+                        results[acc["id"]] = {"ok": False, "error": str(exc)}
+                report.sync_platform(conn, trae.PLATFORM)
+            finally:
+                conn.close()
+            self._json({"ok": True, "results": results})
+            return
+
+        if path == "/api/account-sync":
+            src = str(payload.get("source") or "").strip()
+            conn = store.connect()
+            try:
+                res = convert.sync_accounts(conn, src, with_quota=bool(payload.get("with_quota", True)))
+            finally:
+                conn.close()
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/sessions/open":
+            plat = str(payload.get("platform") or "").strip()
+            sid = str(payload.get("id") or "").strip()
+            what = str(payload.get("what") or "dir").strip()
+            res = sessions.open_session_target(plat, sid, what)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/sessions/rebind":
+            plat = str(payload.get("platform") or "").strip()
+            old_dir = str(payload.get("old_dir") or "").strip()
+            new_dir = str(payload.get("new_dir") or "").strip()
+            res = sessions.rebind_workspace(plat, old_dir, new_dir)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/sessions/delete":
+            plat = str(payload.get("platform") or "").strip()
+            sid = str(payload.get("id") or "").strip()
+            res = sessions.delete_session(plat, sid)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/sessions/delete-workspace":
+            plat = str(payload.get("platform") or "").strip()
+            cwd = str(payload.get("cwd") or "")
+            res = sessions.delete_workspace_sessions(plat, cwd)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/sessions/delete-blank":
+            res = sessions.delete_blank_sessions()
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/platform-refresh/config":
+            plat = str(payload.get("platform") or "").strip()
+            qm = payload.get("quota_minutes", None)
+            am = payload.get("account_minutes", None)
+            conn = store.connect()
+            try:
+                res = platform_refresh.set_config(conn, plat, qm, am)
+            finally:
+                conn.close()
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/platform-refresh/run":
+            plat = str(payload.get("platform") or "").strip()
+            kind = str(payload.get("kind") or "").strip()
+            conn = store.connect()
+            try:
+                res = platform_refresh.run_refresh(conn, plat, kind, reason="manual")
+            finally:
+                conn.close()
+            if res.get("ok"):
+                _rt_log(f"[自动刷新] {plat} {kind}：{res.get('message') or '完成'}")
+            else:
+                _rt_log(f"[自动刷新] {plat} {kind} 失败：{res.get('error') or '未知错误'}")
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/sessions/sync-config":
+            if "enabled" not in payload:
+                self._json({"ok": False, "error": "缺少 enabled 参数"}, 400)
+                return
+            res = sessions.set_sync_config(bool(payload.get("enabled")))
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/sessions/sync-now":
+            plat = str(payload.get("platform") or "workbuddy").strip()
+            if plat == "all":
+                res = sessions.sync_all_sessions(reason="manual", force=True)
+                if res.get("ok"):
+                    _rt_log(f"[会话同步] 全部平台：处理 {int(res.get('moved_total') or 0)} 个会话")
+                else:
+                    _rt_log(f"[会话同步] 全部平台失败：{res.get('error') or '未知错误'}")
+            elif plat in sessions.SYNC_PLATFORMS:
+                res = sessions.sync_workbuddy_sessions(reason="manual", force=True, platform=plat)
+                if res.get("ok"):
+                    _rt_log(f"[会话同步] {plat}：{res.get('message') or ('处理 %s 个会话' % int(res.get('moved_total') or 0))}")
+                else:
+                    _rt_log(f"[会话同步] {plat} 失败：{res.get('error') or '未知错误'}")
+            else:
+                self._json({"ok": False, "error": "不支持的同步平台"}, 400)
+                return
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        # /api/accounts/<id>/<action>
+        if path.startswith("/api/accounts/"):
+            parts = [p for p in path.split("/") if p]
+            if len(parts) == 4:
+                _, _, acc_id, action = parts
+                self._account_action(acc_id, action, payload)
+                return
+
+        self._json({"error": "not found"}, 404)
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) == 3 and parts[:2] == ["api", "accounts"]:
+            conn = store.connect()
+            try:
+                old = accounts.get_account(conn, parts[2])
+                ok = accounts.delete_account(conn, parts[2])
+                if ok and old and old.get("platform") == trae.PLATFORM:
+                    report.sync_platform(conn, trae.PLATFORM)
+            finally:
+                conn.close()
+            self._json({"ok": ok})
+            return
+        self._json({"error": "not found"}, 404)
+
+    def _account_action(self, acc_id: str, action: str, payload: dict):
+        conn = store.connect()
+        try:
+            acc = accounts.get_account(conn, acc_id)
+            if not acc:
+                self._json({"error": "账号不存在"}, 404)
+                return
+
+            if action == "checkin":
+                res = scheduler.run_checkin(conn, acc_id, action="manual")
+                try:
+                    report.sync_platform(conn, acc["platform"])
+                except Exception:
+                    pass
+                self._json(res)
+                return
+
+            if action == "credits":
+                if acc.get("platform") != trae.PLATFORM:
+                    self._json({"error": "该平台暂无积分查询"}, 400)
+                    return
+                try:
+                    detail = trae.refresh_account_credits(conn, acc_id, acc)
+                except Exception as exc:
+                    self._json({"ok": False, "error": f"刷新失败：{exc}"}, 400)
+                    return
+                if detail.get("checked_in"):
+                    accounts.mark_checked_in(conn, acc_id)
+                try:
+                    report.sync_platform(conn, acc["platform"])
+                except Exception:
+                    pass
+                self._json({"ok": True, "credit_detail": detail})
+                return
+
+            if action == "schedule":
+                # 兼容旧的 minute 字段：直接指定分钟等于缩窄窗口
+                minute = payload.get("minute")
+                ws = payload.get("window_start")
+                we = payload.get("window_end")
+                try:
+                    if minute is not None and ws is None and we is None:
+                        ws, we = int(minute), int(minute) + 1
+                    elif ws is not None and we is not None:
+                        ws, we = int(ws), int(we)
+                        if we <= ws:
+                            self._json({"error": "结束时间必须晚于开始时间"}, 400)
+                            return
+                except (TypeError, ValueError):
+                    self._json({"error": "参数格式不正确"}, 400)
+                    return
+                try:
+                    new_acc = accounts.update_schedule(
+                        conn, acc_id,
+                        enabled=payload.get("enabled"),
+                        window_start=ws,
+                        window_end=we,
+                        max_retries=payload.get("max_retries"),
+                        retry_interval=payload.get("retry_interval"),
+                        reschedule=bool(payload.get("reschedule")),
+                    )
+                except (TypeError, ValueError):
+                    self._json({"error": "参数格式不正确"}, 400)
+                    return
+                self._json({"ok": True, "account": accounts._public(
+                    {k: v for k, v in (new_acc or {}).items() if k not in ("access_token", "refresh_token", "device_key", "extra")}
+                ) if new_acc else None})
+                return
+
+            if action == "rename":
+                name = str(payload.get("name") or "").strip()[:40]
+                if name:
+                    accounts.update_account(conn, acc_id, name=name)
+                    try:
+                        report.sync_platform(conn, acc["platform"])
+                    except Exception:
+                        pass
+                self._json({"ok": True})
+                return
+
+            self._json({"error": "unknown action"}, 400)
+        finally:
+            conn.close()
+
+
+def serve(port: int = 8765):
+    scheduler.start()
+    platform_refresh.start()
+    trae.cleanup_sessions()
+    sessions.start_sync_watcher()
+    try:
+        sessions.prune_session_backups()
+    except Exception:
+        pass
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"TokenDeck 已启动：http://127.0.0.1:{port}")
+    print("Ctrl+C 停止")
+    _rt_log("后端服务已就绪，开始监听请求")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+    finally:
+        httpd.server_close()

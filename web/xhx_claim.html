@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>商汤小浣熊 · 每日积分领取</title>
+<script>
+window.AliyunCaptchaConfig = { region: "cn", prefix: "hk1r5l" };
+</script>
+<script type="text/javascript" src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>
+<style>
+  :root { --bg: #f6f4ef; --card: #fff; --ink: #1f2937; --muted: #6b7280; --line: #e5e7eb; --brand: #f26b1d; --brand-2: #ff8a3d; --ok: #059669; --err: #dc2626; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: radial-gradient(1200px 600px at 50% -10%, #ffe9d6 0%, var(--bg) 55%); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif; color: var(--ink); display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .wrap { width: 100%; max-width: 460px; }
+  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; font-weight: 700; font-size: 15px; color: #374151; }
+  .brand .dot { width: 30px; height: 30px; border-radius: 10px; background: var(--brand); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 15px; }
+  .card { background: var(--card); border: 1px solid rgba(243, 109, 29, .14); border-radius: 18px; box-shadow: 0 18px 50px rgba(120, 80, 40, .12); padding: 24px; }
+  h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; line-height: 1.6; }
+  .acct { margin: 16px 0 14px; padding: 10px 12px; background: #fff7f1; border: 1px solid #ffe1cc; border-radius: 12px; font-size: 13px; display: flex; justify-content: space-between; gap: 10px; }
+  .acct b { color: #c2410c; }
+  .points-pill { display: inline-flex; align-items: baseline; gap: 4px; margin: 2px 0 14px; }
+  .points-pill b { font-size: 38px; line-height: 1; color: var(--brand); font-weight: 800; letter-spacing: -.5px; }
+  .points-pill span { color: var(--muted); font-size: 13px; }
+  .status { border-radius: 12px; padding: 11px 13px; font-size: 13px; line-height: 1.6; background: #f9fafb; border: 1px solid var(--line); color: #4b5563; margin-bottom: 14px; word-break: break-word; }
+  .status.ok { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+  .status.err { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+  .status.work { background: #fff7ed; border-color: #fed7aa; color: #9a3412; }
+  .btn { appearance: none; border: 0; border-radius: 12px; padding: 12px 18px; font-size: 15px; font-weight: 700; cursor: pointer; width: 100%; background: linear-gradient(135deg, var(--brand), var(--brand-2)); color: #fff; box-shadow: 0 8px 20px rgba(242, 107, 29, .26); transition: transform .08s ease, opacity .15s ease; }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .55; cursor: not-allowed; box-shadow: none; }
+  .hint { margin-top: 12px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+  .hint a { color: #c2410c; word-break: break-all; }
+  .success-box { display: none; text-align: center; padding: 8px 0 2px; }
+  .success-box.show { display: block; }
+  .success-ico { width: 58px; height: 58px; border-radius: 50%; background: #ecfdf5; color: var(--ok); display: flex; align-items: center; justify-content: center; margin: 0 auto 12px; font-size: 30px; font-weight: 800; }
+  .success-title { font-size: 20px; font-weight: 800; color: #065f46; margin-bottom: 4px; }
+  .success-pts { font-size: 34px; font-weight: 800; color: var(--brand); margin: 6px 0; }
+  .success-sub { color: var(--muted); font-size: 13px; line-height: 1.7; }
+  .hidden { display: none !important; }
+  #captcha-element { margin-top: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand"><span class="dot">浣</span><span>商汤小浣熊 · 每日积分领取</span></div>
+  <div class="card">
+    <div id="main-view">
+      <h1>领取今日每日积分</h1>
+      <div class="sub"> TokenDeck 已为你准备好领取上下文，点击下方按钮按官方流程完成验证即可到账。</div>
+      <div class="acct"><span>账号</span><b id="account-name">—</b></div>
+      <div class="points-pill"><b id="points-num">+300</b><span>积分 · 领取后有效期 7 天</span></div>
+      <div id="status" class="status work">正在准备今日领取…</div>
+      <div id="captcha-element"></div>
+      <button id="claim-btn" class="btn hidden" type="button" disabled>领取积分</button>
+      <div id="error-actions" class="hint hidden">
+        <a href="javascript:location.reload()">重新加载领取页面</a> · 也可以前往 <a href="https://xiaohuanxiong.com/work" target="_blank" rel="noopener">xiaohuanxiong.com/work</a> 「资源用量 › 积分明细」手动领取
+      </div>
+      <div class="hint">领取每天 24:00 前有效。验证由阿里云验证码提供；若未弹出滑块，点击后会自动完成验证。</div>
+    </div>
+    <div id="success-view" class="success-box">
+      <div class="success-ico">✓</div>
+      <div class="success-title">每日积分领取成功</div>
+      <div class="success-points" id="success-points"></div>
+      <div class="success-sub">积分已到账并同步到 TokenDeck，页面将自动关闭并刷新 TokenDeck。<br><span id="autoclose-hint">如未自动关闭，请手动关闭本页并回到 TokenDeck。</span></div>
+      <div class="hint"><a href="javascript:window.close()">立即关闭本页</a> · <a href="https://xiaohuanxiong.com/work" target="_blank" rel="noopener">打开小浣熊网页版</a></div>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var params = new URLSearchParams(window.location.search);
+  var KEY = params.get("key") || "";
+  var CFG = null, PREP = null, captchaInstance = null, busy = false, done = false;
+  var captchaAttempts = 0;
+  var startedAt = Date.now();
+  var $ = function (id) { return document.getElementById(id); };
+
+  function setStatus(text, cls) {
+    var el = $("status");
+    if (!el) return;
+    el.textContent = text;
+    el.className = "status" + (cls ? " " + cls : "");
+  }
+  function showError(text) {
+    setStatus(text, "err");
+    $("error-actions").classList.remove("hidden");
+    var btn = $("claim-btn");
+    if (btn) btn.disabled = false;
+    busy = false;
+  }
+  async function showAlready() {
+    done = true;
+    setStatus("今日每日积分已领取，无需重复领取。TokenDeck 已自动刷新。", "ok");
+    var btn = $("claim-btn");
+    if (btn) btn.classList.add("hidden");
+    busy = false;
+    try {
+      await postJson("/api/xhx/claim/complete", { "Content-Type": "application/json" },
+        { key: KEY, already: true });
+    } catch (_) { /* 通知 TokenDeck 失败不影响已领取结果 */ }
+    setTimeout(function () {
+      try { window.close(); } catch (_) {}
+      setTimeout(function () {
+        var hint = $("autoclose-hint");
+        if (hint) hint.textContent = "今日已领取，可手动关闭本页；TokenDeck 已自动刷新。";
+      }, 600);
+    }, 900);
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  async function postJson(url, headers, body) {
+    var resp = await fetch(url, { method: "POST", headers: headers, body: JSON.stringify(body || {}) });
+    var text = await resp.text();
+    var data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { message: text }; }
+    return { status: resp.status, ok: resp.ok, data: data };
+  }
+
+  async function onClaimed(data) {
+    done = true;
+    var granted = data.granted_points != null ? data.granted_points : (PREP && PREP.points) || (CFG && CFG.points) || 300;
+    var available = data.available_points;
+    $("main-view").classList.add("hidden");
+    $("success-view").classList.add("show");
+    $("success-points").textContent = "+" + granted + " 积分" + (available != null ? " · 当前可用 " + available : "");
+    try {
+      await postJson("/api/xhx/claim/complete", { "Content-Type": "application/json" },
+        { key: KEY, granted_points: granted, available_points: available });
+    } catch (e) { /* 到账已成功，同步失败时可稍后刷新 */ }
+    setStatus("领取成功", "ok");
+    var btn2 = $("claim-btn");
+    if (btn2) btn2.classList.add("hidden");
+    // 领取完成后自动关闭领取页；浏览器若限制脚本关闭标签页，则保留本成功页并提示手动关闭。
+    setTimeout(function () {
+      try { window.close(); } catch (_) {}
+      setTimeout(function () {
+        var hint = $("autoclose-hint");
+        if (hint) hint.textContent = "领取成功，可手动关闭本页；TokenDeck 已自动刷新。";
+      }, 600);
+    }, 900);
+  }
+
+  async function captchaVerifyCallback(captchaVerifyParam) {
+    if (done) return { captchaResult: true, bizResult: true };
+    if (busy) return { captchaResult: false, bizResult: false };
+    busy = true;
+    setStatus("正在进行安全验证并领取积分…", "work");
+    var btn = $("claim-btn");
+    if (btn) btn.disabled = true;
+    try {
+      var r = await postJson(CFG.origin + "/api/web/points/v2/daily-claim",
+        Object.assign({}, CFG.headers, { "Content-Type": "application/json" }),
+        { claim_token: PREP.claim_token, captcha_param: captchaVerifyParam });
+      var j = r.data || {};
+      var code = j.code;
+      if (r.ok && code === 0 && j.data && j.data.status === "claimed") {
+        await onClaimed(j.data);
+        return { captchaResult: true, bizResult: true };
+      }
+      if (code === 1000204) {
+        await showAlready();
+        return { captchaResult: true, bizResult: true };
+      }
+      if (code === 1000201) {
+        // 官方流程：首次点击可能先返回 1000201 再弹出滑块；滑块拖完后 SDK 会再次回调。
+        captchaAttempts += 1;
+        setStatus(captchaAttempts >= 2
+          ? "安全验证仍未通过，请重新点击「领取积分」拖完滑块，或重新加载领取页面。"
+          : "请拖动滑块完成安全验证，验证通过后会自动领取积分。", "work");
+        $("error-actions").classList.toggle("hidden", captchaAttempts < 2);
+        var cbtn = $("claim-btn");
+        if (cbtn) cbtn.disabled = false;
+        busy = false;
+        return { captchaResult: false, bizResult: false };
+      }
+      var map = {
+        1000202: "验证服务暂不可用，请稍后重试或前往官网手动领取。",
+        1000203: "本次领取已过期，请重新加载领取页面。",
+        1000205: "领取正在处理中，请稍后回到 TokenDeck 刷新查看。",
+        1000206: "验证已通过，但领取失败，请稍后重新加载领取页面重试。",
+        1000207: "本次领取已过期，请重新加载领取页面。"
+      };
+      var msg = map[code] || (j.message || j.msg || ("领取失败（HTTP " + r.status + "）"));
+      showError(msg + (code != null ? "（code=" + code + "）" : ""));
+      return { captchaResult: code === 1000206, bizResult: false };
+    } catch (e) {
+      showError("领取请求失败（网络异常）：" + (e && e.message ? e.message : e));
+      return { captchaResult: false, bizResult: false };
+    }
+  }
+
+  function initCaptcha() {
+    if (typeof window.initAliyunCaptcha !== "function") {
+      showError("阿里云验证码组件加载失败，请检查网络或关闭拦截插件后重试；也可以直接到官网领取。");
+      return;
+    }
+    try {
+      window.initAliyunCaptcha({
+        SceneId: CFG.scene_id || "1pkmy0x3",
+        mode: "popup",
+        element: "#captcha-element",
+        button: "#claim-btn",
+        language: "cn",
+        slideStyle: { width: 320, height: 40 },
+        rem: Math.min(1, Math.max(0.72, (window.innerWidth - 48) / 320)),
+        getInstance: function (instance) { captchaInstance = instance; },
+        captchaVerifyCallback: captchaVerifyCallback,
+        onBizResultCallback: function (bizResult) {
+          if (bizResult === false && !done) {
+            var btn = $("claim-btn");
+            if (btn) btn.disabled = false;
+            busy = false;
+          }
+        },
+        onError: function (err) {
+          var detail = err && (err.msg || err.message || err.code);
+          showError("验证码组件初始化失败" + (detail ? "：" + detail : "") + "，请刷新重试或到官网领取。");
+        },
+        onClose: function (reason) {
+          if (reason === "userDismiss" && !busy && !done) {
+            setStatus("已取消安全验证，可再次点击「领取积分」重试。", "work");
+          }
+        }
+      });
+      var btn = $("claim-btn");
+      if (btn) { btn.classList.remove("hidden"); btn.disabled = false; }
+      setStatus("请点击下方「领取积分」按钮，按官方流程完成安全验证。", "work");
+    } catch (e) {
+      showError("验证码组件初始化异常：" + (e && e.message ? e.message : e) + "；请刷新重试或到官网领取。");
+    }
+  }
+
+  async function boot() {
+    if (!KEY) { showError("缺少领取会话参数，请回到 TokenDeck 重新点击领取。"); return; }
+    var cfgResp;
+    try {
+      var r = await fetch("/api/xhx/claim/config?key=" + encodeURIComponent(KEY), { cache: "no-store" });
+      cfgResp = await r.json();
+    } catch (e) { showError("读取领取会话失败：" + (e && e.message ? e.message : e)); return; }
+    if (!cfgResp || !cfgResp.ok) {
+      showError((cfgResp && cfgResp.error) || "领取会话无效或已过期，请回到 TokenDeck 重新发起。");
+      return;
+    }
+    CFG = cfgResp;
+    $("account-name").textContent = CFG.name || CFG.account_id || "—";
+    if (CFG.points) $("points-num").textContent = "+" + CFG.points;
+    try {
+      var prep = await postJson(CFG.origin + "/api/web/points/v2/daily-claim/prepare",
+        Object.assign({}, CFG.headers, { "Content-Type": "application/json" }), {});
+      var j = prep.data || {};
+      var code = j.code;
+      if (!prep.ok || code !== 0 || !j.data || !j.data.claim_token) {
+        if (code === 1000204 || /已领|already/i.test(String(j.message || j.msg || ""))) {
+          await showAlready();
+          return;
+        }
+        showError("准备领取失败" + (code != null ? "（code=" + code + "）" : "（HTTP " + prep.status + "）") + "：" +
+          (j.message || j.msg || "请稍后重试"));
+        return;
+      }
+      PREP = j.data;
+      if (PREP.points) $("points-num").textContent = "+" + PREP.points + (CFG.points && PREP.points !== CFG.points ? " / 今日 " + CFG.points : "");
+      setStatus("正在加载安全验证组件…", "work");
+      // 官方建议验证码 JS 加载与验证请求间隔大于 2 秒
+      await sleep(Math.max(0, 2200 - (Date.now() - startedAt)));
+      initCaptcha();
+    } catch (e) {
+      showError("准备领取失败（网络异常）：" + (e && e.message ? e.message : e));
+    }
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>
