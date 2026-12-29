@@ -57,7 +57,7 @@ open dist/TokenDeck.app               # 双击启动：自动拉起本地后端(
 - **原生壳**：Swift + WKWebView，**universal2（arm64 + x86_64）**，最低系统要求 macOS 14.0；关闭窗口即退出并结束后端进程，后端异常退出时壳自动重新拉起。
 - **内置后端**：构建时用 PyInstaller 打包 `TokenDeckBackend`（不依赖系统 `python3` / Xcode Command Line Tools；需要 `pip install -r requirements-backend.txt`），应用单独拷走也能运行；Apple Silicon 使用内置 arm64 后端，Intel 机在无内置 x86_64 后端时回退系统 `python3`。
 - 数据存到 `~/Library/Application Support/TokenDeck/data`；源码目录直接运行时仍使用 `./data` 与系统 `python3`。
-- 当前安装包为 ad-hoc 签名，首次打开如被 Gatekeeper 拦截请右键「打开」；内置后端最低支持 macOS 14.0。安装包已精简 Python 运行时（使用 Python 3.9 构建、裁剪未使用的 `lib-dynload` 扩展，并复用内置后端 web 资源），体积约 6 MB（旧版未内置后端的包约 2.6 MB）。
+- 当前安装包为 ad-hoc 签名，首次打开如被 Gatekeeper 拦截请右键「打开」；内置后端最低支持 macOS 14.0。安装包已精简 Python 运行时（使用 Python 3.9 构建、裁剪未使用的 `lib-dynload` 扩展、复用内置后端 web 资源，DMG 使用 LZFSE 压缩），体积约 5–8 MB（旧版未内置后端的包约 2.6 MB）。
 
 ### Windows
 
