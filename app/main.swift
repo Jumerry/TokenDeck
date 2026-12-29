@@ -18,7 +18,6 @@ func findProjectRoot() -> String? {
         candidates.append(dir.path)
         dir = dir.deletingLastPathComponent()
     }
-    candidates.append(FileManager.default.currentDirectoryPath)
     for c in candidates {
         let wool = (c as NSString).appendingPathComponent("wool")
         if FileManager.default.fileExists(atPath: wool) { return c }
@@ -140,16 +139,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func bundledBackendPath(_ root: String) -> String? {
-        // 内置后端按架构选择：arm64 用通用后端；Intel 仅当提供 x86_64 后端时使用，否则回退系统 python3
-        let backendDir = (root as NSString).appendingPathComponent("backend")
+        // 内置后端按架构目录区分：backend/macos-arm64 / backend/macos-x86_64
         #if arch(arm64)
-        let preferred = ["TokenDeckBackend", "TokenDeckBackend-arm64"]
+        let archDir = "macos-arm64"
         #else
-        let preferred = ["TokenDeckBackend-x86_64"]
+        let archDir = "macos-x86_64"
         #endif
-        for name in preferred {
-            let p = (backendDir as NSString).appendingPathComponent(name)
-            if FileManager.default.isExecutableFile(atPath: p) { return p }
+        let candidates = [
+            "backend/\(archDir)/TokenDeckBackend",
+            "backend/TokenDeckBackend/TokenDeckBackend",
+            "backend/TokenDeckBackend",
+        ]
+        for rel in candidates {
+            let p = (root as NSString).appendingPathComponent(rel)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: p, isDirectory: &isDir),
+               !isDir.boolValue,
+               FileManager.default.isExecutableFile(atPath: p) {
+                return p
+            }
         }
         return nil
     }
@@ -157,40 +165,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func startBackend() {
         guard let root = root else { return }
         if let p = backend, p.isRunning { return }
-        let task = Process()
-        task.currentDirectoryURL = URL(fileURLWithPath: root)
-        if let bundled = bundledBackendPath(root) {
-            task.executableURL = URL(fileURLWithPath: bundled)
-            task.arguments = ["serve", "--port", "\(PORT)"]
-        } else if FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") {
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            task.arguments = [(root as NSString).appendingPathComponent("wool"), "serve", "--port", "\(PORT)"]
-        } else {
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            task.arguments = ["python3", (root as NSString).appendingPathComponent("wool"), "serve", "--port", "\(PORT)"]
-        }
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["PYTHONUNBUFFERED"] = "1"
-        if usingBundledRuntime { env["WOOL_DATA_DIR"] = appSupportDataDir() }
-        task.environment = env
         let logDir = usingBundledRuntime ? appSupportDataDir() : (root as NSString).appendingPathComponent("data")
         try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
         let logPath = (logDir as NSString).appendingPathComponent("app-backend.log")
         FileManager.default.createFile(atPath: logPath, contents: nil)
-        if let fh = FileHandle(forWritingAtPath: logPath) {
-            task.standardInput = FileHandle.nullDevice
-            task.standardOutput = fh
-            task.standardError = fh
-        } else {
-            task.standardInput = FileHandle.nullDevice
+        let logHandle = FileHandle(forWritingAtPath: logPath)
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PYTHONUNBUFFERED"] = "1"
+        if usingBundledRuntime { env["WOOL_DATA_DIR"] = appSupportDataDir() }
+
+        func makeTask(_ exe: String, _ args: [String]) -> Process {
+            let task = Process()
+            task.currentDirectoryURL = URL(fileURLWithPath: root)
+            task.executableURL = URL(fileURLWithPath: exe)
+            task.arguments = args
+            task.environment = env
+            if let fh = logHandle {
+                task.standardInput = FileHandle.nullDevice
+                task.standardOutput = fh
+                task.standardError = fh
+            } else {
+                task.standardInput = FileHandle.nullDevice
+            }
+            return task
         }
-        do {
-            try task.run()
-            backend = task
-            backendStartedAt = Date()
-        } catch {
-            NSLog("启动后端失败: \(error)")
+
+        var attempts: [(String, [String])] = []
+        if let bundled = bundledBackendPath(root) {
+            attempts.append((bundled, ["serve", "--port", "\(PORT)"]))
+        }
+        if FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") {
+            attempts.append(("/usr/bin/python3", [(root as NSString).appendingPathComponent("wool"), "serve", "--port", "\(PORT)"]))
+        }
+        attempts.append(("/usr/bin/env", ["python3", (root as NSString).appendingPathComponent("wool"), "serve", "--port", "\(PORT)"]))
+
+        var lastError: Error?
+        for (exe, args) in attempts {
+            let task = makeTask(exe, args)
+            do {
+                try task.run()
+                backend = task
+                backendStartedAt = Date()
+                return
+            } catch {
+                lastError = error
+                let msg = "[TokenDeck] 启动后端失败（\(exe)）：\(error)\n"
+                if let data = msg.data(using: .utf8), let fh = logHandle {
+                    fh.seekToEndOfFile()
+                    fh.write(data)
+                }
+                NSLog("启动后端失败（\(exe)）: \(error)")
+            }
+        }
+        if let err = lastError, let fh = logHandle {
+            fh.seekToEndOfFile()
+            fh.write(Data("[TokenDeck] 所有后端启动方式均失败：\(err)\n".utf8))
         }
     }
 
