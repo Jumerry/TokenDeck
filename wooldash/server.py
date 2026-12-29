@@ -22,7 +22,11 @@ def _resolve_web_dir() -> str:
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
         candidates.append(os.path.join(exe_dir, "web"))
         candidates.append(os.path.join(exe_dir, "_internal", "web"))
-    candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web"))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates.append(os.path.join(root, "web"))
+    # 打包后的应用只保留内置后端时，源码 python 兜底也可复用 backend/*/_internal/web
+    for arch in ("macos-arm64", "macos-x86_64"):
+        candidates.append(os.path.join(root, "backend", arch, "_internal", "web"))
     for cand in candidates:
         if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "index.html")):
             return cand
