@@ -18,7 +18,7 @@ ZIP="$REL/TokenDeck-${VERSION}-macOS.zip"
 DMG="$REL/TokenDeck-${VERSION}-macOS.dmg"
 rm -f "$ZIP" "$DMG"
 ditto -c -k --sequesterRsrc --keepParent "$ROOT/dist/TokenDeck.app" "$ZIP"
-hdiutil create -volname "TokenDeck" -srcfolder "$REL/macos-stage" -ov -format UDZO "$DMG" >/dev/null
+hdiutil create -volname "TokenDeck" -srcfolder "$REL/macos-stage" -ov -format ULMO "$DMG" >/dev/null
 rm -rf "$REL/macos-stage"
 
 echo "built:"
