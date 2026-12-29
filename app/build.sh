@@ -38,9 +38,13 @@ if python3 -m PyInstaller --version >/dev/null 2>&1; then
   BACKEND_WORK="$ROOT/build/macos-backend-work"
   rm -rf "$BACKEND_DIST" "$BACKEND_WORK"
   python3 -m PyInstaller --noconfirm --clean --distpath "$BACKEND_DIST" --workpath "$BACKEND_WORK" "$ROOT/app/TokenDeckBackend.spec" >/dev/null
-  mkdir -p "$APP/Contents/Resources/wool/backend"
-  cp -R "$BACKEND_DIST/TokenDeckBackend" "$APP/Contents/Resources/wool/backend/TokenDeckBackend"
-  echo "bundled backend: $(du -sh "$APP/Contents/Resources/wool/backend/TokenDeckBackend" | cut -f1)"
+  HOST_ARCH="$(uname -m)"
+  [ "$HOST_ARCH" = "arm64" ] || HOST_ARCH="x86_64"
+  BACKEND_DIR="$APP/Contents/Resources/wool/backend/macos-$HOST_ARCH"
+  rm -rf "$APP/Contents/Resources/wool/backend"
+  mkdir -p "$BACKEND_DIR"
+  cp -R "$BACKEND_DIST/TokenDeckBackend/." "$BACKEND_DIR/"
+  echo "bundled backend ($HOST_ARCH): $(du -sh "$BACKEND_DIR" | cut -f1)"
 else
   echo "WARN: 未安装 PyInstaller，将不内置后端可执行文件（目标机器需要自带 python3）。" >&2
 fi
