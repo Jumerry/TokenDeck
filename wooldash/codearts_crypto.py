@@ -190,6 +190,32 @@ def ecdsa_p256_sign(private_d: int, message: bytes) -> bytes:
         return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
+def generate_p256_keypair_pem() -> tuple[str, str]:
+    """纯 Python 生成 P-256 密钥对，返回 PKCS#8 私钥 PEM 与 SPKI 公钥 PEM。"""
+    d = secrets.randbelow(_N - 1) + 1
+    x, y = _point_mul(d, _G)
+    priv_bytes = d.to_bytes(32, "big")
+    pub_bytes = b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+
+    # ECPrivateKey（RFC 5915）：version=1, privateKey, [1] publicKey
+    ec_priv = bytes.fromhex("020101") + b"\x04\x20" + priv_bytes + b"\xa1\x44" + b"\x03\x42\x00" + pub_bytes
+    ec_priv_seq = b"\x30\x6b" + ec_priv  # 内容 0x6b（107）字节
+    # PKCS#8 PrivateKeyInfo
+    alg = bytes.fromhex("301306072a8648ce3d020106082a8648ce3d030107")
+    priv_info = b"\x02\x01\x00" + alg + b"\x04\x6d" + ec_priv_seq
+    pkcs8 = b"\x30\x81\x87" + priv_info
+    # SubjectPublicKeyInfo
+    bitstr = b"\x03\x42\x00" + pub_bytes
+    spki = b"\x30\x59" + alg + bitstr
+
+    def pem(label: str, der: bytes) -> str:
+        b64 = base64.b64encode(der).decode("ascii")
+        lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+        return f"-----BEGIN {label}-----\n" + "\n".join(lines) + f"\n-----END {label}-----\n"
+
+    return pem("PRIVATE KEY", pkcs8), pem("PUBLIC KEY", spki)
+
+
 def jwk_to_private_int(jwk: dict) -> int:
     d = str((jwk or {}).get("d") or "")
     if not d:

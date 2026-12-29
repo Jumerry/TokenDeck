@@ -128,8 +128,11 @@ def pick_app(prompt: str = "选择要关联的应用") -> dict:
 def _open_external(target: str, as_app: bool = False) -> None:
     """跨平台打开网址 / 应用：macOS 用 open，Windows 用 os.startfile，其它用 webbrowser。"""
     if os.name == "nt":
-        os.startfile(target)  # type: ignore[attr-defined]
-        return
+        try:
+            os.startfile(target)  # type: ignore[attr-defined]
+            return
+        except OSError:
+            pass
     if sys.platform == "darwin":
         args = ["open", "-a", target] if as_app else ["open", target]
         subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)

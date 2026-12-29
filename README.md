@@ -51,7 +51,7 @@
 ```bash
 ./app/build.sh                        # 编译原生壳 + 内置后端 -> dist/TokenDeck.app（需要 PyInstaller）
 open dist/TokenDeck.app               # 双击启动：自动拉起本地后端(127.0.0.1:8765)并打开窗口
-./app/build_macos_release.sh 0.4.1    # 构建发布产物：release/TokenDeck-0.4.1-macOS.zip / .dmg
+./app/build_macos_release.sh 0.4.2    # 构建发布产物：release/TokenDeck-0.4.2-macOS.zip / .dmg
 ```
 
 - **原生壳**：Swift + WKWebView，**universal2（arm64 + x86_64）**，最低系统要求 macOS 14.0；关闭窗口即退出并结束后端进程，后端异常退出时壳自动重新拉起。
