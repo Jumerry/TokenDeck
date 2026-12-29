@@ -140,6 +140,10 @@ def _device_keypair() -> tuple[str, str]:
 
 
 def _mac_info() -> tuple[str, str, str]:
+    if os.name == "nt":
+        osver = f"Windows {platform.release() or platform.version()}".strip()
+        model = platform.machine() or "PC"
+        return "win", "Microsoft", osver, model
     try:
         ver = subprocess.check_output(["sw_vers", "-productVersion"], text=True, timeout=5).strip()
         osver = f"macOS {ver}"
@@ -445,6 +449,12 @@ def local_storage_paths() -> list[str]:
     if env:
         return [os.path.expanduser(env)]
     home = os.path.expanduser("~")
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA") or home
+        return [
+            os.path.join(appdata, "Trae CN", "User", "globalStorage", "storage.json"),
+            os.path.join(appdata, "Trae", "User", "globalStorage", "storage.json"),
+        ]
     return [
         os.path.join(home, "Library", "Application Support", "Trae CN", "User", "globalStorage", "storage.json"),
         os.path.join(home, "Library", "Application Support", "Trae", "User", "globalStorage", "storage.json"),
