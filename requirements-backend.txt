@@ -1,0 +1,2 @@
+# macOS 内置 Python 后端打包依赖（PyInstaller）
+pyinstaller>=6.0

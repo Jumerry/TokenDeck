@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 import urllib.parse
@@ -11,7 +12,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, xiaohuanxiong
 
-WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
+def _resolve_web_dir() -> str:
+    """定位 web 资源：兼容源码运行、PyInstaller onedir / onefile 打包。"""
+    candidates: list[str] = []
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", "")
+        if base:
+            candidates.append(os.path.join(base, "web"))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, "web"))
+        candidates.append(os.path.join(exe_dir, "_internal", "web"))
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web"))
+    for cand in candidates:
+        if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "index.html")):
+            return cand
+    return candidates[-1]
+
+
+WEB_DIR = _resolve_web_dir()
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
         ".png": "image/png", ".webp": "image/webp", ".ico": "image/x-icon"}

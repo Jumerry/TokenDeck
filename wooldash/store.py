@@ -4,11 +4,29 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import threading
 from datetime import date, datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.environ.get("WOOL_DATA_DIR") or os.path.join(ROOT, "data")
+
+
+def _default_data_dir() -> str:
+    env = os.environ.get("WOOL_DATA_DIR")
+    if env:
+        return os.path.expanduser(env)
+    if getattr(sys, "frozen", False):
+        if os.name == "nt":
+            base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
+        elif sys.platform == "darwin":
+            base = os.path.expanduser("~/Library/Application Support")
+        else:
+            base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        return os.path.join(base, "TokenDeck", "data")
+    return os.path.join(ROOT, "data")
+
+
+DATA_DIR = _default_data_dir()
 DB_PATH = os.path.join(DATA_DIR, "wool.db")
 
 SCHEMA = """

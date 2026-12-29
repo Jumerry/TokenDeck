@@ -2,6 +2,7 @@
 """PyInstaller 打包配置（Windows 桌面壳）。在仓库根目录执行：
 python -m PyInstaller --noconfirm --clean --distpath dist_windows --workpath build_windows app/TokenDeck.spec
 """
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
@@ -18,6 +19,19 @@ for pkg in ("webview",):
         hiddenimports += h
     except Exception:
         pass
+
+if sys.platform == "win32":
+    hiddenimports += [
+        "webview.platforms.edgechromium",
+        "webview.platforms.winforms",
+        "webview.platforms.win32",
+        "clr",
+        "clr_loader",
+        "tkinter",
+        "tkinter.ttk",
+        "tkinter.filedialog",
+        "tkinter.messagebox",
+    ]
 
 a = Analysis(
     [str(ROOT / "app" / "windows_app.py")],

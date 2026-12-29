@@ -139,18 +139,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView.load(URLRequest(url: BASE))
     }
 
+    func bundledBackendPath(_ root: String) -> String? {
+        // 内置后端按架构选择：arm64 用通用后端；Intel 仅当提供 x86_64 后端时使用，否则回退系统 python3
+        let backendDir = (root as NSString).appendingPathComponent("backend")
+        #if arch(arm64)
+        let preferred = ["TokenDeckBackend", "TokenDeckBackend-arm64"]
+        #else
+        let preferred = ["TokenDeckBackend-x86_64"]
+        #endif
+        for name in preferred {
+            let p = (backendDir as NSString).appendingPathComponent(name)
+            if FileManager.default.isExecutableFile(atPath: p) { return p }
+        }
+        return nil
+    }
+
     func startBackend() {
         guard let root = root else { return }
         if let p = backend, p.isRunning { return }
-        let py = FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") ? "/usr/bin/python3" : "/usr/bin/env"
         let task = Process()
         task.currentDirectoryURL = URL(fileURLWithPath: root)
-        if py == "/usr/bin/env" {
+        if let bundled = bundledBackendPath(root) {
+            task.executableURL = URL(fileURLWithPath: bundled)
+            task.arguments = ["serve", "--port", "\(PORT)"]
+        } else if FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") {
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            task.arguments = [(root as NSString).appendingPathComponent("wool"), "serve", "--port", "\(PORT)"]
+        } else {
             task.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             task.arguments = ["python3", (root as NSString).appendingPathComponent("wool"), "serve", "--port", "\(PORT)"]
-        } else {
-            task.executableURL = URL(fileURLWithPath: py)
-            task.arguments = [(root as NSString).appendingPathComponent("wool"), "serve", "--port", "\(PORT)"]
         }
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"

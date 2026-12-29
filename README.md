@@ -49,13 +49,15 @@
 ### macOS
 
 ```bash
-./app/build.sh                        # 编译原生壳 -> dist/TokenDeck.app（内含运行时）
+./app/build.sh                        # 编译原生壳 + 内置后端 -> dist/TokenDeck.app（需要 PyInstaller）
 open dist/TokenDeck.app               # 双击启动：自动拉起本地后端(127.0.0.1:8765)并打开窗口
-./app/build_macos_release.sh 0.4.0    # 构建发布产物：release/TokenDeck-0.4.0-macOS.zip / .dmg
+./app/build_macos_release.sh 0.4.1    # 构建发布产物：release/TokenDeck-0.4.1-macOS.zip / .dmg
 ```
 
-- **原生壳**：Swift + WKWebView（Apple Silicon / arm64），无第三方依赖；关闭窗口即退出并结束后端进程，后端异常退出时壳自动重新拉起；应用单独拷走时使用内置运行时，数据存到 `~/Library/Application Support/TokenDeck/data`。
-- 本地运行依赖系统 `python3`（macOS 一般随 Xcode Command Line Tools 提供）；当前安装包为 ad-hoc 签名，首次打开如被 Gatekeeper 拦截请右键「打开」。
+- **原生壳**：Swift + WKWebView，**universal2（arm64 + x86_64）**，最低系统要求 macOS 14.0；关闭窗口即退出并结束后端进程，后端异常退出时壳自动重新拉起。
+- **内置后端**：构建时用 PyInstaller 打包 `TokenDeckBackend`（不依赖系统 `python3` / Xcode Command Line Tools；需要 `pip install -r requirements-backend.txt`），应用单独拷走也能运行；Apple Silicon 使用内置 arm64 后端，Intel 机在无内置 x86_64 后端时回退系统 `python3`。
+- 数据存到 `~/Library/Application Support/TokenDeck/data`；源码目录直接运行时仍使用 `./data` 与系统 `python3`。
+- 当前安装包为 ad-hoc 签名，首次打开如被 Gatekeeper 拦截请右键「打开」；内置后端最低支持 macOS 14.0。
 
 ### Windows
 
@@ -65,6 +67,8 @@ powershell -ExecutionPolicy Bypass -File app\build_windows.ps1
 ```
 
 - Windows 桌面壳为 `app/windows_app.py`（pywebview / WebView2，窗口 1360×880），后端进程内启动，数据目录为 `%LOCALAPPDATA%\TokenDeck\data`（可用 `WOOL_DATA_DIR` 覆盖），运行日志追加到 `app-backend.log`。
+- **浏览器兜底**：pywebview 或 WebView2 不可用（或启动失败）时自动回退到系统默认浏览器，并保留一个小控制窗口维持后端进程；也可用 `TokenDeck.exe --browser` 或环境变量 `TOKENDECK_BROWSER=1` 强制使用浏览器模式。
+- **打包自检**：`TokenDeck.exe --selftest report.json` 会验证内置后端、静态资源与 pywebview/Edge 组件，CI 在打包后自动执行。
 - 安装包由 Inno Setup 脚本 `app/windows_installer.iss` 生成；Windows 用户需系统已安装 WebView2 Runtime（Windows 10/11 通常自带）。
 - **GitHub Actions**：`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发时，先校验标签与 `wooldash/version.py` 一致，再自动在 macOS 与 Windows runner 上构建并发布 `TokenDeck-<version>-macOS.zip / .dmg`、`TokenDeck-<version>-Windows.zip` 与 `TokenDeck-<version>-Windows-Setup.exe`。
 - **发布新版本流程**：修改 `wooldash/version.py` 的 `__version__` → 提交并推送代码 → 创建并推送 `vX.Y.Z` 标签（或手动触发 workflow 填写版本号）→ Actions 构建并创建 Release → 旧版本客户端启动即可自动检测到更新。

@@ -99,6 +99,8 @@ def app_info(platform: str, override: str | None = None, force: bool = False) ->
 
 def pick_app(prompt: str = "选择要关联的应用") -> dict:
     """弹出 macOS 原生应用选择框（osascript），返回用户选中的 .app 路径。"""
+    if os.name == "nt":
+        return {"ok": False, "error": "Windows 版暂不支持手动选择本机应用，可直接打开官网访问"}
     if not shutil.which("osascript"):
         return {"ok": False, "error": "当前系统不支持应用选择框"}
     script = f'POSIX path of (choose application with prompt "{prompt}")'
