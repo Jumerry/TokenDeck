@@ -211,6 +211,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(xiaohuanxiong.poll_login((qs.get("id") or [""])[0]))
             return
 
+        if path == "/api/accounts/huaweiyundao/login/poll":
+            self._json(huaweiyundao.poll_login((qs.get("id") or [""])[0]))
+            return
+
         if path == "/api/accounts/oauth/reauth-target":
             plat = (qs.get("platform") or [""])[0]
             aid = (qs.get("account_id") or [""])[0]
@@ -528,6 +532,17 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/accounts/xiaohuanxiong/login/cancel":
             self._json(xiaohuanxiong.cancel_login(str(payload.get("login_id") or "")))
+            return
+
+        if path == "/api/accounts/huaweiyundao/login/start":
+            try:
+                self._json(huaweiyundao.start_login(str(payload.get("reauth_account_id") or "") or None))
+            except Exception as exc:
+                self._json({"ok": False, "error": f"发起华为云码道授权失败：{exc}"}, 400)
+            return
+
+        if path == "/api/accounts/huaweiyundao/login/cancel":
+            self._json(huaweiyundao.cancel_login(str(payload.get("login_id") or "")))
             return
 
         if path == "/api/sync":
