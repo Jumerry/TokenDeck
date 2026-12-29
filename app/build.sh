@@ -18,7 +18,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
@@ -31,7 +31,27 @@ cp -R "$ROOT/wooldash" "$APP/Contents/Resources/wool/wooldash"
 cp -R "$ROOT/web" "$APP/Contents/Resources/wool/web"
 cp "$ROOT/assets/icons/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 find "$APP/Contents/Resources/wool" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
-swiftc -O -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$APP/Contents/MacOS/TokenDeck"
+
+# 优先打包独立后端可执行文件（不依赖系统 python3 / Command Line Tools）
+if python3 -m PyInstaller --version >/dev/null 2>&1; then
+  BACKEND_DIST="$ROOT/build/macos-backend-dist"
+  BACKEND_WORK="$ROOT/build/macos-backend-work"
+  rm -rf "$BACKEND_DIST" "$BACKEND_WORK"
+  python3 -m PyInstaller --noconfirm --clean --distpath "$BACKEND_DIST" --workpath "$BACKEND_WORK" "$ROOT/app/TokenDeckBackend.spec" >/dev/null
+  mkdir -p "$APP/Contents/Resources/wool/backend"
+  cp -R "$BACKEND_DIST/TokenDeckBackend" "$APP/Contents/Resources/wool/backend/TokenDeckBackend"
+  echo "bundled backend: $(du -sh "$APP/Contents/Resources/wool/backend/TokenDeckBackend" | cut -f1)"
+else
+  echo "WARN: 未安装 PyInstaller，将不内置后端可执行文件（目标机器需要自带 python3）。" >&2
+fi
+
+# 编译 universal2 原生壳（arm64 + x86_64），并显式指定最低系统版本
+TMPBIN="$(mktemp -d)"
+trap 'rm -rf "$TMPBIN"' EXIT
+swiftc -O -target arm64-apple-macos14.0 -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$TMPBIN/TokenDeck-arm64"
+swiftc -O -target x86_64-apple-macos14.0 -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$TMPBIN/TokenDeck-x86_64"
+lipo -create "$TMPBIN/TokenDeck-arm64" "$TMPBIN/TokenDeck-x86_64" -output "$APP/Contents/MacOS/TokenDeck"
+chmod +x "$APP/Contents/MacOS/TokenDeck"
 # ad-hoc 签名，避免 Gatekeeper 对本机编译产物报错
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 echo "built: $APP"
