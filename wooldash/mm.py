@@ -163,7 +163,10 @@ def _local_auth_files() -> list[tuple[str, str]]:
 
 def _local_identity(region: str) -> dict:
     home = os.path.expanduser("~")
-    base = os.path.join(home, "Library", "Application Support", "MiniMax")
+    if os.name == "nt":
+        base = os.path.join(os.environ.get("APPDATA") or home, "MiniMax")
+    else:
+        base = os.path.join(home, "Library", "Application Support", "MiniMax")
     candidates = []
     if region == "intl":
         candidates.append(os.path.join(base, "minimax-agent-intl-config.json"))
