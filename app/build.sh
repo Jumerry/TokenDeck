@@ -23,16 +23,15 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 PLIST
-# 把运行时拷进 bundle：应用单独拷走也能跑
+# 把源码运行时拷进 bundle（Intel 无内置后端或 PyInstaller 缺失时回退系统 python3 用）
 rm -rf "$APP/Contents/Resources/wool"
 mkdir -p "$APP/Contents/Resources/wool"
 cp "$ROOT/wool" "$APP/Contents/Resources/wool/wool"
 cp -R "$ROOT/wooldash" "$APP/Contents/Resources/wool/wooldash"
-cp -R "$ROOT/web" "$APP/Contents/Resources/wool/web"
 cp "$ROOT/assets/icons/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-find "$APP/Contents/Resources/wool" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
 # 优先打包独立后端可执行文件（不依赖系统 python3 / Command Line Tools）
+BACKEND_BUILT=0
 if python3 -m PyInstaller --version >/dev/null 2>&1; then
   BACKEND_DIST="$ROOT/build/macos-backend-dist"
   BACKEND_WORK="$ROOT/build/macos-backend-work"
@@ -44,10 +43,24 @@ if python3 -m PyInstaller --version >/dev/null 2>&1; then
   rm -rf "$APP/Contents/Resources/wool/backend"
   mkdir -p "$BACKEND_DIR"
   cp -R "$BACKEND_DIST/TokenDeckBackend/." "$BACKEND_DIR/"
+  # 精简未使用的 Python 扩展（保留 UTF-8/中文/SSL/SQLite/XML 等所需模块）
+  DYNLOAD="$BACKEND_DIR/_internal/python3.9/lib-dynload"
+  if [ -d "$DYNLOAD" ]; then
+    for name in _decimal _codecs_jp _codecs_hk _codecs_tw _codecs_kr _codecs_iso2022; do
+      rm -f "$DYNLOAD/${name}".*.so
+    done
+  fi
+  BACKEND_BUILT=1
   echo "bundled backend ($HOST_ARCH): $(du -sh "$BACKEND_DIR" | cut -f1)"
 else
   echo "WARN: 未安装 PyInstaller，将不内置后端可执行文件（目标机器需要自带 python3）。" >&2
 fi
+
+# 内置后端已带 web 资源；仅在无内置后端时复制外层 web 供源码运行
+if [ "$BACKEND_BUILT" = "0" ]; then
+  cp -R "$ROOT/web" "$APP/Contents/Resources/wool/web"
+fi
+find "$APP/Contents/Resources/wool" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
 # 编译 universal2 原生壳（arm64 + x86_64），并显式指定最低系统版本
 TMPBIN="$(mktemp -d)"
