@@ -101,12 +101,26 @@ def _decrypt_many_parallel(paths: list[str], key: str) -> dict:
         p = subprocess.run([sys.executable, "-c", _DECRYPT_HELPER],
                            input=json.dumps({"paths": paths, "root": root, "key": key}),
                            capture_output=True, text=True, timeout=30)
-        if p.returncode != 0:
-            return {}
-        data = json.loads(p.stdout or "[]")
-        return {str(k): v for k, v in data if isinstance(v, dict)}
+        if p.returncode == 0:
+            data = json.loads(p.stdout or "[]")
+            return {str(k): v for k, v in data if isinstance(v, dict)}
     except Exception:
-        return {}
+        pass
+    # Windows 无 fork 或子进程不可用时串行解密兜底
+    out: dict[str, dict] = {}
+    try:
+        from . import aesgcm
+        for path in paths:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    env = json.load(fh)
+                txt = aesgcm.decrypt_cockpit_envelope(env, key).decode("utf-8")
+                out[str(path)] = json.loads(txt)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
 
 
 def _norm_ts(value) -> int:

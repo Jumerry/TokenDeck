@@ -127,6 +127,11 @@ def _device_keypair() -> tuple[str, str]:
         return priv, pub
     except Exception:
         pass
+    try:
+        from . import codearts_crypto
+        return codearts_crypto.generate_p256_keypair_pem()
+    except Exception:
+        pass
     priv = subprocess.check_output(
         ["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
         text=True, timeout=10)

@@ -716,6 +716,20 @@ function copyPlainText(text, okMsg) {
   }
 }
 
+async function openExternalUrl(url, okMsg) {
+  const target = String(url || "").trim();
+  if (!target) return false;
+  try {
+    const res = await api("/api/open-url", { url: target });
+    if (res && res.ok === false) throw new Error(res.error || "打开浏览器失败");
+    if (okMsg) toast(okMsg);
+    return true;
+  } catch (e) {
+    toast("打开浏览器失败：" + (e.message || "请复制链接后手动打开"), 3600);
+    return false;
+  }
+}
+
 function appDisplayName(pid) {
   const i = APPS && APPS[pid];
   return i && i.app_name ? i.app_name : "";
@@ -4897,7 +4911,7 @@ async function startMiniMaxOAuth(reauth) {
     const intervalMs = Math.max(2, Number(r.interval_seconds) || 3) * 1000;
     LOGIN.timerMs = intervalMs;
     LOGIN.timer = setInterval(pollOAuth, intervalMs);
-    if (LOGIN.url) window.open(LOGIN.url, "_blank");
+    if (LOGIN.url) openExternalUrl(LOGIN.url);
   } catch (e) {
     if (btn) btn.disabled = false;
     $("#login-err").textContent = e.message || "发起 MiniMax 授权失败，请重试";
@@ -4946,7 +4960,7 @@ async function startXhxLogin(reauth) {
     const intervalMs = Math.max(1, Number(r.interval_seconds) || 1.5) * 1000;
     LOGIN.timerMs = intervalMs;
     LOGIN.timer = setInterval(pollOAuth, intervalMs);
-    if (r.url) window.open(r.url, "_blank");
+    if (r.url) openExternalUrl(r.url);
   } catch (e) {
     if (btn) btn.disabled = false;
     $("#login-err").textContent = e.message || "发起商汤小浣熊授权失败，请重试";
@@ -4990,14 +5004,14 @@ async function startOAuth(reauth) {
     $("#login-steps").hidden = false;
     setLoginCodeVisible(false, "");
     $("#add-wait-text").textContent = reauth ? "等待你在浏览器中完成重新授权…" : "等待你在浏览器中完成授权…";
-    $("#add-wait-tip").textContent = "授权页已在新窗口打开；如果没有自动弹出，可点下方「重新打开」。完成后会自动恢复。";
+    $("#add-wait-tip").textContent = "授权页已在默认浏览器中打开；如果没有自动弹出，可点下方「重新打开」。完成后会自动恢复。";
     $("#login-url").textContent = r.url || "";
     $("#btn-copy-url").hidden = false; $("#btn-copy-url").textContent = "复制链接";
     $("#btn-reopen").textContent = "重新打开";
     $("#btn-wait-sync").hidden = true;
     clearLoginTimer();
     LOGIN.timer = setInterval(pollOAuth, Math.max(1, Number(r.interval_seconds) || 2) * 1000);
-    if (r.url) window.open(r.url, "_blank");
+    if (r.url) openExternalUrl(r.url);
   } catch (e) {
     if (btn) btn.disabled = false;
     $("#login-err").textContent = e.message || "发起授权失败，请重试";
@@ -5023,13 +5037,13 @@ async function startLogin() {
       $("#login-done").hidden = true;
       $("#login-steps").hidden = false;
       $("#add-wait-text").textContent = "等待你在浏览器里完成 TRAE 登录…";
-      $("#add-wait-tip").textContent = "登录页已在新窗口打开；如果没有自动弹出，可点下方「重新打开」。";
+      $("#add-wait-tip").textContent = "登录页已在默认浏览器中打开；如果没有自动弹出，可点下方「重新打开」。";
       $("#login-url").textContent = r.url;
       $("#btn-copy-url").hidden = false; $("#btn-copy-url").textContent = "复制链接";
       $("#btn-reopen").textContent = "重新打开";
       $("#btn-wait-sync").hidden = true;
       LOGIN.timer = setInterval(pollLogin, 1500);
-      window.open(r.url, "_blank");
+      openExternalUrl(r.url);
     } catch (e) {
       if (btn) btn.disabled = false;
       $("#login-err").textContent = e.message;
@@ -5370,11 +5384,11 @@ document.addEventListener("click", async (e) => {
   }
   if (e.target.id === "btn-reopen") {
     if (LOGIN.oauth || LOGIN.mode === "reauth") {
-      if (LOGIN.url) window.open(LOGIN.url, "_blank");
+      if (LOGIN.url) openExternalUrl(LOGIN.url);
       return;
     }
     const pid = ADD_MODAL?.pid || "trae_cn";
-    if (pid === "trae_cn") { if (LOGIN.url) window.open(LOGIN.url, "_blank"); }
+    if (pid === "trae_cn") { if (LOGIN.url) openExternalUrl(LOGIN.url); }
     else openPlatform(pid, e.target);
     return;
   }
