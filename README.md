@@ -26,7 +26,7 @@
 | TRAE 国内版 | 官方 OAuth / PKCE 登录、本机 TRAE CN 客户端登录态（只读）导入 + 官方签到与积分接口 | 本工具独立托管账号、自动续期 token、每日签到、积分余额与分组明细 |
 | WorkBuddy 系列 | 官方客户端本地共享登录文件（只读）+ 本工具凭据库（官方 OAuth / JSON 导入 / 互转） | 四端均支持直连签到、状态刷新、额度明细、自动刷新与失效账号「重新授权」 |
 | MiniMax Code | 直连官方 API（国内 / 国际） | 签到、签到状态、额度包明细、官方设备码授权与登录过期「重新授权」；凭据来自本工具凭据库（官方授权 / 本机 MiniMax Code 客户端登录态只读导入 / Cockpit 一次性导入 / JSON 导入），支持 refresh_token 自动续期 |
-| 华为云码道 | 只读读取 CodeArts Agent 本机登录态（`state.vscdb`）+ 官方接口 | 活动福利「每日领取」、积分额度查询、自动签到 / 自动刷新；临时凭据过期用 refresh_token + DPoP 续期（续期副本只存本工具库），不修改 CodeArts 文件 |
+| 华为云码道 | 官方网页授权登录（IAM OAuth2 + PKCE + DPoP，本地回环回调）/ 只读读取 CodeArts Agent 本机登录态 + 官方接口 | 支持网页登录添加账号与重新授权、本机导入/JSON 导入；活动福利「每日领取」、积分额度查询、自动签到 / 自动刷新；临时凭据过期用 refresh_token + DPoP 续期（副本存本工具库），不修改 CodeArts 文件 |
 | 商汤小浣熊 | 官方网页授权（本地 loopback 回调）/ 只读读取桌面端 `auth.json` / 浏览器 Cookie / JSON 导入 | 积分余额与积分时效（到期日）查询、每日 300 积分状态查询、登录心跳续期、自动刷新；每日积分需完成官方阿里云验证码，TokenDeck 提供本机「领取每日积分」验证页，验证完成后自动关闭并刷新 |
 | Cockpit Tools（可选） | 只读账号文件一次性导入 / 只读 `~/.cockpit_tools/checkin_history.sqlite` | 仅用于导入账号与补全签到历史；运行时不依赖 Cockpit CLI，也不改写 Cockpit 文件 |
 
@@ -51,7 +51,7 @@
 ```bash
 ./app/build.sh                        # 编译原生壳 + 内置后端 -> dist/TokenDeck.app（需要 PyInstaller）
 open dist/TokenDeck.app               # 双击启动：自动拉起本地后端(127.0.0.1:8765)并打开窗口
-./app/build_macos_release.sh 0.4.2    # 构建发布产物：release/TokenDeck-0.4.2-macOS.zip / .dmg
+./app/build_macos_release.sh 0.4.3    # 构建发布产物：release/TokenDeck-0.4.3-macOS.zip / .dmg
 ```
 
 - **原生壳**：Swift + WKWebView，**universal2（arm64 + x86_64）**，最低系统要求 macOS 14.0；关闭窗口即退出并结束后端进程，后端异常退出时壳自动重新拉起。
@@ -134,7 +134,7 @@ docs/                平台对接与签到方法汇总等文档
 - **自动签到覆盖五个已接入平台家族**（TRAE 国内版、WorkBuddy 四端、MiniMax Code、华为云码道、商汤小浣熊）；周 / 月类目只做提醒、手动标记或跳转领取页。商汤小浣熊每日积分需官方验证码，自动任务只检查状态并提示手动领取。
 - 每日类目已领判定：本工具签到成功记录（TRAE / WorkBuddy / MiniMax / 华为云码道 / 商汤小浣熊）或 Cockpit 签到历史（success / already_checked）；周 / 月类目只能手动勾选。
 - MiniMax Code 支持读取本机 MiniMax Code 客户端登录态（`~/.minimax/auth/.../auth.json`，只读）导入，也可通过官方授权登录、从 Cockpit 一次性导入或 JSON 导入；凭据过期后在账号卡片 / 签到里点击「重新授权」完成官方设备码授权即可恢复。
-- 华为云码道不发起独立登录，读取 CodeArts Agent 本机登录态（`~/Library/Application Support/CodeArts Agent/User/globalStorage/state.vscdb`，只读）；登录过期或未登录时请先在 CodeArts Agent 中登录，再在 TokenDeck 刷新。邀请链接 / 对话任务 / 活动已读等客户端其他活动福利能力暂未接入。
+- 华为云码道支持官方网页授权登录（打开 `codearts.huaweicloud.com` 授权页，本地 127.0.0.1 回环回调完成登录），也支持读取 CodeArts Agent 本机登录态（`state.vscdb`，只读）导入；登录失效时可在账号卡片点击「重新授权」或打开 CodeArts Agent 重新登录后刷新。邀请链接 / 对话任务 / 活动已读等客户端其他活动福利能力暂未接入。
 - 商汤小浣熊读取本机桌面客户端 `auth.json`（只读）、浏览器 Cookie 或通过 JSON / 官方网页授权导入 token；2026-12-09 起每日 300 积分需完成官方阿里云无感 / 滑块验证，本工具不会伪造验证码或代答；积分明细上游只保留近 3 个月，早期奖励积分会按注册日估算到期时间并标注「预计到期」。
 - TRAE 国内版支持读取本机 TRAE CN 客户端登录态（`storage.json` 的 `iCubeAuthInfo://icube.cloudide`，只读）导入；客户端未登录时「从本机导入」列表为空，登录后刷新即可。
 - WorkBuddy Code 国际版会话支持浏览与删除，暂不支持更换工作区目录；重绑前会检测并拒绝在对应客户端运行时执行（请先退出客户端），删除会话前也建议退出对应客户端。

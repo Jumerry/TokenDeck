@@ -190,6 +190,17 @@ def ecdsa_p256_sign(private_d: int, message: bytes) -> bytes:
         return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
+def generate_p256_jwk() -> dict:
+    """生成 P-256 JWK 密钥对（供华为云 IAM DPoP 登录/续期使用）。"""
+    d = secrets.randbelow(_N - 1) + 1
+    x, y = _point_mul(d, _G)
+    priv = {"kty": "EC", "crv": "P-256", "x": _b64u(x.to_bytes(32, "big")),
+            "y": _b64u(y.to_bytes(32, "big")), "d": _b64u(d.to_bytes(32, "big"))}
+    pub = {"kty": "EC", "crv": "P-256", "x": _b64u(x.to_bytes(32, "big")),
+           "y": _b64u(y.to_bytes(32, "big"))}
+    return {"privateKeyJwk": priv, "publicKeyJwk": pub}
+
+
 def generate_p256_keypair_pem() -> tuple[str, str]:
     """纯 Python 生成 P-256 密钥对，返回 PKCS#8 私钥 PEM 与 SPKI 公钥 PEM。"""
     d = secrets.randbelow(_N - 1) + 1

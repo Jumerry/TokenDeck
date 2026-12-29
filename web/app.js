@@ -4774,10 +4774,10 @@ function openLogin(pid) {
     if ($("#add-m-cockpit-desc")) $("#add-m-cockpit-desc").textContent = "读取 Cockpit 中保存的账号，选择后导入到本工具账号库";
     $("#add-m-json-desc").textContent = "输入或上传之前从 TokenDeck 导出的账号 JSON";
   } else if (addPid === "huaweiyundao") {
-    $("#login-desc").textContent = "读取本机 CodeArts Agent 当前登录的账号，选择后导入。";
+    $("#login-desc").textContent = "在浏览器中打开华为云码道官方授权页，登录后自动回调并添加账号。";
     $("#add-callout-title").textContent = `${label}账号接入`;
-    $("#add-callout-text").textContent = "支持读取本机 CodeArts Agent 登录态导入，或通过 JSON 导入恢复账号。";
-    $("#add-m-login-desc").textContent = "打开 CodeArts Agent 完成登录后自动检测并添加";
+    $("#add-callout-text").textContent = "支持华为云官方授权登录、读取本机 CodeArts Agent 登录态导入或 JSON 导入；同一账号按 UID 去重。";
+    $("#add-m-login-desc").textContent = "打开华为云码道官方授权页，用华为账号登录后自动添加";
     $("#add-m-local-desc").textContent = "读取本机 CodeArts Agent 当前登录的账号，选择后导入到本工具账号库";
     $("#add-m-json-desc").textContent = "输入或上传之前从 TokenDeck 导出的账号 JSON";
   } else if (addPid === "xiaohuanxiong") {
@@ -4798,7 +4798,7 @@ function openLogin(pid) {
 }
 
 function isReauthPlatform(pid) {
-  return OAUTH_PLATFORMS.includes(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong";
+  return OAUTH_PLATFORMS.includes(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "huaweiyundao";
 }
 
 function openReauth(pid, accId, name) {
@@ -4815,6 +4815,7 @@ function openReauth(pid, accId, name) {
   const label = meta.label;
   const isMm = pid === "minimaxcode";
   const isXhx = pid === "xiaohuanxiong";
+  const isHw = pid === "huaweiyundao";
   $("#modal-login").hidden = false;
   setAddIcon(pid, meta);
   $("#add-title").textContent = `重新授权「${name || label}」`;
@@ -4822,7 +4823,9 @@ function openReauth(pid, accId, name) {
     ? "通过 MiniMax 官方授权码重新登录，成功后会自动更新该账号并刷新额度。"
     : isXhx
       ? "通过商汤小浣熊官方授权页重新登录，成功后会自动更新该账号并刷新额度。"
-      : "完成官方授权后会自动恢复该账号并刷新额度。";
+      : isHw
+        ? "通过华为云码道官方授权页重新登录，成功后会自动更新该账号并刷新额度。"
+        : "完成官方授权后会自动恢复该账号并刷新额度。";
   $("#login-desc").hidden = false;
   $("#login-err").hidden = true;
   $("#login-url").textContent = "";
@@ -4840,12 +4843,16 @@ function openReauth(pid, accId, name) {
     ? "点击下方按钮获取授权码，并在 MiniMax 官方授权页使用原账号完成授权；成功后会自动更新该账号的登录凭据。"
     : isXhx
       ? "点击下方按钮打开商汤小浣熊官方授权页，使用原账号完成授权；成功后会自动更新该账号的登录凭据。"
-      : "使用原账号完成官方授权后，本工具会自动更新该账号的登录凭据并刷新额度；不会改动其它账号。";
+      : isHw
+        ? "点击下方按钮打开华为云码道官方授权页，使用原账号完成授权；成功后会自动更新该账号的登录凭据。"
+        : "使用原账号完成官方授权后，本工具会自动更新该账号的登录凭据并刷新额度；不会改动其它账号。";
   if (note) note.textContent = isMm
     ? "授权在浏览器中完成，凭据只保存在本机；授权成功后会自动保存刷新凭据，后续到期可自动续期。"
     : isXhx
       ? "授权在浏览器中完成，凭据只保存在本机；仅更新要重新授权的原账号，不会改动其它账号。"
-      : "授权在浏览器中完成，凭据只保存在本机；同一账号在 WorkBuddy / WorkBuddy Code 的副本也会尝试一并恢复。";
+      : isHw
+        ? "授权在浏览器中完成，凭据只保存在本机；仅更新要重新授权的原账号，不会改动其它账号。"
+        : "授权在浏览器中完成，凭据只保存在本机；同一账号在 WorkBuddy / WorkBuddy Code 的副本也会尝试一并恢复。";
   const rb = $("#btn-reauth-start");
   rb.hidden = false; rb.disabled = false; rb.textContent = isMm ? "获取授权码并授权" : "打开授权页面";
   $("#btn-copy-url").hidden = false;
@@ -4863,6 +4870,7 @@ function closeLogin() {
   if (wasOAuth && lid) {
     const cancelUrl = provider === "minimax" ? "/api/accounts/minimax/login/cancel"
       : provider === "xhx" ? "/api/accounts/xiaohuanxiong/login/cancel"
+      : provider === "huawei" ? "/api/accounts/huaweiyundao/login/cancel"
       : "/api/accounts/oauth/cancel";
     api(cancelUrl, { login_id: lid }).catch(() => {});
   }
@@ -4968,10 +4976,58 @@ async function startXhxLogin(reauth) {
   }
 }
 
+async function startHuaweiLogin(reauth) {
+  const btn = reauth ? $("#btn-reauth-start") : $("#btn-start-login");
+  if (btn && btn.disabled) return;
+  if (reauth && (!LOGIN.reauth || !LOGIN.reauth.acc || LOGIN.reauth.pid !== "huaweiyundao")) {
+    $("#login-err").textContent = "缺少要重新授权的账号信息，请关闭后重试";
+    $("#login-err").hidden = false;
+    return;
+  }
+  if (btn) btn.disabled = true;
+  $("#login-err").hidden = true;
+  try {
+    const payload = {};
+    if (reauth) payload.reauth_account_id = LOGIN.reauth.acc;
+    const r = await api("/api/accounts/huaweiyundao/login/start", payload);
+    LOGIN.id = r.login_id;
+    LOGIN.url = r.url || "";
+    LOGIN.pid = "huaweiyundao";
+    LOGIN.provider = "huawei";
+    LOGIN.oauth = true;
+    LOGIN.userCode = "";
+    LOGIN.mode = reauth ? "reauth" : "add";
+    if (reauth) LOGIN.reauth = { ...LOGIN.reauth };
+    $("#login-desc").hidden = true;
+    $("#add-callout").hidden = true;
+    $("#add-methods").hidden = true;
+    $("#reauth-panel").hidden = true;
+    $("#login-done").hidden = true;
+    $("#login-steps").hidden = false;
+    setLoginCodeVisible(false, "");
+    $("#add-wait-text").textContent = reauth ? "等待你在浏览器中完成华为云码道重新授权…" : "等待你在浏览器中完成华为云码道授权…";
+    $("#add-wait-tip").textContent = "在打开的华为云官方授权页登录并确认授权后会自动跳回本机并添加账号；若页面未自动打开，可点「重新打开」或复制链接到浏览器打开。";
+    $("#login-url").textContent = r.url || "";
+    $("#btn-copy-url").hidden = false; $("#btn-copy-url").textContent = "复制链接";
+    $("#btn-reopen").hidden = false; $("#btn-reopen").textContent = "重新打开";
+    $("#btn-wait-sync").hidden = true;
+    clearLoginTimer();
+    const intervalMs = Math.max(1, Number(r.interval_seconds) || 1.5) * 1000;
+    LOGIN.timerMs = intervalMs;
+    LOGIN.timer = setInterval(pollOAuth, intervalMs);
+    if (r.url) openExternalUrl(r.url);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    $("#login-err").textContent = e.message || "发起华为云码道授权失败，请重试";
+    $("#login-err").hidden = false;
+  }
+}
+
 async function startOAuth(reauth) {
   const pid = reauth ? (LOGIN.reauth?.pid || "") : (ADD_MODAL.pid || "");
   if (pid === "minimaxcode") return startMiniMaxOAuth(reauth);
   if (pid === "xiaohuanxiong") return startXhxLogin(reauth);
+  if (pid === "huaweiyundao") return startHuaweiLogin(reauth);
   const btn = reauth ? $("#btn-reauth-start") : $("#btn-start-login");
   if (btn && btn.disabled) return;
   if (!pid || !isOAuthPlatform(pid)) {
@@ -5023,7 +5079,7 @@ async function startLogin() {
   const btn = $("#btn-start-login");
   if (btn && btn.disabled) return;
   const pid = ADD_MODAL.pid || "trae_cn";
-  if (isOAuthPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong") { return startOAuth(false); }
+  if (isOAuthPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "huaweiyundao") { return startOAuth(false); }
   if (btn) btn.disabled = true;
   $("#login-err").hidden = true;
   if (pid === "trae_cn") {
@@ -5101,7 +5157,9 @@ async function pollOAuth() {
       ? `/api/accounts/minimax/login/poll?id=${encodeURIComponent(lid)}`
       : LOGIN.provider === "xhx"
         ? `/api/accounts/xiaohuanxiong/login/poll?id=${encodeURIComponent(lid)}`
-        : `/api/accounts/oauth/poll?id=${encodeURIComponent(lid)}`;
+        : LOGIN.provider === "huawei"
+          ? `/api/accounts/huaweiyundao/login/poll?id=${encodeURIComponent(lid)}`
+          : `/api/accounts/oauth/poll?id=${encodeURIComponent(lid)}`;
     const r = await api(pollPath);
     if (LOGIN.id !== lid) return;
     if (r.status === "pending") {
