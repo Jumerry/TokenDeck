@@ -647,7 +647,7 @@ def _reload_local_account(platform: str, acc: dict) -> bool:
     """本地官方客户端账号：只读重新读取共享登录文件，绝不调用刷新接口。"""
     uid = str(acc.get("uid") or "")
     match = None
-    for a in _local_client_accounts(platform):
+    for a in _local_client_accounts(platform, force=True):
         if a.get("id") == acc.get("id") or (uid and str(a.get("uid") or "") == uid):
             match = a
             break
@@ -954,7 +954,7 @@ def _parse_shared_auth_file(path: str, platform: str = "") -> tuple[str, dict] |
     return uid, creds
 
 
-def _read_shared_auth_file(path: str, platform: str = "") -> tuple[str, dict] | None:
+def _read_shared_auth_file(path: str, platform: str = "", *, force: bool = False) -> tuple[str, dict] | None:
     """带 mtime 缓存的本地登录文件解析（含 WorkBuddy 桌面端加密字段解密）。"""
     # .logged-out 标记不在登录文件本身内，必须先于缓存判断，避免退出后仍命中旧缓存。
     if _auth_logged_out(path):
@@ -968,7 +968,7 @@ def _read_shared_auth_file(path: str, platform: str = "") -> tuple[str, dict] | 
     key = (path, platform)
     now = time.time()
     hit = _LOCAL_AUTH_CACHE.get(key)
-    if hit and hit[0] == sig and (hit[1] is not None or now - float(hit[2] or 0) < 30.0):
+    if not force and hit and hit[0] == sig and (hit[1] is not None or now - float(hit[2] or 0) < 30.0):
         return hit[1]
     result = _parse_shared_auth_file(path, platform)
     if result is not None or now - float((hit[2] if hit else 0) or 0) >= 5.0:
@@ -984,7 +984,7 @@ def _local_client_accounts(platform: str, force: bool = False) -> list[dict]:
     now = time.time()
     picked: dict[str, dict] = {}
     for path in _local_auth_paths(platform):
-        parsed = _read_shared_auth_file(path, platform=platform)
+        parsed = _read_shared_auth_file(path, platform=platform, force=force)
         if not parsed:
             continue
         uid, creds = parsed
@@ -1169,7 +1169,7 @@ def _adopt_newer_local_login(platform: str, acc: dict) -> bool:
     now = time.time()
     best = None
     best_rank = None
-    for c in _local_client_accounts(platform):
+    for c in _local_client_accounts(platform, force=True):
         if str(c.get("uid") or "").strip() != uid:
             continue
         if not c.get("refresh_token"):

@@ -447,6 +447,9 @@ class WorkBuddyTests(_support.IsolatedCase):
                      "expiresAt": (future + 3600) * 1000, "lastRefreshTime": future * 1000},
             "account": {"uid": "u-adopt", "enterpriseId": "team"},
         })
+        stamp = 1_700_000_000
+        os.utime(local, (stamp, stamp))
+        size = os.path.getsize(local)
         same = {"uid": "u-adopt", "enterprise_id": "team", "access_token": "old",
                 "refresh_token": "old-ref", "expires_at": future - 100,
                 "refresh_expires_at": future, "source": "oauth"}
@@ -463,16 +466,19 @@ class WorkBuddyTests(_support.IsolatedCase):
 
         # 仅 lastRefreshTime 更新（access 过期时间不更晚、refresh 过期也不更晚）也能采纳
         _support.write_json(local, {
-            "auth": {"accessToken": "newer-tok", "refreshToken": "newer-ref",
+            "auth": {"accessToken": "fresh-tok", "refreshToken": "fresh-ref",
                      "expiresAt": (future + 100) * 1000, "lastRefreshTime": future * 1000},
             "account": {"uid": "u-adopt", "enterpriseId": "team"},
         })
+        # A same-size rewrite can keep the timestamp on a coarse-resolution filesystem.
+        os.utime(local, (stamp, stamp))
+        self.assertEqual(os.path.getsize(local), size)
         only_refresh = {"uid": "u-adopt", "enterprise_id": "team", "access_token": "old",
                         "refresh_token": "old-ref", "expires_at": future + 9000,
                         "refresh_expires_at": future + 9000, "last_refresh_time": 100,
                         "source": "oauth"}
         self.assertTrue(wb._adopt_newer_local_login("workbuddy", only_refresh))
-        self.assertEqual(only_refresh["access_token"], "newer-tok")
+        self.assertEqual(only_refresh["access_token"], "fresh-tok")
 
     def test_quota_slice_reset_and_alternate_resource_shapes(self) -> None:
         end_dt = datetime.now() + timedelta(hours=5)

@@ -323,4 +323,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Windows CI redirects stdout to a pipe, which can otherwise use an ANSI code page.
+    sys.stdout.reconfigure(encoding="utf-8")
     raise SystemExit(main())
