@@ -146,6 +146,50 @@ class SessionHelpersTests(_support.IsolatedCase):
             self.assertEqual(updater.pick_asset(assets)["name"], "TokenDeck-0.4.4-Windows-Setup.exe")
         with mock.patch.object(updater, "platform_info", return_value=("linux", "x86_64")):
             self.assertEqual(updater.pick_asset(assets)["name"], assets[0]["name"])
+
+        # 0.4.5 起按芯片拆分 macOS 安装包：按当前设备架构推荐，且不误选另一架构
+        split = [
+            {"name": "TokenDeck-0.4.5-Windows.zip", "size": 1},
+            {"name": "TokenDeck-0.4.5-Windows-Setup.exe", "size": 2},
+            {"name": "TokenDeck-0.4.5-macOS-arm64.zip", "size": 3},
+            {"name": "TokenDeck-0.4.5-macOS-arm64.dmg", "size": 4},
+            {"name": "TokenDeck-0.4.5-macOS-x86_64.zip", "size": 5},
+            {"name": "TokenDeck-0.4.5-macOS-x86_64.dmg", "size": 6},
+        ]
+        with mock.patch.object(updater, "platform_info", return_value=("macos", "arm64")):
+            self.assertEqual(updater.pick_asset(split)["name"], "TokenDeck-0.4.5-macOS-arm64.dmg")
+        with mock.patch.object(updater, "platform_info", return_value=("macos", "x86_64")):
+            self.assertEqual(updater.pick_asset(split)["name"], "TokenDeck-0.4.5-macOS-x86_64.dmg")
+        with mock.patch.object(updater, "platform_info", return_value=("macos", "aarch64")):
+            self.assertEqual(updater.pick_asset(split)["name"], "TokenDeck-0.4.5-macOS-arm64.dmg")
+        with mock.patch.object(updater, "platform_info", return_value=("macos", "AMD64")):
+            self.assertEqual(updater.pick_asset(split)["name"], "TokenDeck-0.4.5-macOS-x86_64.dmg")
+        # 仅保留 zip 时回退到对应架构 zip
+        dmg_only = [a for a in split if not a["name"].endswith(".dmg")]
+        with mock.patch.object(updater, "platform_info", return_value=("macos", "arm64")):
+            self.assertEqual(updater.pick_asset(dmg_only)["name"], "TokenDeck-0.4.5-macOS-arm64.zip")
+        # 只有另一架构时不应推荐错误架构的包
+        x86_only = [a for a in split if "arm64" not in a["name"]]
+        with mock.patch.object(updater, "platform_info", return_value=("macos", "arm64")):
+            self.assertIsNone(updater.pick_asset(x86_only))
+        # 混合历史通用包与新拆分包：优先当前架构
+        mixed = assets + split
+        with mock.patch.object(updater, "platform_info", return_value=("macos", "x86_64")):
+            self.assertEqual(updater.pick_asset(mixed)["name"], "TokenDeck-0.4.5-macOS-x86_64.dmg")
+
+        # check() 推荐的安装包按当前设备架构给出
+        rel = {"tag": "v9.9.9", "version": "9.9.9", "name": "v9.9.9", "notes": "",
+               "published_at": "", "release_url": "", "prerelease": False, "draft": False,
+               "assets": split}
+        with mock.patch.object(updater, "_fetch_release", return_value=(rel, "")), \
+                mock.patch.object(updater, "platform_info", return_value=("macos", "arm64")):
+            info = updater.check(force=True)
+        self.assertEqual(info["recommended_asset"]["name"], "TokenDeck-0.4.5-macOS-arm64.dmg")
+        with mock.patch.object(updater, "_fetch_release", return_value=(rel, "")), \
+                mock.patch.object(updater, "platform_info", return_value=("macos", "x86_64")):
+            info = updater.check(force=True)
+        self.assertEqual(info["recommended_asset"]["name"], "TokenDeck-0.4.5-macOS-x86_64.dmg")
+
         self.assertTrue(updater.is_newer("0.4.4", "0.4.3"))
         self.assertFalse(updater.is_newer("0.4.3", "0.4.3"))
         xml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -164,6 +208,8 @@ class SessionHelpersTests(_support.IsolatedCase):
         self.assertEqual(rel["notes"], "release notes")
         self.assertEqual(rel["source"], "atom")
         self.assertTrue(any("macOS.dmg" in a["name"] for a in rel["assets"]))
+        self.assertTrue(any("macOS-arm64.dmg" in a["name"] for a in rel["assets"]))
+        self.assertTrue(any("macOS-x86_64.dmg" in a["name"] for a in rel["assets"]))
 
 
 class SchedulerRefreshTests(_support.IsolatedCase):

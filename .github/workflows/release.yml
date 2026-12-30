@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   macos_backend_x86:
-    # 在 Intel runner 上构建 x86_64 内置后端，供 arm64 job 打进同一份 universal2 应用
+    # 在 Intel runner 上构建 x86_64 内置后端，供 arm64 job 打出 x86_64 单架构 macOS 安装包
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -77,21 +77,26 @@ jobs:
         run: |
           mkdir -p build/prebuilt-backends/macos-x86_64
           tar -m -xzf build/backend-artifacts/macos-backend-x86_64.tar.gz -C build/prebuilt-backends/macos-x86_64
-      - name: Build macOS app, DMG and ZIP
+      - name: Build per-arch macOS apps, DMGs and ZIPs
         env:
           VERSION: ${{ github.event.inputs.version || github.ref_name }}
         run: |
           V="${VERSION#v}"
           REQUIRE_UNIVERSAL_BACKEND=1 bash app/build_macos_release.sh "$V"
-      - name: Verify universal app bundle (arm64 + x86_64)
+      - name: Verify split macOS app bundles (arm64 / x86_64)
         run: |
-          app_archs="$(lipo -archs dist/TokenDeck.app/Contents/MacOS/TokenDeck)"
           for arch in arm64 x86_64; do
-            backend="dist/TokenDeck.app/Contents/Resources/wool/backend/macos-$arch/TokenDeckBackend"
+            app="build/macos-app-$arch/TokenDeck.app"
+            test -d "$app"
+            test "$(lipo -archs "$app/Contents/MacOS/TokenDeck")" = "$arch"
+            backend="$app/Contents/Resources/wool/backend/macos-$arch/TokenDeckBackend"
             test -x "$backend"
-            [[ " $app_archs " == *" $arch "* ]]
             test "$(lipo -archs "$backend")" = "$arch"
           done
+          test ! -e build/macos-app-arm64/TokenDeck.app/Contents/Resources/wool/backend/macos-x86_64
+          test ! -e build/macos-app-x86_64/TokenDeck.app/Contents/Resources/wool/backend/macos-arm64
+          ls -lh release/TokenDeck-*-macOS-arm64.zip release/TokenDeck-*-macOS-arm64.dmg \
+                 release/TokenDeck-*-macOS-x86_64.zip release/TokenDeck-*-macOS-x86_64.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: macos-release

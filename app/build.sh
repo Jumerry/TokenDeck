@@ -37,6 +37,11 @@ mkdir -p "$BACKEND_ROOT"
 HOST_ARCH="$(uname -m)"
 [ "$HOST_ARCH" = "arm64" ] || HOST_ARCH="x86_64"
 if [ "$HOST_ARCH" = "arm64" ]; then OTHER_ARCH="x86_64"; else OTHER_ARCH="arm64"; fi
+BUILD_ARCH="${TARGET_ARCH:-}"
+if [ -n "$BUILD_ARCH" ] && [ "$BUILD_ARCH" != "arm64" ] && [ "$BUILD_ARCH" != "x86_64" ]; then
+  echo "ERROR: TARGET_ARCH 仅支持 arm64 / x86_64（当前：$BUILD_ARCH）" >&2
+  exit 1
+fi
 BACKEND_BUILT=0
 
 # 检查目录内 TokenDeckBackend 是否为目标架构的可执行文件
@@ -125,44 +130,61 @@ use_prebuilt() {  # $1=arch
   return 1
 }
 
-# 1) 宿主架构：优先用本机 PyInstaller 直接打包，缺失时回退到最新的预构建缓存
-PYINSTALLER_PY="${PYINSTALLER_PY:-python3}"
-if "$PYINSTALLER_PY" -m PyInstaller --version >/dev/null 2>&1; then
-  build_backend "$PYINSTALLER_PY" "$HOST_ARCH"
-  cache_prebuilt "$HOST_ARCH"
-  BACKEND_BUILT=1
-elif use_prebuilt "$HOST_ARCH"; then
-  BACKEND_BUILT=1
-else
-  echo "WARN: 未安装 PyInstaller（${PYINSTALLER_PY}）且没有最新预构建后端，宿主架构 $HOST_ARCH 不内置后端。" >&2
-fi
-
-# 2) 另一架构（如 Apple Silicon 主机上的 x86_64）：优先专用解释器，其次预构建目录
-OTHER_PY=""
-case "$OTHER_ARCH" in
-  x86_64) OTHER_PY="${PYINSTALLER_PY_X86_64:-}" ;;
-  arm64) OTHER_PY="${PYINSTALLER_PY_ARM64:-}" ;;
-esac
-if [ -n "$OTHER_PY" ] && "$OTHER_PY" -m PyInstaller --version >/dev/null 2>&1; then
-  build_backend "$OTHER_PY" "$OTHER_ARCH"
-  cache_prebuilt "$OTHER_ARCH"
-else
-  use_prebuilt "$OTHER_ARCH" || true
-fi
-
-# 3) 校验双架构（发布构建要求两个架构都内置）
-MISSING_ARCHS=""
-for arch in arm64 x86_64; do
-  if ! backend_arch_ok "$BACKEND_ROOT/macos-$arch" "$arch"; then
-    MISSING_ARCHS="$MISSING_ARCHS $arch"
+# 确保指定架构的内置后端存在：优先本机/专用 PyInstaller 构建，其次使用最新预构建缓存
+ensure_backend() {  # $1=arch
+  local arch="$1"
+  local py=""
+  if [ "$arch" = "$HOST_ARCH" ]; then
+    py="${PYINSTALLER_PY:-python3}"
+  else
+    case "$arch" in
+      x86_64) py="${PYINSTALLER_PY_X86_64:-}" ;;
+      arm64) py="${PYINSTALLER_PY_ARM64:-}" ;;
+    esac
   fi
-done
-if [ -n "$MISSING_ARCHS" ]; then
-  if [ "${REQUIRE_UNIVERSAL_BACKEND:-0}" = "1" ]; then
-    echo "ERROR: 缺少内置后端架构：${MISSING_ARCHS}（需要可用的 PyInstaller 或 build/prebuilt-backends/macos-<arch>）" >&2
-    exit 1
+  if [ -n "$py" ] && "$py" -m PyInstaller --version >/dev/null 2>&1; then
+    build_backend "$py" "$arch"
+    cache_prebuilt "$arch"
+    BACKEND_BUILT=1
+    return 0
   fi
-  echo "WARN: 缺少内置后端架构：${MISSING_ARCHS}；对应机器的版本需要系统 python3 兜底。" >&2
+  if use_prebuilt "$arch"; then
+    BACKEND_BUILT=1
+    return 0
+  fi
+  if [ "$arch" = "$HOST_ARCH" ]; then
+    echo "WARN: 未安装 PyInstaller（${py:-python3}）且没有最新预构建后端，宿主架构 $HOST_ARCH 不内置后端。" >&2
+  fi
+  return 1
+}
+
+if [ -n "$BUILD_ARCH" ]; then
+  # 单架构构建（发布包按芯片拆分）：只内置目标架构后端
+  ensure_backend "$BUILD_ARCH" || true
+  if ! backend_arch_ok "$BACKEND_ROOT/macos-$BUILD_ARCH" "$BUILD_ARCH"; then
+    if [ "${REQUIRE_UNIVERSAL_BACKEND:-0}" = "1" ]; then
+      echo "ERROR: 缺少内置后端架构：$BUILD_ARCH（需要可用的 PyInstaller 或 build/prebuilt-backends/macos-$BUILD_ARCH）" >&2
+      exit 1
+    fi
+    echo "WARN: 缺少内置后端架构：$BUILD_ARCH；对应机器的版本需要系统 python3 兜底。" >&2
+  fi
+else
+  # 通用构建（未指定 TARGET_ARCH 时的开发构建）：宿主架构优先，其次另一架构
+  ensure_backend "$HOST_ARCH" || true
+  ensure_backend "$OTHER_ARCH" || true
+  MISSING_ARCHS=""
+  for arch in arm64 x86_64; do
+    if ! backend_arch_ok "$BACKEND_ROOT/macos-$arch" "$arch"; then
+      MISSING_ARCHS="$MISSING_ARCHS $arch"
+    fi
+  done
+  if [ -n "$MISSING_ARCHS" ]; then
+    if [ "${REQUIRE_UNIVERSAL_BACKEND:-0}" = "1" ]; then
+      echo "ERROR: 缺少内置后端架构：${MISSING_ARCHS}（需要可用的 PyInstaller 或 build/prebuilt-backends/macos-<arch>）" >&2
+      exit 1
+    fi
+    echo "WARN: 缺少内置后端架构：${MISSING_ARCHS}；对应机器的版本需要系统 python3 兜底。" >&2
+  fi
 fi
 
 # 内置后端已带 web 资源；仅在宿主架构无内置后端时复制外层 web 供源码运行
@@ -171,13 +193,23 @@ if [ "$BACKEND_BUILT" = "0" ]; then
 fi
 find "$APP/Contents/Resources/wool" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
-# 编译 universal2 原生壳（arm64 + x86_64），并显式指定最低系统版本
-TMPBIN="$(mktemp -d)"
-trap 'rm -rf "$TMPBIN"' EXIT
-swiftc -O -target arm64-apple-macos14.0 -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$TMPBIN/TokenDeck-arm64"
-swiftc -O -target x86_64-apple-macos14.0 -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$TMPBIN/TokenDeck-x86_64"
-lipo -create "$TMPBIN/TokenDeck-arm64" "$TMPBIN/TokenDeck-x86_64" -output "$APP/Contents/MacOS/TokenDeck"
+if [ -n "$BUILD_ARCH" ]; then
+  # 单架构原生壳（按芯片拆分发布包）
+  swiftc -O -target "${BUILD_ARCH}-apple-macos14.0" -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$APP/Contents/MacOS/TokenDeck"
+  SHELL_ARCHS="$(lipo -archs "$APP/Contents/MacOS/TokenDeck" 2>/dev/null || true)"
+  if [ "$SHELL_ARCHS" != "$BUILD_ARCH" ]; then
+    echo "ERROR: 原生壳架构与目标不符（期望 $BUILD_ARCH，实际 ${SHELL_ARCHS:-未知}）" >&2
+    exit 1
+  fi
+else
+  # 编译 universal2 原生壳（arm64 + x86_64），并显式指定最低系统版本
+  TMPBIN="$(mktemp -d)"
+  trap 'rm -rf "$TMPBIN"' EXIT
+  swiftc -O -target arm64-apple-macos14.0 -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$TMPBIN/TokenDeck-arm64"
+  swiftc -O -target x86_64-apple-macos14.0 -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$TMPBIN/TokenDeck-x86_64"
+  lipo -create "$TMPBIN/TokenDeck-arm64" "$TMPBIN/TokenDeck-x86_64" -output "$APP/Contents/MacOS/TokenDeck"
+fi
 chmod +x "$APP/Contents/MacOS/TokenDeck"
 # ad-hoc 签名，避免 Gatekeeper 对本机编译产物报错
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
-echo "built: $APP"
+echo "built: $APP (${BUILD_ARCH:-universal2})"

@@ -83,6 +83,20 @@ class SslctxTests(unittest.TestCase):
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(ctx.check_hostname)
 
+    def test_macos_system_keychain_roots_are_loaded(self) -> None:
+        empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        done = mock.Mock(returncode=0, stdout=DUMMY_CA_PEM)
+        with mock.patch.object(sslctx.sys, "platform", "darwin"), \
+                mock.patch.object(sslctx.shutil, "which", return_value="/usr/bin/security"), \
+                mock.patch.object(sslctx.os.path, "isfile", return_value=True), \
+                mock.patch.object(sslctx.subprocess, "run", return_value=done) as run:
+            loaded = sslctx._load_macos_keychain(empty)
+        self.assertTrue(loaded)
+        self.assertGreater(empty.cert_store_stats().get("x509_ca", 0), 0)
+        self.assertTrue(run.called)
+        with mock.patch.object(sslctx.sys, "platform", "linux"):
+            self.assertFalse(sslctx._load_macos_keychain(empty))
+
     def test_all_platform_ssl_helpers_use_fallback_context(self) -> None:
         mods = (wb, mm, mm_oauth, huaweiyundao, xiaohuanxiong, trae, updater)
         with tempfile.TemporaryDirectory() as d:

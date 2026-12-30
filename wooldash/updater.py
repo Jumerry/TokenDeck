@@ -33,6 +33,14 @@ _state = {
 _download_thread: threading.Thread | None = None
 _ssl_ctx = sslctx.default_context
 
+# macOS 自 0.4.5 起按芯片拆分发布包（TokenDeck-<ver>-macOS-<arch>.dmg/.zip）；
+# 旧版本发布的是不含架构标记的通用包（TokenDeck-<ver>-macOS.dmg/.zip）。
+_ARCH_TOKENS = {
+    "arm64": ("arm64", "aarch64"),
+    "x86_64": ("x86_64", "amd64", "x64", "intel"),
+}
+_MAC_ARCH_MARKERS = ("arm64", "aarch64", "x86_64", "amd64", "x64", "intel")
+
 
 def platform_info() -> tuple[str, str]:
     arch = platform.machine().lower()
@@ -106,7 +114,8 @@ def parse_release_atom(xml_text: str) -> dict | None:
     notes = re.sub(r"<[^>]+>", "", html.unescape(content_raw)).strip()
     base = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
     assets = []
-    for plat_name in ("macOS.dmg", "macOS.zip", "Windows-Setup.exe", "Windows.zip"):
+    for plat_name in ("macOS-arm64.dmg", "macOS-arm64.zip", "macOS-x86_64.dmg", "macOS-x86_64.zip",
+                      "macOS.dmg", "macOS.zip", "Windows-Setup.exe", "Windows.zip"):
         name = f"TokenDeck-{version}-{plat_name}"
         assets.append({"name": name, "size": 0, "download_url": f"{base}/{name}"})
     return {
@@ -205,17 +214,67 @@ def _fetch_release(force: bool = False) -> tuple[dict | None, str]:
     return None, msg
 
 
+def _mac_arch_bucket(arch: str) -> str:
+    a = str(arch or "").lower()
+    if a in ("arm64", "aarch64", "apple-silicon"):
+        return "arm64"
+    if a in ("x86_64", "x86-64", "amd64", "x64", "intel"):
+        return "x86_64"
+    return a
+
+
+def _is_universal_mac_asset(asset: dict) -> bool:
+    low = str(asset.get("name") or "").lower()
+    return "macos" in low and not any(m in low for m in _MAC_ARCH_MARKERS)
+
+
+def _pick_macos_asset(assets: list[dict], arch: str) -> dict | None:
+    def find(*needles: str):
+        for a in assets:
+            low = str(a.get("name") or "").lower()
+            if all(x in low for x in needles):
+                return a
+        return None
+
+    tokens = _ARCH_TOKENS.get(_mac_arch_bucket(arch), ())
+    if tokens:
+        for ext in (".dmg", ".zip"):
+            for tok in tokens:
+                hit = find("macos", tok, ext)
+                if hit:
+                    return hit
+            for tok in tokens:
+                hit = find(tok, ext)
+                if hit:
+                    return hit
+    # 兼容旧版本通用包（文件名不含架构标记）
+    for ext in (".dmg", ".zip"):
+        hit = next((a for a in assets
+                    if _is_universal_mac_asset(a) and ext in str(a.get("name") or "").lower()), None)
+        if hit:
+            return hit
+    return None
+
+
 def pick_asset(assets: list[dict]) -> dict | None:
-    plat, _arch = platform_info()
+    plat, arch = platform_info()
 
     def find(*needles: str):
         for a in assets:
             low = str(a.get("name") or "").lower()
-            if all(x.lower() in low for x in needles):
+            if all(x in low for x in needles):
                 return a
         return None
 
     if plat == "macos":
+        hit = _pick_macos_asset(assets, arch)
+        if hit:
+            return hit
+        # 发布资产已明确标注架构但都不匹配当前设备时，不推荐错误架构的安装包
+        if any("macos" in str(a.get("name") or "").lower()
+               and any(m in str(a.get("name") or "").lower() for m in _MAC_ARCH_MARKERS)
+               for a in assets):
+            return None
         return find("macos", ".dmg") or find(".dmg") or find("macos", ".zip") or (assets[0] if assets else None)
     if plat == "windows":
         return find("windows", "setup", ".exe") or find("windows", ".exe") or find("windows", ".zip") or (assets[0] if assets else None)

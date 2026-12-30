@@ -11,7 +11,7 @@
   <img alt="backend" src="https://img.shields.io/badge/backend-Python%203.9%2B%20%C2%B7%20stdlib-3776ab?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="frontend" src="https://img.shields.io/badge/frontend-Vanilla%20JS%20%C2%B7%20Zero%20Deps-f59e0b?style=flat-square&amp;logo=javascript&amp;logoColor=black">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square">
-  <img alt="version" src="https://img.shields.io/badge/version-0.4.4-6366f1?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.4.5-6366f1?style=flat-square">
 </p>
 
 [功能特性](#-功能特性) · [已接入平台](#-已接入平台) · [快速开始](#-快速开始) · [桌面端与发布](#-桌面端与发布) · [架构一览](#-架构一览) · [安全与隐私](#-安全与隐私) · [文档](#-文档)
@@ -33,8 +33,8 @@
 | **额度与会员** | 各平台余额、总额度、逐条额度包到期时间与最近到期提醒；按平台独立配置配额 / 账号自动刷新频率；账号卡片展示会员 / 免费版徽章 |
 | **会话管理** | WorkBuddy 四端本机会话浏览、详情、工作目录重绑、单条 / 整组删除；切号自动同步会话正文、数据库归属与置顶项；备份保留策略与完整删除归档 |
 | **设置与日志** | 侧栏「设置」集中管理自动签到、自动刷新、会话同步、主题与侧栏平台显隐；「日志」弹窗支持签到记录筛选 / 搜索 / 分页 / 复制与后台运行日志查看 |
-| **自动更新** | 启动检查 GitHub Release（API 限流自动回退 Atom 源），展示版本说明与安装包大小，一键下载（带进度）并打开安装包 |
-| **桌面体验** | macOS：Swift + WKWebView 原生壳（universal2，无需第三方依赖）；Windows：pywebview（WebView2）+ 自动回退系统浏览器；双端均内置本地 Python 后端 |
+| **自动更新** | 启动检查 GitHub Release（API 限流自动回退 Atom 源），按当前设备芯片自动推荐对应 macOS 安装包，展示版本说明与安装包大小，一键下载（带进度）并打开安装包 |
+| **桌面体验** | macOS：Swift + WKWebView 原生壳（按芯片提供 arm64 / x86_64 单架构包，无需第三方依赖）；Windows：pywebview（WebView2）+ 自动回退系统浏览器；双端均内置本地 Python 后端 |
 
 ## 🔌 已接入平台
 
@@ -79,7 +79,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | `./wool digest` | 输出账号与签到文字摘要，适合接入通知机器人 |
 | `./wool serve --port 8765` | 启动本地看板（仅监听 `127.0.0.1`） |
 | `./wool doctor` | 环境与数据自检 |
-| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 8 端、兼容性与本机安全，106 个用例） |
+| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 8 端、兼容性与本机安全，107 个用例） |
 | `python scripts/compat_smoke.py` | 跨平台兼容性冒烟测试（macOS / Windows / Linux 通用，零依赖，36 项检查） |
 
 ### 3. 环境变量
@@ -103,14 +103,15 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 ```bash
 ./app/build.sh                        # 编译原生壳 + 内置后端 -> dist/TokenDeck.app（需 PyInstaller）
 open dist/TokenDeck.app               # 启动：拉起本地后端并打开原生窗口
-./app/build_macos_release.sh 0.4.4    # 生成 release/TokenDeck-0.4.4-macOS.zip / .dmg
+./app/build_macos_release.sh 0.4.5    # 生成 release/TokenDeck-0.4.5-macOS-{arm64,x86_64}.{zip,dmg}
 ```
 
-- **原生壳**：Swift + WKWebView，**universal2（arm64 + x86_64）**，最低 macOS 14.0；关闭窗口即退出并结束后端；后端异常退出时壳自动拉起；默认端口 8765 被占用时自动在 **8765–8784** 选择空闲端口。
-- **双架构内置后端**：应用同时内置 `backend/macos-arm64` 与 `backend/macos-x86_64` 两份 PyInstaller 后端，不依赖系统 `python3` / Xcode Command Line Tools，应用单独拷到任何 Mac 均可运行。
-  - CI 由 `macos-15-intel` 构建 x86_64 后端，再由 `macos-15` 合并成 universal2 应用并断言两份后端架构。
-  - 本地构建可设置 `PYINSTALLER_PY_X86_64=<x86_64 Python>`，或把预构建后端放到 `build/prebuilt-backends/macos-x86_64/`；发布脚本在任一架构缺失时直接失败。
-- **精简体积**：Python 3.9 构建、裁剪未使用 `lib-dynload`、复用内置后端 web 资源、DMG 使用 LZFSE（ULMO）压缩；双架构发布包 DMG 约 **13 MB**、ZIP 约 **15 MB**（单架构约 5–8 MB）。
+- **原生壳**：Swift + WKWebView，按芯片分别构建 **arm64 / x86_64 单架构包**，最低 macOS 14.0；关闭窗口即退出并结束后端；后端异常退出时壳自动拉起；默认端口 8765 被占用时自动在 **8765–8784** 选择空闲端口。
+- **按芯片拆分的内置后端**：`TokenDeck-<version>-macOS-arm64` 只包含 arm64 原生壳与 `backend/macos-arm64` 后端，`TokenDeck-<version>-macOS-x86_64` 只包含 x86_64 原生壳与 `backend/macos-x86_64` 后端；不依赖系统 `python3` / Xcode Command Line Tools，应用单独拷到对应芯片的 Mac 即可运行。
+  - 自动更新按当前设备芯片（`platform.machine()`）自动推荐对应架构的安装包；旧版本通用包（`macOS.dmg` / `macOS.zip`）仍可作为回退识别。
+  - CI 由 `macos-15-intel` 构建 x86_64 后端，再由 `macos-15` 分别产出 arm64 / x86_64 单架构包，并断言壳与后端架构一致且不混入另一架构。
+  - 本地构建可设置 `PYINSTALLER_PY_X86_64=<x86_64 Python>`，或把预构建后端放到 `build/prebuilt-backends/macos-x86_64/`；发布脚本在目标架构后端缺失时直接失败；开发单架构构建可执行 `TARGET_ARCH=arm64 ./app/build.sh`（不设置时仍构建 universal2 开发包）。
+- **精简体积**：Python 3.9 构建、裁剪未使用 `lib-dynload`、复用内置后端 web 资源、DMG 使用 LZFSE（ULMO）压缩；拆分后单架构发布包：**arm64 约 DMG 5.4 MB / ZIP 6.4 MB；x86_64 约 DMG 9.5 MB / ZIP 11 MB**（较通用包 DMG 14 MB / ZIP 16 MB 明显减小）。
 - 安装包为 ad-hoc 签名，首次打开如被 Gatekeeper 拦截请右键「打开」。
 
 ### Windows
@@ -135,7 +136,7 @@ flowchart LR
   VER --> ARM["macos-15<br/>compat_smoke + arm64 后端"]
   VER --> WIN["windows-latest<br/>compat_smoke + PyInstaller + selftest + Inno Setup"]
   X86 -->|artifact| ARM
-  ARM --> RELEASE["macOS zip / dmg"]
+  ARM --> RELEASE["macOS arm64 / x86_64<br/>zip / dmg"]
   WIN --> RELEASE2["Windows zip / Setup.exe"]
   RELEASE --> GH["GitHub Release<br/>(tag 或 publish=true)"]
   RELEASE2 --> GH
@@ -227,7 +228,7 @@ TokenDeck/
 - **本地回环**：后端只监听 `127.0.0.1`，不暴露到局域网 / 公网。
 - **请求来源防护**：所有 GET / POST / DELETE 统一校验 `Host`（必须为本机回环且端口匹配）、`Origin` / `Referer` 同源、`Sec-Fetch-Site`；POST 仅接受 `application/json`，并返回 `X-Content-Type-Options: nosniff`，防止恶意网页通过 CSRF 或 DNS rebinding 访问本机服务。
 - **会话令牌**：每次启动后端都会生成随机进程级令牌；打开看板（`/`、`/xhx-claim`）时通过 `HttpOnly; SameSite=Strict` Cookie 下发，前端请求自动携带，其它本地脚本直接调用 `/api/*` 需携带 `X-Token`（`/api/ping` 探活豁免）。令牌不落盘，进程重启后旧 Cookie 自动失效。
-- **HTTPS 信任库**：所有平台与自动更新请求统一通过 `wooldash/sslctx.py` 创建校验上下文；当打包后的默认 CA 路径失效（信任库为空）时，自动回退到 `SSL_CERT_FILE`、内置 `cacert.pem`（若存在）、macOS `/etc/ssl/cert.pem`、Linux 系统 CA 包或 Windows 系统证书库，始终校验证书与主机名，不回退到不安全的免校验模式。
+- **HTTPS 信任库**：所有平台与自动更新请求统一通过 `wooldash/sslctx.py` 创建校验上下文；当打包后的默认 CA 路径失效（信任库为空）时，自动回退到 `SSL_CERT_FILE`、内置 `cacert.pem`（若存在）、macOS `/etc/ssl/cert.pem` 与系统钥匙串（`System.keychain`，兼容企业/代理根证书）、Linux 系统 CA 包或 Windows 系统证书库，始终校验证书与主机名，不回退到不安全的免校验模式。
 - **凭据保护**：access / refresh token、设备私钥、DPoP 密钥仅保存在本机 `wool.db`（macOS 下权限 0600）；除用户主动导出账号外，前端接口不返回 token 明文；导出时「隐藏登录凭据」同时作用于复制与保存文件。
 - **只读与可回滚**：客户端登录态与 Cockpit 数据均只读读取；续期后的凭据只写回本工具自己的数据库；会话重绑 / 删除 / 切号同步仅在用户主动操作时修改对应客户端会话数据，操作前自动备份，SQLite 使用在线 Backup API 生成 WAL 一致快照并校验完整性。
 - **静态资源**：内置静态文件服务做路径前缀与目录穿越校验。
@@ -250,7 +251,7 @@ TokenDeck/
 - **WorkBuddy Code 国际版**会话支持浏览与删除，暂不支持更换工作区目录；重绑前会检测并拒绝在客户端运行时执行（请先退出客户端）。
 - **WorkBuddy 与 WorkBuddy Code 国内版互转**通过本工具凭据覆盖层实现，不改写客户端或 Cockpit 文件，互转账号跟随来源平台最新凭据。
 - **数据保留**：删除 `data/wool.db` 会同时丢失本工具保存的凭据与签到历史；仅清空缓存可重新运行 `./wool sync` 重建。
-- **运行日志**：日志弹窗「运行日志」读取 `app-backend.log` 末尾内容（macOS 壳每次重启重建该文件；Windows 壳追加写入）。
+- **运行日志**：日志弹窗「运行日志」读取 `app-backend.log` 末尾内容（macOS 与 Windows 壳均追加写入）。
 - **自动更新**：采用「检查 + 下载 + 打开安装包」，不做静默自替换；更新包保存在数据目录 `updates/`。
 - **签名**：macOS 安装包未做 Apple Developer ID 签名 / 公证；Windows 安装包未做代码签名。
 - **Windows 验证状态**：Windows 路径 / DPAPI / PowerShell 对话框等已通过代码审计与跨平台冒烟脚本覆盖，但尚未在 Windows 实机逐项点测，建议使用前先运行 `python scripts/compat_smoke.py` 与 `TokenDeck.exe --selftest`。

@@ -15,7 +15,9 @@ Python 框架目录（例如 macOS 上 `/Library/Frameworks/Python.framework/Ver
 from __future__ import annotations
 
 import os
+import shutil
 import ssl
+import subprocess
 import sys
 import threading
 
@@ -32,6 +34,9 @@ SYSTEM_CA_CANDIDATES = (
     "/opt/homebrew/etc/openssl/cert.pem",
 )
 BUNDLED_CA_NAMES = ("cacert.pem",)
+# macOS 系统钥匙串里可能包含用户/企业安装的根证书（代理、抓包工具、内网 CA 等），
+# 这些不在 /etc/ssl/cert.pem 中；x86_64 OpenSSL 构建不会自动读取，需要显式补充。
+MACOS_SYSTEM_KEYCHAINS = ("/Library/Keychains/System.keychain",)
 
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_CTX: ssl.SSLContext | None = None
@@ -91,6 +96,34 @@ def _new_client_context() -> ssl.SSLContext:
     return ctx
 
 
+def _load_macos_keychain(ctx: ssl.SSLContext) -> bool:
+    """macOS 兜底：补充系统钥匙串中的信任根证书（不修改校验模式，不读取登录钥匙串）。"""
+    if sys.platform != "darwin":
+        return False
+    security = shutil.which("security")
+    if not security:
+        return False
+    loaded = False
+    for keychain in MACOS_SYSTEM_KEYCHAINS:
+        try:
+            if not os.path.isfile(keychain):
+                continue
+            res = subprocess.run(
+                [security, "find-certificate", "-a", "-p", keychain],
+                capture_output=True, text=True, timeout=5,
+            )
+        except Exception:
+            continue
+        pem = (res.stdout or "").strip()
+        if res.returncode == 0 and "BEGIN CERTIFICATE" in pem:
+            try:
+                ctx.load_verify_locations(cadata=pem)
+                loaded = True
+            except Exception:
+                pass
+    return loaded
+
+
 def _load_windows_store(ctx: ssl.SSLContext) -> bool:
     """Windows 兜底：把系统 ROOT/CA 证书库导入当前 SSLContext。"""
     if os.name != "nt":
@@ -118,6 +151,7 @@ def create_default_context(purpose=ssl.Purpose.SERVER_AUTH, *, cafile=None, capa
     except Exception:
         ctx = None
     if ctx is not None and _has_ca(ctx):
+        _load_macos_keychain(ctx)
         return ctx
     if ctx is None:
         ctx = _new_client_context()
@@ -127,11 +161,13 @@ def create_default_context(purpose=ssl.Purpose.SERVER_AUTH, *, cafile=None, capa
                 continue
             ctx.load_verify_locations(cafile=path)
             if _has_ca(ctx):
+                _load_macos_keychain(ctx)
                 return ctx
         except Exception:
             continue
     if _load_windows_store(ctx):
         return ctx
+    _load_macos_keychain(ctx)
     return ctx
 
 
