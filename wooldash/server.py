@@ -174,9 +174,30 @@ class Handler(BaseHTTPRequestHandler):
                 return "POST 仅接受 application/json"
         return ""
 
+    def _drain_request_body(self) -> None:
+        """读掉尚未消费的请求体。
+
+        响应后 BaseHTTPRequestHandler 会关闭连接，此时内核缓冲区里还有未读的 POST body
+        时 Windows 会发 TCP RST，客户端可能在读到 403 前就报 ConnectionAbortedError。
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        remaining = min(max(length, 0), 1 << 20)
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 64 * 1024))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except Exception:
+            pass
+
     def _guard_request(self, *, post: bool = False) -> bool:
         reason = self._forbidden_reason(post=post)
         if reason:
+            self._drain_request_body()
             self._json({"ok": False, "error": f"forbidden: {reason}"}, 403)
             return False
         return True
@@ -201,6 +222,7 @@ class Handler(BaseHTTPRequestHandler):
     def _guard_api_token(self) -> bool:
         if self._has_session_token():
             return True
+        self._drain_request_body()
         self._json({"ok": False, "code": "session_required",
                     "error": "forbidden: missing or invalid session token"}, 403)
         return False
