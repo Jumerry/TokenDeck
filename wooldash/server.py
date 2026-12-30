@@ -1286,10 +1286,19 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/update/install":
-            res = updater.install_downloaded(str(payload.get("asset") or "").strip() or None)
-            if res.get("ok"):
-                _rt_log(f"[更新] 打开更新包：{payload.get('asset') or ''}".rstrip("："))
+            res = updater.start_install()
             self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/update/config":
+            enabled = payload.get("enabled")
+            if not isinstance(enabled, bool):
+                self._json({"ok": False, "error": "enabled 必须为布尔值"}, 400)
+                return
+            res = updater.set_auto_enabled(enabled)
+            self._json(res, 200 if res.get("ok") else 400)
+            if res.get("ok") and enabled:
+                threading.Thread(target=updater.check_automatic, daemon=True).start()
             return
 
         if path == "/api/platform-refresh/run":

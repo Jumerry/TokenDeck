@@ -83,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var backend: Process?
     var root: String?
     var watchdog: Timer?
+    var updateSignal: DispatchSourceSignal?
     var backendStartedAt = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -93,6 +94,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         buildMenu()
         root = findProjectRoot()
+        signal(SIGUSR1, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.resume()
+        updateSignal = source
         if !serverAlive() {
             let chosen = pickPort()
             if chosen != PORT {
@@ -207,7 +213,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"
-        if usingBundledRuntime { env["WOOL_DATA_DIR"] = appSupportDataDir() }
+        env["TOKENDECK_UPDATE_BUNDLE"] = Bundle.main.bundleURL.path
+        if usingBundledRuntime {
+            env["WOOL_DATA_DIR"] = appSupportDataDir()
+        }
 
         func makeTask(_ exe: String, _ args: [String]) -> Process {
             let task = Process()
@@ -368,6 +377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func applicationWillTerminate(_ notification: Notification) {
         watchdog?.invalidate()
         watchdog = nil
+        updateSignal?.cancel()
         if let p = backend, p.isRunning { p.terminate() }
     }
 }

@@ -3569,7 +3569,7 @@ async function copyLogsCurrent() {
 /* ---------------- 应用更新 ---------------- */
 let UPDATE_STATE = {
   loading: false, loaded: false, info: null, error: "", status: null,
-  installing: false,
+  requested: false,
 };
 let UPDATE_POLL_TIMER = null;
 const UPDATE_FALLBACK_URL = "https://github.com/Jumerry/TokenDeck/releases/latest";
@@ -3580,16 +3580,6 @@ function updateNavBadge() {
   const show = !!(UPDATE_STATE.loaded && UPDATE_STATE.info && UPDATE_STATE.info.ok && UPDATE_STATE.info.has_update);
   b.hidden = !show;
 }
-function updateDownloadedAsset() {
-  const st = UPDATE_STATE.status;
-  const recommended = UPDATE_STATE.info?.recommended_asset?.name;
-  if (st && st.status === "done" && st.asset === recommended) {
-    return { name: st.asset, size: Number(st.received || st.total || 0) };
-  }
-  const dl = UPDATE_STATE.info && UPDATE_STATE.info.downloaded;
-  if (dl && dl.name) return { name: dl.name, size: Number(dl.size || 0) };
-  return null;
-}
 function updateCardHtml() {
   const v = UPDATE_STATE;
   const info = v.info;
@@ -3598,10 +3588,13 @@ function updateCardHtml() {
   const hasUpdate = !!(info && info.ok && info.has_update);
   const err = v.error || (info && info.ok === false ? (info.error || "") : "");
   const dlState = v.status;
-  const downloading = !!(dlState && dlState.status === "downloading");
-  const dl = updateDownloadedAsset();
+  const downloading = dlState?.status === "downloading";
+  const installing = dlState?.status === "installing";
+  const busy = v.requested || downloading || installing || dlState?.status === "checking";
   let badge = `<span class="ps-badge">尚未检查</span>`;
-  if (loading) badge = `<span class="ps-badge">检查中…</span>`;
+  if (installing) badge = '<span class="ps-badge warn">安装中</span>';
+  else if (downloading) badge = '<span class="ps-badge warn">下载中</span>';
+  else if (loading) badge = `<span class="ps-badge">检查中…</span>`;
   else if (hasUpdate) badge = `<span class="ps-badge warn">可更新 v${esc(info.latest_version)}</span>`;
   else if (err && !info) badge = `<span class="ps-badge warn">检查失败</span>`;
   else if (info && info.ok) badge = `<span class="ps-badge ok">已是最新</span>`;
@@ -3613,35 +3606,40 @@ function updateCardHtml() {
     body = `<p class="set-desc">发现新版本 <b>v${esc(info.latest_version)}</b>（当前 v${esc(current)}）${published}</p>`;
     if (info.notes) body += `<pre class="set-update-notes">${esc(info.notes)}</pre>`;
     const rec = info.recommended_asset;
-    if (rec) body += `<div class="set-update-meta">安装包：${esc(rec.name)}${rec.size ? `（${fmtBytes(rec.size)}）` : ""}${dl ? " · 已下载" : ""}</div>`;
+    if (rec) body += `<div class="set-update-meta">安装包：${esc(rec.name)}${rec.size ? `（${fmtBytes(rec.size)}）` : ""}</div>`;
     if (downloading) {
       const pct = Math.max(0, Math.min(100, Number(dlState.progress || 0)));
       const got = Number(dlState.received || 0), tot = Number(dlState.total || 0);
       body += `<div class="set-update-progress"><div class="bar"><div class="fill" style="width:${pct}%"></div></div><span>${tot ? `${fmtBytes(got)} / ${fmtBytes(tot)}` : fmtBytes(got)}</span></div>`;
+    } else if (installing) {
+      body += '<p class="set-desc" role="status">正在安装更新，TokenDeck 将自动重新打开。</p>';
+    } else if (dlState?.status === "checking") {
+      body += '<p class="set-desc" role="status">正在校验更新包…</p>';
     } else if (dlState && dlState.status === "error") {
       body += `<div class="ps-err" style="margin-top:8px">${esc(dlState.error || "下载失败")}</div>`;
     } else if (err) {
       body += `<div class="ps-err" style="margin-top:8px">${esc(err)}</div>`;
     }
   } else if (info && info.ok) {
-    body = `<p class="set-desc">当前版本 <b>v${esc(current)}</b> 已是最新版本。</p>${err ? `<div class="ps-err">${esc(err)}</div>` : ""}`;
+    body = `<p class="set-desc">当前版本 <b>v${esc(current)}</b> 已是最新版本。</p>`;
+    if (dlState?.status === "installed") body += '<p class="set-desc" role="status">更新已完成。</p>';
+    if (err) body += `<div class="ps-err">${esc(err)}</div>`;
   } else {
     body = `<p class="set-desc">当前版本 <b>v${esc(current || "未知")}</b>。</p>${err ? `<div class="ps-err">${esc(err)}</div>` : ""}`;
   }
   const btns = [];
-  btns.push(`<button class="btn" type="button" data-set-act="update-check" ${(loading || downloading || v.installing) ? "disabled" : ""}>${loading ? "检查中…" : "检查更新"}</button>`);
-  if (hasUpdate) {
-    if (dl && !downloading) btns.push(`<button class="btn primary" type="button" data-set-act="update-install" data-asset="${esc(dl.name)}" ${v.installing ? "disabled" : ""}>${v.installing ? "正在打开…" : "打开安装包"}</button>`);
-    if (!dl && !downloading) btns.push(`<button class="btn primary" type="button" data-set-act="update-download" ${(!info.recommended_asset) ? "disabled" : ""}>下载更新</button>`);
-    if (dl && !downloading) btns.push(`<button class="btn" type="button" data-set-act="update-download">重新下载</button>`);
+  btns.push(`<button class="btn" type="button" data-set-act="update-check" ${(loading || busy) ? "disabled" : ""}>${loading ? "检查中…" : "检查更新"}</button>`);
+  if (hasUpdate && info.desktop_update && info.recommended_asset && !busy) {
+    btns.push(`<button class="btn primary" type="button" data-set-act="update-install">${dlState?.status === "error" ? "重试更新" : "立即更新"}</button>`);
   }
   btns.push(`<button class="btn" type="button" data-set-act="update-release">查看发布页</button>`);
   return `<div class="set-card set-span-2" id="set-update-card">
     <div class="set-card-head">
-      <div class="set-card-title"><span class="set-card-ico tone-blue">${SET_ICONS.update}</span><div><b>更新与关于</b><p>${current ? `当前版本 v${esc(current)}。` : ""}启动时自动检查 GitHub Release，发布新版本后可在这里一键获取更新。</p></div></div>
+      <div class="set-card-title"><span class="set-card-ico tone-blue">${SET_ICONS.update}</span><div><b>更新与关于</b><p>${current ? `当前版本 v${esc(current)}。` : ""}桌面版可在后台下载并安装更新，完成后自动重新打开。</p></div></div>
       ${badge}
     </div>
     ${body}
+    ${info?.desktop_update ? `<label class="set-desc"><input type="checkbox" data-update-auto ${info.auto_enabled ? "checked" : ""} ${installing ? "disabled" : ""}> 自动下载并安装更新</label>` : ""}
     <div class="set-update-btns">${btns.join("")}</div>
   </div>`;
 }
@@ -3658,11 +3656,7 @@ async function loadUpdateInfo(force = false) {
     const info = await api(`/api/update/check${force ? "?force=1" : ""}`);
     UPDATE_STATE.info = info;
     UPDATE_STATE.error = info && info.ok === false ? (info.error || "检查更新失败") : "";
-    if (info && info.downloaded) {
-      UPDATE_STATE.status = { status: "done", asset: info.downloaded.name, received: Number(info.downloaded.size || 0), total: Number(info.downloaded.size || 0), progress: 100, error: "" };
-    } else if (info?.ok && UPDATE_STATE.status?.status === "done") {
-      UPDATE_STATE.status = null;
-    }
+    if (info?.desktop_update) { await loadUpdateStatus(); startUpdatePoll(); }
     UPDATE_STATE.loaded = true;
   } catch (e) {
     UPDATE_STATE.error = e.message || "检查更新失败";
@@ -3675,7 +3669,8 @@ async function loadUpdateInfo(force = false) {
 }
 async function initUpdateCheck() {
   const info = await loadUpdateInfo(false);
-  if (info && info.ok && info.has_update) {
+  startUpdatePoll();
+  if (info && info.ok && info.has_update && !info.auto_enabled) {
     toast(`发现新版本 v${info.latest_version}，可在「设置 → 更新与关于」中查看`, 5200);
   }
 }
@@ -3686,67 +3681,62 @@ async function updateCheckAction() {
   else if (info.has_update) toast(`发现新版本 v${info.latest_version}`, 3200);
   else toast(`当前已是最新版本 v${info.current_version || ""}`, 2800);
 }
+async function loadUpdateStatus() {
+  const previous = UPDATE_STATE.status?.status;
+  const r = await api("/api/update/status");
+  UPDATE_STATE.status = r.state || {};
+  if (UPDATE_STATE.status.status === "installing" && previous !== "installing") {
+    toast("正在安装更新，TokenDeck 将自动重新打开。", 5000);
+  }
+}
 function startUpdatePoll() {
   clearTimeout(UPDATE_POLL_TIMER);
+  if (!UPDATE_STATE.info?.desktop_update) return;
+  const active = ["checking", "downloading", "installing"].includes(UPDATE_STATE.status?.status);
   UPDATE_POLL_TIMER = setTimeout(async () => {
-    const cur = UPDATE_STATE.status;
-    if (!cur || cur.status !== "downloading") return;
     try {
-      const r = await api("/api/update/status");
-      const st = r.state || {};
-      UPDATE_STATE.status = st;
+      await loadUpdateStatus();
       if (VIEW === "settings") renderUpdateCardDom();
-      if (st.status === "downloading") { startUpdatePoll(); return; }
-      if (st.status === "done") {
-        if (UPDATE_STATE.info) UPDATE_STATE.info.downloaded = { name: st.asset, size: st.received || st.total || 0, downloaded: true };
-        toast("更新包已下载，可点击「打开安装包」");
-        if (VIEW === "settings") renderUpdateCardDom();
-        return;
-      }
-      if (st.status === "error") { toast(st.error || "下载更新失败", 3600); return; }
-    } catch (e) {
-      toast("获取下载进度失败：" + (e.message || "请稍后重试"), 3200);
-      UPDATE_STATE.status = { ...cur, status: "error", error: e.message || "获取下载进度失败" };
-      if (VIEW === "settings") renderUpdateCardDom();
+    } catch (_) {
+      // 安装期间后端会退出，桌面壳会重新打开更新后的应用。
     }
-  }, 650);
+    startUpdatePoll();
+  }, active ? 800 : VIEW === "settings" ? 4000 : 10000);
 }
-async function updateDownloadAction() {
-  if (UPDATE_STATE.loading || (UPDATE_STATE.status && UPDATE_STATE.status.status === "downloading")) return;
-  const info = UPDATE_STATE.info;
-  const asset = info && info.recommended_asset ? info.recommended_asset.name : "";
+async function updateInstallAction() {
+  if (UPDATE_STATE.requested) return;
+  UPDATE_STATE.requested = true;
+  UPDATE_STATE.error = "";
+  renderUpdateCardDom();
   try {
-    const r = await api("/api/update/download", { asset, force: !!updateDownloadedAsset() });
-    if (!r.ok) { toast(r.error || "开始下载失败", 3600); return; }
-    const a = r.asset || {};
-    if (r.already) {
-      UPDATE_STATE.status = { status: "done", asset: a.name || asset, received: Number(a.size || 0), total: Number(a.size || 0), progress: 100, error: "" };
-      if (UPDATE_STATE.info) UPDATE_STATE.info.downloaded = { name: a.name || asset, size: Number(a.size || 0), downloaded: true };
-      toast("更新包已下载");
-    } else {
-      UPDATE_STATE.status = { status: "downloading", asset: a.name || asset, received: 0, total: Number(a.size || 0), progress: 0, error: "" };
-      toast("开始下载更新包…");
-      startUpdatePoll();
+    const r = await api("/api/update/install", {});
+    if (r.started) {
+      await loadUpdateStatus();
+      toast("正在准备更新，安装后将自动重新打开。", 4000);
     }
   } catch (e) {
-    toast("开始下载失败：" + (e.message || "请稍后重试"), 3600);
+    UPDATE_STATE.error = e.message || "开始更新失败";
+    toast(UPDATE_STATE.error, 3600);
+  } finally {
+    UPDATE_STATE.requested = false;
+    startUpdatePoll();
+    renderUpdateCardDom();
   }
-  if (VIEW === "settings") renderUpdateCardDom();
 }
-async function updateInstallAction(btn) {
-  if (UPDATE_STATE.installing) return;
-  UPDATE_STATE.installing = true;
-  const asset = (btn && btn.dataset && btn.dataset.asset) || (updateDownloadedAsset() || {}).name || "";
-  if (VIEW === "settings") renderUpdateCardDom();
+document.addEventListener("change", (event) => {
+  if (event.target.matches?.("[data-update-auto]")) setAutoUpdate(event.target);
+});
+async function setAutoUpdate(input) {
+  input.disabled = true;
   try {
-    const r = await api("/api/update/install", { asset });
-    if (!r.ok) toast(r.error || "打开更新包失败", 3600);
-    else toast(r.message || "已打开更新包", 4200);
+    const r = await api("/api/update/config", { enabled: input.checked });
+    UPDATE_STATE.info.auto_enabled = r.enabled;
+    startUpdatePoll();
   } catch (e) {
-    toast("打开更新包失败：" + (e.message || "请稍后重试"), 3600);
+    toast(e.message || "保存自动更新设置失败", 3600);
+  } finally {
+    renderUpdateCardDom();
   }
-  UPDATE_STATE.installing = false;
-  if (VIEW === "settings") renderUpdateCardDom();
 }
 async function updateOpenRelease() {
   const url = (UPDATE_STATE.info && UPDATE_STATE.info.release_url) || UPDATE_FALLBACK_URL;
@@ -3914,8 +3904,7 @@ async function settingsAction(act, btn) {
   if (act === "rf-apply") { await setApplyRefreshAll(); return; }
   if (act === "sync-now") { await setSyncNowAll(); return; }
   if (act === "update-check") { await updateCheckAction(); return; }
-  if (act === "update-download") { await updateDownloadAction(); return; }
-  if (act === "update-install") { await updateInstallAction(btn); return; }
+  if (act === "update-install") { await updateInstallAction(); return; }
   if (act === "update-release") { await updateOpenRelease(); return; }
   if (act === "retry") { await loadSettings(true); return; }
   if (act === "open-platform") {

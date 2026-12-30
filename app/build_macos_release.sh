@@ -15,7 +15,11 @@ mkdir -p "$REL" "$ROOT/build"
 HOST_ARCH="$(uname -m)"
 [ "$HOST_ARCH" = "arm64" ] || HOST_ARCH="x86_64"
 ARCHS="${MACOS_RELEASE_ARCHS:-arm64 x86_64}"
-BUILT_ARCHS=()
+case "$ARCHS" in
+  *[![:space:]]*) ;;
+  *) echo "ERROR: MACOS_RELEASE_ARCHS 不能为空" >&2; exit 1 ;;
+esac
+BUILT_HOST=0
 
 for arch in $ARCHS; do
   case "$arch" in
@@ -68,18 +72,16 @@ for arch in $ARCHS; do
   hdiutil create -volname "TokenDeck-$arch" -srcfolder "$STAGE" -ov -format ULMO "$DMG" >/dev/null
   rm -rf "$STAGE"
 
-  BUILT_ARCHS+=("$arch")
+  if [ "$arch" = "$HOST_ARCH" ]; then BUILT_HOST=1; fi
   echo "built $arch:"
   ls -lh "$ZIP" "$DMG"
 done
 
 # dist/TokenDeck.app 保留宿主架构版本，方便本地直接运行；未构建宿主架构时保留最后构建结果
-for arch in "${BUILT_ARCHS[@]}"; do
-  if [ "$arch" = "$HOST_ARCH" ]; then
-    rm -rf "$ROOT/dist/TokenDeck.app"
-    cp -R "$ROOT/build/macos-app-$arch/TokenDeck.app" "$ROOT/dist/TokenDeck.app"
-  fi
-done
+if [ "$BUILT_HOST" = "1" ]; then
+  rm -rf "$ROOT/dist/TokenDeck.app"
+  cp -R "$ROOT/build/macos-app-$HOST_ARCH/TokenDeck.app" "$ROOT/dist/TokenDeck.app"
+fi
 
 # 清理同版本旧的通用包与旧 staging，避免与拆分产物混淆
 rm -f "$REL/TokenDeck-${VERSION}-macOS.zip" "$REL/TokenDeck-${VERSION}-macOS.dmg"

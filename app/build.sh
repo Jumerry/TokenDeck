@@ -101,7 +101,7 @@ prebuilt_fresh() {  # $1=arch：预构建后端存在且不比源码旧
   local dir="$ROOT/build/prebuilt-backends/macos-$1"
   [ -f "$dir/TokenDeckBackend" ] || return 1
   local newer
-  newer="$(find "$ROOT/wooldash" "$ROOT/app/backend_entry.py" "$ROOT/app/TokenDeckBackend.spec" -type f \( -name '*.py' -o -name '*.spec' \) -newer "$dir/TokenDeckBackend" 2>/dev/null | head -1)"
+  newer="$(find "$ROOT/wooldash" "$ROOT/app/backend_entry.py" "$ROOT/app/TokenDeckBackend.spec" -type f \( -name '*.py' -o -name '*.spec' -o -name '*.sh' \) -newer "$dir/TokenDeckBackend" 2>/dev/null | head -1)"
   [ -z "$newer" ]
 }
 

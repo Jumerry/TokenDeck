@@ -252,7 +252,7 @@ def run_selftest(out_path: str | None = None) -> int:
     return 0 if result.get("ok") else 1
 
 
-def run_browser_fallback(url: str, log_path: Path) -> int:
+def run_browser_fallback(url: str, log_path: Path, exit_requested: threading.Event) -> int:
     """pywebview 不可用时的兜底：默认浏览器打开看板，并保留一个控制小窗口维持后端进程。"""
     print(f"[TokenDeck] 使用系统浏览器模式：{url}", flush=True)
     try:
@@ -263,23 +263,24 @@ def run_browser_fallback(url: str, log_path: Path) -> int:
             webbrowser.open(url)
         except Exception:
             pass
-        # 无 tk 窗口时用系统消息框保持后端存活；用户点确定后退出（避免无明显退出口的僵尸进程）
+        # Use the same exit event for browser mode and for a pending update.
         if os.name == "nt":
-            try:
-                import ctypes
-                ctypes.windll.user32.MessageBoxW(
-                    None,
-                    f"TokenDeck 已在默认浏览器中打开：\n{url}\n\n点击「确定」将退出 TokenDeck。\n日志：{log_path}",
-                    APP_NAME, 0x40,
-                )
-                return 0
-            except Exception:
-                pass
+            def wait_for_dialog():
+                try:
+                    import ctypes
+                    ctypes.windll.user32.MessageBoxW(
+                        None, f"TokenDeck 已在默认浏览器中打开：\n{url}\n\n点击「确定」将退出 TokenDeck。\n日志：{log_path}",
+                        APP_NAME, 0x40,
+                    )
+                finally:
+                    exit_requested.set()
+
+            threading.Thread(target=wait_for_dialog, daemon=True).start()
         try:
-            while True:
-                time.sleep(3600)
+            exit_requested.wait()
         except KeyboardInterrupt:
-            return 0
+            pass
+        return 0
 
     root = tk.Tk()
     root.title(APP_NAME)
@@ -304,7 +305,15 @@ def run_browser_fallback(url: str, log_path: Path) -> int:
     tk.Button(frame, text="打开 TokenDeck", width=16, command=open_again).pack(side="left", padx=6)
     tk.Button(frame, text="退出", width=10, command=root.destroy).pack(side="left", padx=6)
     root.protocol("WM_DELETE_WINDOW", root.destroy)
+
+    def check_for_exit():
+        if exit_requested.is_set():
+            root.destroy()
+        else:
+            root.after(250, check_for_exit)
+
     root.after(150, open_again)
+    root.after(250, check_for_exit)
     root.mainloop()
     return 0
 
@@ -318,6 +327,7 @@ def main(argv: list[str] | None = None) -> int:
 
     force_browser = "--browser" in argv or os.environ.get("TOKENDECK_BROWSER") == "1"
     _root, _ddir, log_path = prepare_runtime()
+    exit_requested = threading.Event()
 
     port = DEFAULT_PORT
     if not server_alive(port):
@@ -326,14 +336,19 @@ def main(argv: list[str] | None = None) -> int:
         if not wait_server(port):
             fatal_message(f"TokenDeck 本地服务启动失败，请查看日志：\n{log_path}")
             return 1
+        if os.name == "nt" and getattr(sys, "frozen", False):
+            from wooldash import desktop_update, updater
+            updater.configure_desktop(desktop_update.windows_desktop(
+                Path(sys.executable), exit_requested.set, browser_mode=force_browser,
+            ))
     url = f"http://{HOST}:{port}/"
 
     if force_browser:
-        return run_browser_fallback(url, log_path)
+        return run_browser_fallback(url, log_path, exit_requested)
 
     try:
         import webview
-        webview.create_window(
+        window = webview.create_window(
             APP_NAME,
             url,
             width=1360,
@@ -342,14 +357,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         # Windows 必须显式指定 EdgeChromium（WebView2）：不指定 gui 时若缺 WebView2，
         # pywebview 会静默退到 MSHTML（IE 内核），本前端无法运行且不会触发浏览器兜底。
-        if os.name == "nt":
-            webview.start(gui="edgechromium")
-        else:
-            webview.start()
+        def close_for_update():
+            exit_requested.wait()
+            window.destroy()
+
+        def watch_for_update():
+            threading.Thread(target=close_for_update, daemon=True).start()
+
+        webview.start(watch_for_update, gui="edgechromium" if os.name == "nt" else None)
         return 0
     except Exception as exc:
         print(f"[TokenDeck] pywebview 启动失败，自动回退到系统浏览器：{exc}", file=sys.stderr, flush=True)
-        return run_browser_fallback(url, log_path)
+        return run_browser_fallback(url, log_path, exit_requested)
 
 
 if __name__ == "__main__":

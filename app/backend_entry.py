@@ -17,6 +17,8 @@ def _bootstrap() -> None:
 _bootstrap()
 
 from wooldash.cli import main  # noqa: E402
+from wooldash import desktop_update, updater  # noqa: E402
 
 if __name__ == "__main__":
+    updater.configure_desktop(desktop_update.macos_desktop())
     raise SystemExit(main())

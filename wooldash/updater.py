@@ -1,28 +1,38 @@
-"""应用更新：检查 GitHub Release、下载安装包并打开安装包。"""
+"""检查 GitHub Release、验证下载并调度桌面自动更新。"""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
 import platform
 import re
-import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-import webbrowser
+from urllib.parse import quote, urlsplit
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from . import sslctx, store
+from . import desktop_update, sslctx, store
 from .version import GITHUB_REPO, __version__ as CURRENT_VERSION
 
 API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 _UA = f"TokenDeck/{CURRENT_VERSION}"
 _CACHE_TTL = 600
+_AUTO_INTERVAL = 60 * 60
+_ARTIFACT_LIMIT = 300 * 1024 * 1024
+_AUTO_KEY = "desktop_auto_update"
+_ACTIVE_STATES = ("checking", "downloading", "installing")
+_desktop: desktop_update.Desktop | None = None
+_ARCH_TOKENS = {
+    "arm64": ("arm64", "aarch64"),
+    "x86_64": ("x86_64", "amd64", "x64", "intel"),
+}
+_MAC_ARCH_MARKERS = ("arm64", "aarch64", "x86_64", "amd64", "x64", "intel")
 
 _lock = threading.RLock()
 _cache = {"at": 0.0, "release": None, "error": ""}
@@ -32,14 +42,6 @@ _state = {
 }
 _download_thread: threading.Thread | None = None
 _ssl_ctx = sslctx.default_context
-
-# macOS 自 0.4.5 起按芯片拆分发布包（TokenDeck-<ver>-macOS-<arch>.dmg/.zip）；
-# 旧版本发布的是不含架构标记的通用包（TokenDeck-<ver>-macOS.dmg/.zip）。
-_ARCH_TOKENS = {
-    "arm64": ("arm64", "aarch64"),
-    "x86_64": ("x86_64", "amd64", "x64", "intel"),
-}
-_MAC_ARCH_MARKERS = ("arm64", "aarch64", "x86_64", "amd64", "x64", "intel")
 
 
 def platform_info() -> tuple[str, str]:
@@ -72,7 +74,7 @@ def is_newer(latest: str, current: str = CURRENT_VERSION) -> bool:
 def _headers(accept: str) -> dict:
     headers = {"User-Agent": _UA, "Accept": accept}
     token = (os.environ.get("GITHUB_TOKEN") or "").strip()
-    if token:
+    if token and accept == "application/vnd.github+json":
         headers["Authorization"] = f"Bearer {token}"
     return headers
 
@@ -114,10 +116,11 @@ def parse_release_atom(xml_text: str) -> dict | None:
     notes = re.sub(r"<[^>]+>", "", html.unescape(content_raw)).strip()
     base = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
     assets = []
-    for plat_name in ("macOS-arm64.dmg", "macOS-arm64.zip", "macOS-x86_64.dmg", "macOS-x86_64.zip",
+    for plat_name in ("macOS-arm64.dmg", "macOS-arm64.zip",
+                      "macOS-x86_64.dmg", "macOS-x86_64.zip",
                       "macOS.dmg", "macOS.zip", "Windows-Setup.exe", "Windows.zip"):
         name = f"TokenDeck-{version}-{plat_name}"
-        assets.append({"name": name, "size": 0, "download_url": f"{base}/{name}"})
+        assets.append({"name": name, "size": 0, "download_url": f"{base}/{name}", "digest": ""})
     return {
         "tag": tag,
         "version": version,
@@ -141,6 +144,16 @@ def _fetch_atom(timeout: int = 10) -> tuple[dict | None, str]:
         rel = parse_release_atom(raw)
         if rel is None:
             return None, "GitHub Releases Atom 源解析失败"
+        try:
+            manifest = _checksum_manifest(rel)
+        except Exception:
+            manifest = {}
+        if manifest:
+            rel["assets"] = [
+                {**asset, "digest": "sha256:" + manifest[asset["name"]]}
+                for asset in rel["assets"]
+                if asset["name"] in manifest
+            ]
         return rel, ""
     except Exception as exc:
         return None, f"GitHub Releases Atom 源不可用：{exc}"
@@ -158,6 +171,7 @@ def _normalize_release(raw: dict) -> dict:
             "name": name,
             "size": int(a.get("size") or 0),
             "download_url": str(a.get("browser_download_url") or ""),
+            "digest": str(a.get("digest") or ""),
         })
     tag = str(raw.get("tag_name") or raw.get("name") or "").strip()
     latest = tag.lstrip("vV")
@@ -215,42 +229,42 @@ def _fetch_release(force: bool = False) -> tuple[dict | None, str]:
 
 
 def _mac_arch_bucket(arch: str) -> str:
-    a = str(arch or "").lower()
-    if a in ("arm64", "aarch64", "apple-silicon"):
+    value = str(arch or "").lower()
+    if value in ("arm64", "aarch64", "apple-silicon"):
         return "arm64"
-    if a in ("x86_64", "x86-64", "amd64", "x64", "intel"):
+    if value in ("x86_64", "x86-64", "amd64", "x64", "intel"):
         return "x86_64"
-    return a
+    return value
 
 
 def _is_universal_mac_asset(asset: dict) -> bool:
-    low = str(asset.get("name") or "").lower()
-    return "macos" in low and not any(m in low for m in _MAC_ARCH_MARKERS)
+    name = str(asset.get("name") or "").lower()
+    return "macos" in name and not any(marker in name for marker in _MAC_ARCH_MARKERS)
 
 
 def _pick_macos_asset(assets: list[dict], arch: str) -> dict | None:
     def find(*needles: str):
-        for a in assets:
-            low = str(a.get("name") or "").lower()
-            if all(x in low for x in needles):
-                return a
+        for asset in assets:
+            name = str(asset.get("name") or "").lower()
+            if all(needle in name for needle in needles):
+                return asset
         return None
 
     tokens = _ARCH_TOKENS.get(_mac_arch_bucket(arch), ())
     if tokens:
-        for ext in (".dmg", ".zip"):
-            for tok in tokens:
-                hit = find("macos", tok, ext)
+        for extension in (".dmg", ".zip"):
+            for token in tokens:
+                hit = find("macos", token, extension)
                 if hit:
                     return hit
-            for tok in tokens:
-                hit = find(tok, ext)
+            for token in tokens:
+                hit = find(token, extension)
                 if hit:
                     return hit
-    # 兼容旧版本通用包（文件名不含架构标记）
-    for ext in (".dmg", ".zip"):
-        hit = next((a for a in assets
-                    if _is_universal_mac_asset(a) and ext in str(a.get("name") or "").lower()), None)
+    for extension in (".dmg", ".zip"):
+        hit = next((asset for asset in assets
+                    if _is_universal_mac_asset(asset)
+                    and extension in str(asset.get("name") or "").lower()), None)
         if hit:
             return hit
     return None
@@ -270,10 +284,9 @@ def pick_asset(assets: list[dict]) -> dict | None:
         hit = _pick_macos_asset(assets, arch)
         if hit:
             return hit
-        # 发布资产已明确标注架构但都不匹配当前设备时，不推荐错误架构的安装包
-        if any("macos" in str(a.get("name") or "").lower()
-               and any(m in str(a.get("name") or "").lower() for m in _MAC_ARCH_MARKERS)
-               for a in assets):
+        if any("macos" in str(asset.get("name") or "").lower()
+               and any(marker in str(asset.get("name") or "").lower() for marker in _MAC_ARCH_MARKERS)
+               for asset in assets):
             return None
         return find("macos", ".dmg") or find(".dmg") or find("macos", ".zip") or (assets[0] if assets else None)
     if plat == "windows":
@@ -317,10 +330,11 @@ def _downloaded_info(asset_name: str, expected: int = 0) -> dict | None:
 def check(force: bool = False) -> dict:
     rel, err = _fetch_release(force)
     plat, arch = platform_info()
+    config = {"desktop_update": _desktop is not None, "auto_enabled": auto_enabled() if _desktop else False}
     if rel is None:
         return {"ok": False, "error": err or "检查更新失败", "current_version": CURRENT_VERSION,
-                "platform": plat, "arch": arch, "release_url": RELEASES_URL}
-    rec = pick_asset(rel.get("assets") or [])
+                "platform": plat, "arch": arch, "release_url": RELEASES_URL, **config}
+    rec = _desktop_asset(rel) if _desktop else pick_asset(rel.get("assets") or [])
     latest = rel.get("version") or ""
     return {
         "ok": True,
@@ -329,7 +343,8 @@ def check(force: bool = False) -> dict:
         "arch": arch,
         "latest_version": latest or CURRENT_VERSION,
         "latest_tag": rel.get("tag") or "",
-        "has_update": bool(latest) and is_newer(latest, CURRENT_VERSION),
+        "has_update": bool(latest) and is_newer(latest, CURRENT_VERSION) and not rel.get("prerelease") and not rel.get("draft"),
+        **config,
         "release_name": rel.get("name") or "",
         "notes": rel.get("notes") or "",
         "published_at": rel.get("published_at") or "",
@@ -361,8 +376,8 @@ def download_status() -> dict:
 def start_download(asset_name: str | None = None, *, force: bool = False) -> dict:
     global _download_thread
     with _lock:
-        if _state.get("status") == "downloading":
-            return {"ok": False, "error": "更新包正在下载中，请稍候"}
+        if _state.get("status") in _ACTIVE_STATES:
+            return {"ok": False, "error": "更新正在进行，请稍候"}
     rel, err = _fetch_release(False)
     if rel is None:
         return {"ok": False, "error": err or "检查更新失败，暂时无法下载"}
@@ -382,8 +397,8 @@ def start_download(asset_name: str | None = None, *, force: bool = False) -> dic
     dest = _updates_dir() / safe
     expected = int(asset.get("size") or 0)
     with _lock:
-        if _state.get("status") == "downloading":
-            return {"ok": False, "error": "更新包正在下载中，请稍候"}
+        if _state.get("status") in _ACTIVE_STATES:
+            return {"ok": False, "error": "更新正在进行，请稍候"}
         downloaded = None if force else _downloaded_info(asset["name"], expected)
         if downloaded:
             size = downloaded["size"]
@@ -398,18 +413,21 @@ def start_download(asset_name: str | None = None, *, force: bool = False) -> dic
     return {"ok": True, "started": True, "asset": {"name": asset["name"], "size": expected}}
 
 
-def _download_worker(asset: dict, dest: Path) -> None:
+def _download_worker(asset: dict, dest: Path, *, required_digest: str = "") -> None:
     part = dest.with_name(dest.name + ".part")
     size_path = _download_size_path(dest)
     size_part = size_path.with_name(size_path.name + ".part")
     received = 0
     expected = int(asset.get("size") or 0)
+    digest = hashlib.sha256() if required_digest else None
     try:
         req = urllib.request.Request(asset["download_url"], headers={
             "User-Agent": _UA,
             "Accept": "application/octet-stream",
         })
         with urllib.request.urlopen(req, timeout=30, context=_ssl_ctx()) as r, open(part, "wb") as f:
+            if required_digest:
+                _verify_release_origin(r.geturl())
             content_length = int(r.headers.get("Content-Length") or 0)
             if expected and content_length and expected != content_length:
                 raise ValueError("安装包大小与发布记录不一致")
@@ -422,17 +440,23 @@ def _download_worker(asset: dict, dest: Path) -> None:
                 chunk = r.read(64 * 1024)
                 if not chunk:
                     break
-                f.write(chunk)
                 received += len(chunk)
+                if digest:
+                    if received > _ARTIFACT_LIMIT or (total and received > total):
+                        raise ValueError("更新包大小超出限制")
+                    digest.update(chunk)
+                f.write(chunk)
                 with _lock:
                     _state["received"] = received
         if not received or (total and received != total):
             raise ValueError(f"安装包下载不完整（已收 {received} 字节，预期 {total} 字节）")
+        if digest and digest.hexdigest() != required_digest:
+            raise ValueError("安装包 SHA-256 校验失败")
         size_part.write_text(str(received), encoding="ascii")
         os.replace(part, dest)
         os.replace(size_part, size_path)
         with _lock:
-            _state.update(status="done", received=received, total=received,
+            _state.update(status="checking" if required_digest else "done", received=received, total=received,
                           error="", finished_at=time.time())
     except Exception as exc:
         for temp in (part, size_part):
@@ -444,43 +468,219 @@ def _download_worker(asset: dict, dest: Path) -> None:
             _state.update(status="error", error=f"下载更新失败：{exc}", finished_at=time.time())
 
 
-def install_downloaded(asset_name: str | None = None) -> dict:
-    with _lock:
-        st = dict(_state)
-        release = _cache["release"]
-    asset_name = asset_name or st.get("asset")
-    if not asset_name:
-        release, _ = _fetch_release(False)
-        rec = pick_asset((release or {}).get("assets") or [])
-        asset_name = (rec or {}).get("name")
-    if not asset_name:
-        return {"ok": False, "error": "尚未下载更新包"}
-    if st.get("status") == "downloading" and st.get("asset") == asset_name:
-        return {"ok": False, "error": "更新包正在下载中，请稍候"}
-    asset = next((a for a in (release or {}).get("assets", []) if a["name"] == asset_name), {})
-    if not _downloaded_info(asset_name, int(asset.get("size") or 0)):
-        return {"ok": False, "error": "更新包尚未下载完成或大小不符，请重新下载"}
-    name = _safe_name(asset_name)
-    path = _updates_dir() / name
-    low = name.lower()
+def _public_release(rel: dict) -> bool:
+    version, tag = rel.get("version", ""), rel.get("tag", "")
+    return (bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version))
+            and tag in (version, "v" + version) and is_newer(version, CURRENT_VERSION)
+            and not rel.get("draft") and not rel.get("prerelease"))
+
+
+def _desktop_asset(rel: dict) -> dict | None:
+    if not _desktop or not _public_release(rel):
+        return None
+    version = rel["version"]
+    if _desktop.kind == "macos":
+        arch = _mac_arch_bucket(platform_info()[1])
+        candidates = []
+        if arch in _ARCH_TOKENS:
+            candidates.append(f"TokenDeck-{version}-macOS-{arch}.zip")
+        candidates.append(f"TokenDeck-{version}-macOS.zip")
+    else:
+        candidates = [f"TokenDeck-{version}-{_desktop.suffix}"]
+    for candidate in candidates:
+        asset = next((item for item in rel.get("assets", [])
+                      if item.get("name") == candidate), None)
+        if asset is not None:
+            return asset
+    return None
+
+
+def _release_asset_url(rel: dict, name: str) -> str:
+    return f"https://github.com/{GITHUB_REPO}/releases/download/{quote(rel['tag'], safe='')}/{quote(name, safe='')}"
+
+
+def _verify_release_origin(url: str) -> None:
+    source = urlsplit(url)
+    hosts = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+             "github-releases.githubusercontent.com"}
+    if source.scheme != "https" or source.hostname not in hosts or source.username or source.password:
+        raise ValueError("更新下载来源不受信任")
+
+
+def _checksum_manifest(rel: dict) -> dict[str, str]:
+    request = urllib.request.Request(
+        _release_asset_url(rel, "SHA256SUMS.txt"),
+        headers={"User-Agent": _UA},
+    )
+    with urllib.request.urlopen(request, timeout=20, context=_ssl_ctx()) as response:
+        _verify_release_origin(response.geturl())
+        content = response.read(256 * 1024).decode("utf-8", errors="replace")
+    checksums = {}
+    for line in content.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        checksum, name = parts
+        name = name.lstrip("*")
+        if re.fullmatch(r"[0-9a-fA-F]{64}", checksum) and name:
+            checksums[name] = checksum.lower()
+    return checksums
+
+
+def _asset_digest(rel: dict, asset: dict) -> str:
+    # GitHub exposes the digest on newer release assets; publish the same
+    # checksums separately so Atom fallback can stay on the verified path.
+    value = asset.get("digest", "")
+    if re.fullmatch(r"sha256:[0-9a-fA-F]{64}", value):
+        return value[7:].lower()
+    checksum = _checksum_manifest(rel).get(asset["name"])
+    if checksum:
+        return checksum
+    raise ValueError("发布缺少对应安装包的 SHA-256 校验值")
+
+
+def _sha256(path: Path) -> str:
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def _result_path() -> Path:
+    return _updates_dir() / "install-result.json"
+
+
+def _read_result() -> dict:
     try:
-        if os.name == "nt":
-            if low.endswith(".zip"):
-                subprocess.Popen(["explorer", f"/select,{path}"])
-                return {"ok": True, "message": "已在资源管理器中显示更新压缩包，解压后覆盖安装即可"}
-            os.startfile(str(path))  # type: ignore[attr-defined]
-            return {"ok": True, "message": "已打开安装包，请按安装向导完成更新"}
-        if sys.platform == "darwin":
-            if low.endswith(".dmg"):
-                subprocess.Popen(["open", str(path)])
-                return {"ok": True, "message": "已打开 DMG 安装包，请将 TokenDeck 拖入 Applications 完成更新"}
-            if low.endswith(".zip"):
-                subprocess.Popen(["open", "-R", str(path)])
-                return {"ok": True, "message": "已下载更新压缩包并在访达中显示，解压后覆盖旧版本即可"}
-            subprocess.Popen(["open", "-R", str(path)])
-            return {"ok": True, "message": "已在访达中显示下载的更新包"}
-        rel, _ = _fetch_release(False)
-        webbrowser.open((rel or {}).get("release_url") or RELEASES_URL)
-        return {"ok": True, "message": "已打开最新版本发布页"}
+        result = json.loads(_result_path().read_text(encoding="utf-8"))
+        return result if isinstance(result, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_result(status: str, version: str, error: str = "") -> None:
+    result = _result_path()
+    temp = result.with_suffix(".tmp")
+    temp.write_text(json.dumps({"status": status, "version": version, "error": error}, ensure_ascii=False), encoding="utf-8")
+    os.replace(temp, result)
+
+
+def auto_enabled() -> bool:
+    conn = store.connect()
+    try:
+        return store.meta_get(conn, _AUTO_KEY, "1") == "1"
+    finally:
+        conn.close()
+
+
+def set_auto_enabled(enabled: bool) -> dict:
+    if _desktop is None:
+        return {"ok": False, "error": "当前运行方式不支持自动安装"}
+    conn = store.connect()
+    try:
+        store.meta_set(conn, _AUTO_KEY, "1" if enabled else "0")
+    finally:
+        conn.close()
+    return {"ok": True, "enabled": enabled}
+
+
+def _apply_worker(desktop: desktop_update.Desktop, rel: dict, asset: dict, automatic: bool) -> None:
+    version = rel["version"]
+    installing = False
+    try:
+        if asset["size"] > _ARTIFACT_LIMIT:
+            raise ValueError("更新包大小超出限制")
+        digest = _asset_digest(rel, asset)
+        dest = _updates_dir() / asset["name"]
+        if (not _downloaded_info(asset["name"], asset["size"])
+                or dest.stat().st_size > _ARTIFACT_LIMIT or _sha256(dest) != digest):
+            with _lock:
+                _state.update(status="downloading")
+            _download_worker({**asset, "download_url": _release_asset_url(rel, asset["name"])}, dest,
+                             required_digest=digest)
+            with _lock:
+                if _state["status"] == "error":
+                    raise ValueError(_state["error"])
+        if automatic and not auto_enabled():
+            with _lock:
+                _state.update(status="done")
+            return
+        with _lock:
+            _state.update(status="installing", error="")
+        _write_result("installing", version)
+        installing = True
+        desktop_update.launch(desktop, dest, version, _result_path())
     except Exception as exc:
-        return {"ok": False, "error": f"打开更新包失败：{exc}"}
+        error = f"更新 v{version} 失败：{exc}"
+        with _lock:
+            _state.update(status="error", error=error, finished_at=time.time())
+        if installing:
+            try:
+                _write_result("error", version, error)
+            except OSError:
+                pass
+
+
+def start_install(*, automatic: bool = False, force_check: bool = False) -> dict:
+    if not _desktop:
+        return {"ok": False, "error": "请在已打包的桌面应用中使用自动安装"}
+    if automatic and not auto_enabled():
+        return {"ok": True, "started": False}
+    rel, error = _fetch_release(force_check)
+    if rel is None:
+        return {"ok": False, "error": error or "检查更新失败"}
+    if not _public_release(rel):
+        return {"ok": True, "started": False}
+    asset = _desktop_asset(rel)
+    if asset is None:
+        return {"ok": False, "error": "最新发布没有适用于本安装方式的更新包"}
+    with _lock:
+        if _state["status"] in _ACTIVE_STATES:
+            return {"ok": True, "started": True}
+        previous = _read_result()
+        if automatic and previous.get("version") == rel["version"] and previous.get("status") == "error":
+            return {"ok": True, "started": False}
+        _state.update(status="checking", version=rel["version"], asset=asset["name"], received=0,
+                      total=asset["size"], error="", started_at=time.time(), finished_at=0.0)
+        threading.Thread(target=_apply_worker, args=(_desktop, rel, asset, automatic),
+                         daemon=True, name="TokenDeckAutoUpdate").start()
+    return {"ok": True, "started": True}
+
+
+def configure_desktop(desktop: desktop_update.Desktop | None) -> None:
+    global _desktop
+    if not desktop or _desktop is not None:
+        return
+    _desktop = desktop
+    previous = _read_result()
+    version = previous.get("version") or ""
+    if previous.get("status") == "installing" and is_newer(version):
+        error = "上次更新未完成，可重新尝试"
+        _write_result("error", version, error)
+        previous.update(status="error", error=error)
+    if previous.get("status") == "error" and is_newer(version):
+        with _lock:
+            _state.update(status="error", version=version, error=previous.get("error", ""))
+    elif previous.get("status") == "installed" and version == CURRENT_VERSION:
+        with _lock:
+            _state.update(status="installed", version=version)
+    if os.environ.get("TOKENDECK_NO_BACKGROUND") != "1":
+        threading.Thread(target=_auto_loop, daemon=True, name="TokenDeckUpdateCheck").start()
+
+
+def check_automatic() -> None:
+    try:
+        result = start_install(automatic=True)
+        if not result["ok"]:
+            print(f"[更新] {result['error']}", flush=True)
+    except Exception as exc:
+        print(f"[更新] 自动检查失败：{exc}", flush=True)
+
+
+def _auto_loop() -> None:
+    # Give the desktop time to load before an update can close its window.
+    time.sleep(15)
+    while True:
+        check_automatic()
+        time.sleep(_AUTO_INTERVAL)

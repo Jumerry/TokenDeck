@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.4.4)"
+        description: "Release version (e.g. 0.4.6)"
         required: true
-        default: "0.4.4"
+        default: "0.4.6"
       publish:
         description: "Publish assets to GitHub Release (set true only after manual confirmation)"
         type: boolean
@@ -159,6 +159,9 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Generate update checksums
+        working-directory: artifacts
+        run: sha256sum TokenDeck-* > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', github.event.inputs.version) || github.ref_name }}

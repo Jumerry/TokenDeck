@@ -8,7 +8,8 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent  # SPECPATH = <repo>/app
 
-datas = [(str(ROOT / "web"), "web")]
+datas = [(str(ROOT / "web"), "web"),
+           (str(ROOT / "wooldash" / "update_helpers"), "wooldash/update_helpers")]
 binaries = []
 hiddenimports = collect_submodules("wooldash")
 for pkg in ("webview",):
