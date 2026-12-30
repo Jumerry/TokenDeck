@@ -43,7 +43,9 @@ BACKEND_BUILT=0
 backend_arch_ok() {  # $1=目录 $2=arm64|x86_64
   local bin="$1/TokenDeckBackend"
   [ -f "$bin" ] && [ -x "$bin" ] || return 1
-  lipo -verify_arch "$2" "$bin" >/dev/null 2>&1
+  local archs
+  archs="$(lipo -archs "$bin" 2>/dev/null)" || return 1
+  [[ " $archs " == *" $2 "* ]]
 }
 
 prune_backend() {  # 精简未使用的 Python 扩展（保留 UTF-8/中文/SSL/SQLite/XML 等所需模块）

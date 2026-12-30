@@ -37,7 +37,7 @@ jobs:
       - name: Build x86_64 backend
         run: |
           python -m PyInstaller --noconfirm --clean --distpath build/x86-dist --workpath build/x86-work app/TokenDeckBackend.spec
-          lipo -verify_arch x86_64 build/x86-dist/TokenDeckBackend/TokenDeckBackend
+          test "$(lipo -archs build/x86-dist/TokenDeckBackend/TokenDeckBackend)" = x86_64
           tar -C build/x86-dist/TokenDeckBackend -czf build/macos-backend-x86_64.tar.gz .
       - uses: actions/upload-artifact@v4
         with:
@@ -85,11 +85,12 @@ jobs:
           REQUIRE_UNIVERSAL_BACKEND=1 bash app/build_macos_release.sh "$V"
       - name: Verify universal app bundle (arm64 + x86_64)
         run: |
-          lipo -verify_arch arm64 x86_64 dist/TokenDeck.app/Contents/MacOS/TokenDeck
+          app_archs="$(lipo -archs dist/TokenDeck.app/Contents/MacOS/TokenDeck)"
           for arch in arm64 x86_64; do
             backend="dist/TokenDeck.app/Contents/Resources/wool/backend/macos-$arch/TokenDeckBackend"
             test -x "$backend"
-            lipo -verify_arch "$arch" "$backend"
+            [[ " $app_archs " == *" $arch "* ]]
+            test "$(lipo -archs "$backend")" = "$arch"
           done
       - uses: actions/upload-artifact@v4
         with:
