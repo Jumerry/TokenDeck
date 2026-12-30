@@ -377,9 +377,8 @@ class WorkBuddyTests(_support.IsolatedCase):
         self.assertEqual(wb._local_client_accounts("workbuddy"), [])
         # 默认路径包含 WorkBuddy 国际版真实实例文件名 workbuddy-desktop-ai.info
         orig_ai = self._saved_wb[1]["workbuddy_ai"]
-        self.assertTrue(any(
-            str(p).endswith(os.path.join(".workbuddy-ai", "auth", "workbuddy-desktop-ai.info"))
-            for p in orig_ai))
+        expected = os.path.join(".workbuddy-ai", "auth", "workbuddy-desktop-ai.info")
+        self.assertTrue(any(os.path.normpath(p).endswith(expected) for p in orig_ai))
 
     def test_enterprise_headers_and_refresh_contract(self) -> None:
         future = int(time.time()) + 3600
