@@ -17,7 +17,10 @@ function Write-Result([string]$status, [string]$message = '') {
     $body = @{status = $status; version = $update.version; error = $message} | ConvertTo-Json -Compress
     $temp = $update.result + '.tmp'
     [IO.File]::WriteAllText($temp, $body, [Text.UTF8Encoding]::new($false))
-    if ([IO.File]::Exists($update.result)) { [IO.File]::Replace($temp, $update.result, $null) }
+    if ([IO.File]::Exists($update.result)) {
+        # PowerShell 会把 $null 转成空字符串，而 File.Replace 不接受空备份路径。
+        [IO.File]::Replace($temp, $update.result, [NullString]::Value)
+    }
     else { [IO.File]::Move($temp, $update.result) }
 }
 
