@@ -14,13 +14,17 @@ _TS_TAIL_RE = re.compile(r"-\d{8}-\d{6}(?:-\d+)?$")
 _NUM_RE = re.compile(r"\d+")
 
 
-def _backup_base_dir() -> str:
+def backup_base_dir() -> str:
+    """会话备份根目录（WOOL_SESSION_BACKUP_DIR 可覆盖）。"""
     try:
         from . import store
         data_dir = store.DATA_DIR
     except Exception:
         data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
     return os.environ.get("WOOL_SESSION_BACKUP_DIR") or os.path.join(data_dir, "session_backups")
+
+
+_backup_base_dir = backup_base_dir  # 兼容旧调用
 
 
 def _sync_group(name: str) -> str:
@@ -95,7 +99,7 @@ def prune_session_backups(base_dir: str | None = None, keep: int = 1) -> dict:
     删除归档目录 `deleted/<时间>-<平台>` 是可恢复备份，不自动清理，保留历史恢复点。
     不会删除客户端自己的数据目录，也不会触碰不匹配命名规则的其它文件。
     """
-    base = base_dir or _backup_base_dir()
+    base = base_dir or backup_base_dir()
     keep = max(1, int(keep or 1))
     result = {"removed_sync": 0, "removed_bak": 0, "removed_deleted": 0, "kept": 0}
     if not base or not os.path.isdir(base) or os.path.islink(base):

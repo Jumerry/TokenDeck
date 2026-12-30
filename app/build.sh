@@ -23,40 +23,140 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 PLIST
-# 把源码运行时拷进 bundle（Intel 无内置后端或 PyInstaller 缺失时回退系统 python3 用）
+# 把源码运行时拷进 bundle（内置后端缺失或回退系统 python3 时用）
 rm -rf "$APP/Contents/Resources/wool"
 mkdir -p "$APP/Contents/Resources/wool"
 cp "$ROOT/wool" "$APP/Contents/Resources/wool/wool"
 cp -R "$ROOT/wooldash" "$APP/Contents/Resources/wool/wooldash"
 cp "$ROOT/assets/icons/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
-# 优先打包独立后端可执行文件（不依赖系统 python3 / Command Line Tools）
+BACKEND_ROOT="$APP/Contents/Resources/wool/backend"
+rm -rf "$BACKEND_ROOT"
+mkdir -p "$BACKEND_ROOT"
+
+HOST_ARCH="$(uname -m)"
+[ "$HOST_ARCH" = "arm64" ] || HOST_ARCH="x86_64"
+if [ "$HOST_ARCH" = "arm64" ]; then OTHER_ARCH="x86_64"; else OTHER_ARCH="arm64"; fi
 BACKEND_BUILT=0
-if python3 -m PyInstaller --version >/dev/null 2>&1; then
-  BACKEND_DIST="$ROOT/build/macos-backend-dist"
-  BACKEND_WORK="$ROOT/build/macos-backend-work"
-  rm -rf "$BACKEND_DIST" "$BACKEND_WORK"
-  python3 -m PyInstaller --noconfirm --clean --distpath "$BACKEND_DIST" --workpath "$BACKEND_WORK" "$ROOT/app/TokenDeckBackend.spec" >/dev/null
-  HOST_ARCH="$(uname -m)"
-  [ "$HOST_ARCH" = "arm64" ] || HOST_ARCH="x86_64"
-  BACKEND_DIR="$APP/Contents/Resources/wool/backend/macos-$HOST_ARCH"
-  rm -rf "$APP/Contents/Resources/wool/backend"
-  mkdir -p "$BACKEND_DIR"
-  cp -R "$BACKEND_DIST/TokenDeckBackend/." "$BACKEND_DIR/"
-  # 精简未使用的 Python 扩展（保留 UTF-8/中文/SSL/SQLite/XML 等所需模块）
-  DYNLOAD="$BACKEND_DIR/_internal/python3.9/lib-dynload"
-  if [ -d "$DYNLOAD" ]; then
+
+# 检查目录内 TokenDeckBackend 是否为目标架构的可执行文件
+backend_arch_ok() {  # $1=目录 $2=arm64|x86_64
+  local bin="$1/TokenDeckBackend"
+  [ -f "$bin" ] && [ -x "$bin" ] || return 1
+  local info
+  info="$(file "$bin" 2>/dev/null || true)"
+  case "$2" in
+    arm64) echo "$info" | grep -q "arm64" ;;
+    x86_64) echo "$info" | grep -q "x86_64" ;;
+    *) return 1 ;;
+  esac
+}
+
+prune_backend() {  # 精简未使用的 Python 扩展（保留 UTF-8/中文/SSL/SQLite/XML 等所需模块）
+  local dir="$1" dyn name
+  for dyn in "$dir"/_internal/python*/lib-dynload; do
+    [ -d "$dyn" ] || continue
     for name in _decimal _codecs_jp _codecs_hk _codecs_tw _codecs_kr _codecs_iso2022; do
-      rm -f "$DYNLOAD/${name}".*.so
+      rm -f "$dyn/"${name}.*.so 2>/dev/null || true
     done
+  done
+}
+
+build_backend() {  # $1=Python 命令 $2=目标架构(arm64|x86_64)
+  local py="$1" arch="$2"
+  local dist="$ROOT/build/macos-backend-dist-$arch"
+  local work="$ROOT/build/macos-backend-work-$arch"
+  local dir="$BACKEND_ROOT/macos-$arch"
+  rm -rf "$dist" "$work"
+  # Apple Silicon 上交叉构建 x86_64 时，/usr/bin/lipo 等 xcrun shim 在 Rosetta 下无法加载
+  # 仅在该次 PyInstaller 调用前置 CLT 直接二进制目录，避免影响后续 swiftc 的 SDK 查找
+  local tool_path="$PATH"
+  if [ -x /Library/Developer/CommandLineTools/usr/bin/lipo ]; then
+    tool_path="/Library/Developer/CommandLineTools/usr/bin:$PATH"
   fi
+  PATH="$tool_path" "$py" -m PyInstaller --noconfirm --clean --distpath "$dist" --workpath "$work" "$ROOT/app/TokenDeckBackend.spec" >/dev/null
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  cp -R "$dist/TokenDeckBackend/." "$dir/"
+  prune_backend "$dir"
+  if ! backend_arch_ok "$dir" "$arch"; then
+    echo "ERROR: 内置后端架构与目标不符（期望 ${arch}）：$(file "$dir/TokenDeckBackend" 2>/dev/null || echo 缺失)" >&2
+    rm -rf "$dir"
+    return 1
+  fi
+  echo "bundled backend ($arch): $(du -sh "$dir" | cut -f1)"
+}
+
+prebuilt_fresh() {  # $1=arch：预构建后端存在且不比源码旧
+  local dir="$ROOT/build/prebuilt-backends/macos-$1"
+  [ -f "$dir/TokenDeckBackend" ] || return 1
+  local newer
+  newer="$(find "$ROOT/wooldash" "$ROOT/app/backend_entry.py" "$ROOT/app/TokenDeckBackend.spec" -type f \( -name '*.py' -o -name '*.spec' \) -newer "$dir/TokenDeckBackend" 2>/dev/null | head -1)"
+  [ -z "$newer" ]
+}
+
+cache_prebuilt() {  # $1=arch：把刚构建的后端缓存到 build/prebuilt-backends
+  local src="$BACKEND_ROOT/macos-$1"
+  local dst="$ROOT/build/prebuilt-backends/macos-$1"
+  [ -x "$src/TokenDeckBackend" ] || return 0
+  rm -rf "$dst"
+  mkdir -p "$ROOT/build/prebuilt-backends"
+  cp -R "$src" "$dst"
+}
+
+use_prebuilt() {  # $1=arch
+  local arch="$1"
+  local src="$ROOT/build/prebuilt-backends/macos-$arch"
+  if prebuilt_fresh "$arch" && backend_arch_ok "$src" "$arch"; then
+    mkdir -p "$BACKEND_ROOT/macos-$arch"
+    cp -R "$src/." "$BACKEND_ROOT/macos-$arch/"
+    echo "bundled backend ($arch, prebuilt): $(du -sh "$BACKEND_ROOT/macos-$arch" | cut -f1)"
+    return 0
+  fi
+  return 1
+}
+
+# 1) 宿主架构：优先用本机 PyInstaller 直接打包，缺失时回退到最新的预构建缓存
+PYINSTALLER_PY="${PYINSTALLER_PY:-python3}"
+if "$PYINSTALLER_PY" -m PyInstaller --version >/dev/null 2>&1; then
+  build_backend "$PYINSTALLER_PY" "$HOST_ARCH"
+  cache_prebuilt "$HOST_ARCH"
   BACKEND_BUILT=1
-  echo "bundled backend ($HOST_ARCH): $(du -sh "$BACKEND_DIR" | cut -f1)"
+elif use_prebuilt "$HOST_ARCH"; then
+  BACKEND_BUILT=1
 else
-  echo "WARN: 未安装 PyInstaller，将不内置后端可执行文件（目标机器需要自带 python3）。" >&2
+  echo "WARN: 未安装 PyInstaller（${PYINSTALLER_PY}）且没有最新预构建后端，宿主架构 $HOST_ARCH 不内置后端。" >&2
 fi
 
-# 内置后端已带 web 资源；仅在无内置后端时复制外层 web 供源码运行
+# 2) 另一架构（如 Apple Silicon 主机上的 x86_64）：优先专用解释器，其次预构建目录
+OTHER_PY=""
+case "$OTHER_ARCH" in
+  x86_64) OTHER_PY="${PYINSTALLER_PY_X86_64:-}" ;;
+  arm64) OTHER_PY="${PYINSTALLER_PY_ARM64:-}" ;;
+esac
+if [ -n "$OTHER_PY" ] && "$OTHER_PY" -m PyInstaller --version >/dev/null 2>&1; then
+  build_backend "$OTHER_PY" "$OTHER_ARCH"
+  cache_prebuilt "$OTHER_ARCH"
+else
+  use_prebuilt "$OTHER_ARCH" || true
+fi
+
+# 3) 校验双架构（发布构建要求两个架构都内置）
+MISSING_ARCHS=""
+for arch in arm64 x86_64; do
+  if ! backend_arch_ok "$BACKEND_ROOT/macos-$arch" "$arch"; then
+    MISSING_ARCHS="$MISSING_ARCHS $arch"
+  fi
+done
+if [ -n "$MISSING_ARCHS" ]; then
+  if [ "${REQUIRE_UNIVERSAL_BACKEND:-0}" = "1" ]; then
+    echo "ERROR: 缺少内置后端架构：${MISSING_ARCHS}（需要可用的 PyInstaller 或 build/prebuilt-backends/macos-<arch>）" >&2
+    exit 1
+  fi
+  echo "WARN: 缺少内置后端架构：${MISSING_ARCHS}；对应机器的版本需要系统 python3 兜底。" >&2
+fi
+
+# 内置后端已带 web 资源；仅在宿主架构无内置后端时复制外层 web 供源码运行
 if [ "$BACKEND_BUILT" = "0" ]; then
   cp -R "$ROOT/web" "$APP/Contents/Resources/wool/web"
 fi

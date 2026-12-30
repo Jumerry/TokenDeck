@@ -88,6 +88,8 @@ def _no_auth_headers(flow: str, cfg: dict) -> dict:
     if flow == "workbuddy":
         headers["X-Domain"] = "www.workbuddy.cn"
         headers["X-No-Tenant-Id"] = "true"
+    elif flow == "workbuddy_ai":
+        headers["X-Domain"] = cfg.get("default_domain") or cfg["profile_host"]
     return headers
 
 
@@ -197,8 +199,7 @@ def _parse_token(data: dict, cfg: dict) -> dict:
         if inc > 0:
             refresh_expires = int(time.time()) + inc
     domain = str(data.get("domain") or "").strip()
-    if domain.startswith("http"):
-        domain = domain.split("//", 1)[1].strip("/")
+    domain = wb._clean_host(domain)
     return {
         "access_token": access,
         "refresh_token": refresh or None,
@@ -206,13 +207,14 @@ def _parse_token(data: dict, cfg: dict) -> dict:
         "expires_at": expires,
         "refresh_expires_at": refresh_expires,
         "domain": domain or cfg["default_domain"],
+        "raw_domain": domain,
         "raw": data,
     }
 
 
 def _profile_request(cfg: dict, state: str, token: dict):
     flow = cfg["flow"]
-    domain = token.get("domain") or cfg["default_domain"]
+    domain = token.get("raw_domain") or cfg["profile_host"]
     headers = {
         "Authorization": f"Bearer {token['access_token']}",
         "Accept": "application/json, text/plain, */*",
@@ -259,14 +261,34 @@ def _new_account_id(platform: str, uid: str, name: str) -> str:
     return f"{platform}_{hashlib.md5(seed.encode('utf-8')).hexdigest()}"
 
 
+def _profile_enterprise(profile: dict) -> tuple[str, str]:
+    """从登录资料中读取企业/租户标识（兼容嵌套 account 字段）。"""
+    if not isinstance(profile, dict):
+        return "", ""
+    candidates = [profile]
+    if isinstance(profile.get("account"), dict):
+        candidates.append(profile["account"])
+    for obj in candidates:
+        eid = str(obj.get("enterpriseId") or obj.get("enterprise_id") or "").strip()
+        ename = str(obj.get("enterpriseName") or obj.get("enterprise_name") or "").strip()
+        if eid or ename:
+            return eid, ename
+    return "", ""
+
+
 def _save_overlay(conn, platform: str, *, uid: str, account_id: str, name: str, email: str,
-                  token: dict, target: dict | None = None, mirror_of: str = "") -> dict:
+                  token: dict, target: dict | None = None, mirror_of: str = "",
+                  enterprise_id: str = "", enterprise_name: str = "") -> dict:
     extra = {
         "domain": token.get("domain") or "",
         "source": "oauth",
         "oauth_flow": _FLOWS.get(platform, {}).get("flow") or "",
         "oauth_at": datetime.now().isoformat(timespec="seconds"),
     }
+    if enterprise_id:
+        extra["enterprise_id"] = str(enterprise_id)
+    if enterprise_name:
+        extra["enterprise_name"] = str(enterprise_name)
     if target:
         extra["reauth_for"] = str(target.get("id") or "")
     if mirror_of:
@@ -289,9 +311,10 @@ def _save_overlay(conn, platform: str, *, uid: str, account_id: str, name: str, 
     return item
 
 
-def _update_checkin(conn, platform: str, account_id: str):
+def _update_checkin(conn, platform: str, account_id: str, acc: dict | None = None):
     try:
-        acc = wb.find_account(platform, account_id, force=True)
+        if acc is None:
+            acc = wb.find_account(platform, account_id, force=False)
         if not acc:
             return
         st = wb.status_for(platform, acc)
@@ -300,14 +323,15 @@ def _update_checkin(conn, platform: str, account_id: str):
         pass
 
 
-def _refresh_quota(conn, platform: str, account_id: str) -> dict:
+def _refresh_quota(conn, platform: str, account_id: str, acc: dict | None = None) -> dict:
     try:
-        sq = cockpit.wb_resource_quota(platform, account_id)
+        sq = cockpit.wb_resource_quota(platform, account_id, acc=acc)
     except Exception as exc:
         sq = {"status": "error", "error": f"额度查询失败：{exc}"}
-    if not isinstance(sq, dict) or sq.get("error") or sq.get("status") in ("invalid", "error", "failed"):
+    kind = cockpit.quota_status_kind(sq)
+    if kind != "ok":
         msg = (sq or {}).get("error") or "额度查询失败"
-        auth_bad = cockpit.is_auth_error(msg) or (sq or {}).get("status") in ("invalid", "reauth", "reauth_required")
+        auth_bad = cockpit.is_auth_error(msg) or kind == "invalid"
         try:
             old_rows = {a["account_id"]: a for a in (store.load_accounts(conn).get(platform) or [])}
             oldq = dict((old_rows.get(account_id) or {}).get("quota") or {})
@@ -319,7 +343,7 @@ def _refresh_quota(conn, platform: str, account_id: str) -> dict:
             pass
         return {"ok": False, "error": msg}
     store.update_account_quota(conn, platform, account_id, sq)
-    _update_checkin(conn, platform, account_id)
+    _update_checkin(conn, platform, account_id, acc=acc)
     return {"ok": True, "remaining": sq.get("remaining"), "total": sq.get("total"),
             "next_expiry": sq.get("next_expiry"), "status": sq.get("status")}
 
@@ -329,19 +353,20 @@ def _account_is_invalid(conn, platform: str, acc: dict) -> bool:
     try:
         rows = {a["account_id"]: a for a in (store.load_accounts(conn).get(platform) or [])}
         q = ((rows.get(aid) or {}).get("quota") or {})
-        if q.get("status") in ("invalid", "reauth", "reauth_required"):
+        if cockpit.quota_status_kind(q) == "invalid":
             return True
     except Exception:
         pass
     st = str(acc.get("cockpit_status") or "").lower()
     err = str(acc.get("quota_error") or "")
-    if st in ("expired", "invalid", "reauth", "reauth_required", "logged_out") or cockpit.is_auth_error(err):
+    if st in ("expired", "logged_out") or st in cockpit.QUOTA_INVALID_STATUSES or cockpit.is_auth_error(err):
         return True
     exp = int(acc.get("expires_at") or 0)
     return bool(exp and exp <= time.time() + 60)
 
 
-def _mirror_accounts(conn, base_platform: str, uid: str, token: dict) -> list[dict]:
+def _mirror_accounts(conn, base_platform: str, uid: str, token: dict,
+                     enterprise_id: str = "", enterprise_name: str = "") -> list[dict]:
     """同一个 UID 在 WorkBuddy 与 WorkBuddy Code 各有一份账号时，授权后尝试一并恢复。"""
     if not uid:
         return []
@@ -350,14 +375,21 @@ def _mirror_accounts(conn, base_platform: str, uid: str, token: dict) -> list[di
         if plat == base_platform:
             continue
         try:
-            accs = wb.read_accounts(plat, force=True)
+            accs = wb.read_accounts(plat, force=False)
         except Exception:
             continue
-        acc = next((a for a in accs if str(a.get("uid") or "") == uid), None)
+        def _same_account(a: dict) -> bool:
+            if str(a.get("uid") or "") != uid:
+                return False
+            a_ent = str(a.get("enterprise_id") or "").strip()
+            return not (enterprise_id and a_ent and a_ent != enterprise_id)
+        acc = next((a for a in accs if _same_account(a)), None)
         if not acc or not acc.get("id"):
             continue
         if not _account_is_invalid(conn, plat, acc):
             continue
+        mirror_ent = str(acc.get("enterprise_id") or enterprise_id or "").strip()
+        mirror_ent_name = str(acc.get("enterprise_name") or enterprise_name or "").strip()
         temp = dict(acc)
         temp.update({
             "access_token": token["access_token"],
@@ -366,6 +398,7 @@ def _mirror_accounts(conn, base_platform: str, uid: str, token: dict) -> list[di
             "refresh_expires_at": token.get("refresh_expires_at") or 0,
             "token_type": token.get("token_type") or "Bearer",
             "domain": token.get("domain") or acc.get("domain") or "",
+            "enterprise_id": mirror_ent,
             "source": "oauth",
         })
         try:
@@ -375,18 +408,16 @@ def _mirror_accounts(conn, base_platform: str, uid: str, token: dict) -> list[di
                 acode = int((body or {}).get("code", -1)) if isinstance(body, dict) else -1
             except (TypeError, ValueError):
                 acode = -1
-            data = body.get("data") if isinstance(body, dict) else None
-            resp = data.get("Response") if isinstance(data, dict) else None
-            d = resp.get("Data") if isinstance(resp, dict) else None
-            recs = d.get("Accounts") if isinstance(d, dict) else None
-            if code != 200 or acode != 0 or not isinstance(recs, list):
+            recs = cockpit._wb_extract_resource_records(body) if code == 200 and acode == 0 else None
+            if not isinstance(recs, list):
                 continue
         except Exception:
             continue
         _save_overlay(conn, plat, uid=uid, account_id=str(acc["id"]),
                       name=str(acc.get("name") or acc["id"]),
                       email=str(acc.get("email") or ""),
-                      token=token, mirror_of=base_platform)
+                      token=token, mirror_of=base_platform,
+                      enterprise_id=mirror_ent, enterprise_name=mirror_ent_name)
         try:
             report.sync_platform(conn, plat, with_quota=False)
         except Exception:
@@ -394,7 +425,7 @@ def _mirror_accounts(conn, base_platform: str, uid: str, token: dict) -> list[di
         try:
             sq = cockpit.summarize_quota(plat, cockpit._wb_resource_wrap(plat, temp, recs))
             store.update_account_quota(conn, plat, str(acc["id"]), sq)
-            _update_checkin(conn, plat, str(acc["id"]))
+            _update_checkin(conn, plat, str(acc["id"]), acc=temp)
             out.append({"platform": plat, "account_id": str(acc["id"]),
                         "remaining": sq.get("remaining"), "total": sq.get("total")})
         except Exception:
@@ -408,6 +439,7 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
     platform = p["platform"]
     target = p.get("target") or None
     uid, name, email = _identity(profile, target)
+    enterprise_id, enterprise_name = _profile_enterprise(profile)
     if target:
         t_uid = str(target.get("uid") or "").strip()
         if t_uid and uid and t_uid != uid:
@@ -415,6 +447,10 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
             target_label = f"{target.get('name') or '目标账号'}（{t_uid[-6:]}）"
             return {"status": "error",
                     "error": f"授权账号与目标账号不一致（授权的是 {auth_label}，目标是 {target_label}）。请使用原账号重新授权。"}
+        t_ent = str(target.get("enterprise_id") or "").strip()
+        if t_ent and enterprise_id and t_ent != enterprise_id:
+            return {"status": "error",
+                    "error": "授权账号与目标账号所属企业不一致，请确认选择了同一企业/租户后重新授权。"}
         if not uid:
             uid = t_uid
         account_id = str(target["id"])
@@ -422,28 +458,43 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
         existing = None
         try:
             for a in wb.read_accounts(platform, force=True):
-                if (uid and str(a.get("uid") or "") == uid) or (not uid and a.get("name") == name):
-                    existing = a
-                    break
+                same_uid = uid and str(a.get("uid") or "") == uid
+                same_name = not uid and a.get("name") == name
+                if not (same_uid or same_name):
+                    continue
+                a_ent = str(a.get("enterprise_id") or "").strip()
+                if enterprise_id and a_ent and a_ent != enterprise_id:
+                    continue
+                existing = a
+                break
         except Exception:
             pass
         account_id = str((existing or {}).get("id") or _new_account_id(platform, uid, name))
         if existing and existing.get("name"):
             name = str(existing["name"])
             email = str(existing.get("email") or email)
+        if not enterprise_id and existing:
+            enterprise_id = str(existing.get("enterprise_id") or "").strip()
+            enterprise_name = str(existing.get("enterprise_name") or "").strip()
     if not uid:
         uid = account_id
 
     conn = store.connect()
     try:
         _save_overlay(conn, platform, uid=uid, account_id=account_id, name=name, email=email,
-                      token=token, target=target)
+                      token=token, target=target,
+                      enterprise_id=enterprise_id, enterprise_name=enterprise_name)
         try:
             report.sync_platform(conn, platform, with_quota=False)
         except Exception:
             pass
-        quota = _refresh_quota(conn, platform, account_id)
-        mirrors = _mirror_accounts(conn, platform, uid, token)
+        try:
+            acc_now = wb.find_account(platform, account_id, force=False)
+        except Exception:
+            acc_now = None
+        quota = _refresh_quota(conn, platform, account_id, acc=acc_now)
+        mirrors = _mirror_accounts(conn, platform, uid, token,
+                                   enterprise_id=enterprise_id, enterprise_name=enterprise_name)
     finally:
         conn.close()
 

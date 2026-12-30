@@ -1,0 +1,950 @@
+"""五平台家族 / 8 个平台端功能测试（TRAE / WorkBuddy 四端 / MiniMax / 华为云码道 / 商汤小浣熊）。
+
+所有网络调用均使用 mock，本机路径均指向临时目录；纯算法与解析逻辑在各系统
+（macOS / Windows / Linux）上结果一致。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import sys
+import time
+import unittest
+from datetime import datetime, timedelta
+from unittest import mock
+
+try:
+    from . import _support
+except ImportError:
+    import _support
+
+from wooldash import (
+    cockpit, huaweiyundao, mm, oauth_login, store, transfer, wb, wb_desktop_crypto,
+    wb_session_sync, xiaohuanxiong,
+)
+from wooldash import trae
+
+# 由 TRAE iCube `tc` 信封算法（AES-128-CBC + SHA-512）生成的静态测试夹具
+TRAE_USERTAG_ENC = (
+    "dGMFEAAAMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWa6FljWOEU0JcJQyoHO0xvEgexu9o+tbrP0uPVZa5Nx2ACpIZJuXaaoS2Nk"
+    "5xG+g8PG9qJeipb/zeXbQRCuolzRM0AbjlBquti826up1z5c+ndxctIyeVsVMirssiA5BDXA6SlWgwx/gJybRQ4mZq4004KnYN+AARaAsw7xcBmsCg=="
+)
+TRAE_AUTH_ENC = (
+    "dGMFEAAAMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWaEi9W1h//NL3AIJsr4oBMSYLC0TjVDThr2+K4HfYLknGOxV5QWq/ac12CqOgCuhOJg6eQm8QZaZ4A1L9kXXLMBeUGIjE7un0b/VGASWBsMhK/kg1cp3T/yvjRikSXZwBDTMMXFXou/n7U9MJwOfN7usDvve/DtKfvjuzTedXPtg32HqIFhGWnQy7tqyohCR0LPlfvo9LwBz7qwxnv+4HMFX850ipyXhQgMrDdLhB/PQuqHzwaM5pn94y79cqUgi5SIMo55CP4jSzH3Qh359Vg6/2/tUyAqSowmVZemtvvdkMJMvja6Wm9r1nYzDujdGAeWq8i1lH4Zci809yoDriFL5GlIPlk1LxqF65sdQqTqoG/2Hv7B8sRdWFxpTlYmsXYPW2hkWq/CyjZK+YJZ9Bm355HwCI9GBuqV2slSROcAkKvWIX4Mu7h5PSUFHZTwAsZwazQojqDcHK3KtKBFA5DkaQQ7YhXdr+iaJQ+JogxSmQ=="
+)
+
+
+def _future(days: int = 30) -> int:
+    return int(time.time()) + days * 86400
+
+
+def _seal_wb_field(plaintext: str, key: bytes) -> dict:
+    """测试用 WorkBuddy 桌面端字段加密（复用生产 AES-GCM 原语合成信封）。"""
+    from wooldash import aesgcm
+    rk = aesgcm._expand_key(key)
+    h = int.from_bytes(aesgcm._encrypt_block(rk, b"\x00" * 16), "big")
+    nonce = bytes(range(12))
+    key_id = hashlib.sha256(key).hexdigest()[:16]
+    aad = b"WB-AAD\x00\x01"
+    for value in (b"WBEV1", b"sym-v1"):
+        aad += len(value).to_bytes(4, "big") + value
+    aad += (1).to_bytes(4, "big") + len(key_id).to_bytes(4, "big")
+    aad += key_id.encode("ascii") + bytes([2, 0, 0])
+    pt = plaintext.encode("utf-8")
+    ct = bytearray()
+    ctr = 2
+    for i in range(0, len(pt), 16):
+        ks = aesgcm._encrypt_block(rk, nonce + ctr.to_bytes(4, "big"))
+        chunk = pt[i:i + 16]
+        ct.extend(a ^ b for a, b in zip(chunk, ks))
+        ctr += 1
+    s0 = aesgcm._encrypt_block(rk, nonce + b"\x00\x00\x00\x01")
+    gh = int.from_bytes(aesgcm._ghash(h, aad, bytes(ct)), "big")
+    tag = bytes(a ^ b for a, b in zip(s0, gh.to_bytes(16, "big")))
+    env = {
+        "suite": 1, "keyId": key_id,
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "authTag": base64.b64encode(tag).decode("ascii"),
+        "ciphertext": base64.b64encode(bytes(ct)).decode("ascii"),
+    }
+    return {"$wbEncrypted": 1,
+            "envelope": base64.b64encode(json.dumps(env, separators=(",", ":")).encode()).decode("ascii")}
+
+
+class TraeTests(_support.IsolatedCase):
+    def test_icube_decrypt_fixture(self) -> None:
+        plain = trae._icube_decrypt_text(TRAE_AUTH_ENC)
+        self.assertIsNotNone(plain)
+        self.assertIn(b"1160001", plain)
+        self.assertIsNone(trae._icube_decrypt_text("not-a-valid-envelope"))
+
+    def test_local_accounts_and_current_single_selection(self) -> None:
+        state = os.path.join(self.root, "trae-storage.json")
+        _support.write_json(state, {
+            "iCubeAuthInfo://icube.cloudide": TRAE_AUTH_ENC,
+            "iCubeAuthInfo://usertag": TRAE_USERTAG_ENC,
+        })
+        with mock.patch.dict(os.environ, {"TRAE_STATE_JSON": state}):
+            trae._LOCAL_CACHE.clear()
+            accs = trae.read_local_accounts(force=True)
+            self.assertEqual(len(accs), 1)
+            self.assertEqual(accs[0]["uid"], "1160001")
+            self.assertEqual(accs[0]["name"], "Trae CN User")
+            self.assertEqual(accs[0]["email"], "trae@example.com")
+            # 登录缓存优先，即使 usertag 中还有多个 UID 也只返回当前一个
+            self.assertEqual(trae.current_local_uids(), {"1160001"})
+
+        only_tag = os.path.join(self.root, "trae-usertag-only.json")
+        _support.write_json(only_tag, {"iCubeAuthInfo://usertag": TRAE_USERTAG_ENC})
+        with mock.patch.dict(os.environ, {"TRAE_STATE_JSON": only_tag}):
+            trae._LOCAL_CACHE.clear()
+            self.assertEqual(trae.read_local_accounts(force=True), [])
+            # 夹具中 cn 标签有两个 UID（1160001 / 1160003），只取最后一个，intl 被忽略
+            self.assertEqual(trae.current_local_uids(), {"1160003"})
+
+        bad = os.path.join(self.root, "trae-bad.json")
+        _support.write_json(bad, {"iCubeAuthInfo://usertag": "corrupted"})
+        with mock.patch.dict(os.environ, {"TRAE_STATE_JSON": bad}):
+            trae._LOCAL_CACHE.clear()
+            self.assertEqual(trae.current_local_uids(), set())
+
+    def test_plan_priority_and_earliest_expiry(self) -> None:
+        usage = {"user_entitlement_pack_list": [
+            {"product_type": 0, "display_desc": "Free"},
+            {"product_type": 1, "display_desc": "Pro 会员"},
+            {"product_type": 100, "display_desc": "CNExpress 套餐"},
+        ]}
+        self.assertEqual(trae._trae_plan_from_usage(usage, prefer_cn=True), "CNExpress 套餐")
+        self.assertEqual(trae._trae_plan_from_usage({"user_entitlement_pack_list": [
+            {"product_type": 1, "display_desc": "Pro 会员"}]}), "Pro 会员")
+        self.assertEqual(trae._trae_plan_from_usage({}), "")
+        detail = {"groups": [{"items": [
+            {"remaining": 0, "expire_at": "2020-01-01"},
+            {"remaining": 5, "expire_at": "2099-02-03"},
+            {"remaining": 1, "expire_at": "2098-01-01"},
+            {"remaining": 100, "expire_at": "2020-01-01", "unlimited": True},
+        ]}]}
+        self.assertEqual(trae.earliest_expiry(detail), "2098-01-01")
+
+    def test_checkin_headers_and_device_id(self) -> None:
+        acc = {"uid": "1160001", "name": "T", "access_token": "tok-demo"}
+        h = trae._checkin_headers(acc)
+        self.assertEqual(h["Authorization"], "Cloud-IDE-JWT tok-demo")
+        self.assertEqual(h["Origin"], "https://www.trae.cn")
+        self.assertTrue(h["x-device-id"].isdigit())
+        self.assertEqual(len(h["x-device-id"]), 15)
+        self.assertEqual(trae._checkin_device_id(acc), h["x-device-id"])
+
+    def test_mac_info_and_auth_url_device_type(self) -> None:
+        info = trae._mac_info()
+        self.assertEqual(len(info), 4)
+        self.assertTrue(all(isinstance(x, str) for x in info))
+        url = trae._build_auth_url("https://example.test", "trace", "http://127.0.0.1:1/cb",
+                                   "challenge", "dev", "machine", "Microsoft", "Windows 11", "win")
+        self.assertIn("x_device_type=win", url)
+        self.assertIn("x_device_brand=Microsoft", url)
+        if os.name == "nt":
+            self.assertEqual(info[0], "win")
+
+    def test_fetch_credits_mocked(self) -> None:
+        usage = {
+            "user_entitlement_pack_list": [
+                {"display_desc": "Pro 会员", "group_name": "每月基础体验包", "product_type": 1,
+                 "entitlement_base_info": {"quota": {"credits_limit": 500}, "end_time": 1893456000},
+                 "usage": {"credits_amount": 100}},
+                {"display_desc": "活动奖励", "group_name": "奖励积分", "product_type": 2,
+                 "entitlement_base_info": {"quota": {"credits_limit": 300}, "end_time": 1893456000},
+                 "usage": {"credits_amount": 50}},
+            ],
+            "usage_summary": {"total_amount": 800, "consumed_amount": 150},
+            "total_balance": 650,
+        }
+
+        def fake_pay(acc, url, body, retry=True):
+            if "ide_user_ent_usage" in url:
+                return usage
+            return {"user_pay_identity_str": "pro"}
+
+        with mock.patch.object(trae, "_v2_pay", side_effect=fake_pay), \
+                mock.patch.object(trae, "get_status", return_value={"ok": True, "checked_in": True}):
+            res = trae.fetch_credits({"id": "a1", "platform": "trae_cn", "access_token": "tok", "uid": "u1"})
+        self.assertEqual(res["total"], 650)
+        self.assertTrue(res["checked_in"])
+        self.assertEqual(res["plan"], "Pro 会员")
+        self.assertEqual(len(res["groups"]), 2)
+        self.assertEqual(res["groups"][0]["total"], 500)
+        self.assertEqual(res["groups"][0]["remaining"], 400)
+        self.assertEqual(res["monthly"]["label"], "基础体验包")
+
+        with mock.patch.object(trae, "_v2_pay", return_value={"__error__": "auth", "__message__": "登录失效"}):
+            with self.assertRaises(trae.TraeAuthError):
+                trae.fetch_credits({"id": "a1", "platform": "trae_cn", "access_token": "tok"})
+
+    def test_checkin_status_and_claim_mocked(self) -> None:
+        acc = {"id": "a1", "platform": "trae_cn", "access_token": "tok", "uid": "1160001", "name": "T"}
+        with mock.patch.object(trae, "_http_json", return_value=(
+                200, {"code": 0, "checked_in": False, "credits": 20, "enable": True})):
+            st = trae.get_status(acc)
+            self.assertTrue(st.get("ok"))
+            self.assertFalse(st.get("checked_in"))
+            self.assertEqual(st.get("credits"), 20)
+
+        def fake_checkin_json(url, body, headers=None, timeout=20):
+            if url == trae.CHECKIN_CLAIM:
+                return 200, {"code": 0, "message": "签到成功"}
+            return 200, {"code": 0, "checked_in": True, "credits": 25, "extra_credits": 5}
+
+        with mock.patch.object(trae, "_http_json", side_effect=fake_checkin_json):
+            res = trae.claim(acc)
+        self.assertEqual(res.get("status"), "success")
+        self.assertEqual(res.get("credits"), 25)
+        self.assertIn("25", res.get("message", ""))
+
+
+class WorkBuddyTests(_support.IsolatedCase):
+    def test_account_from_data_and_plan_mapping(self) -> None:
+        acc = wb._account_from_data({
+            "id": "wb-1", "access_token": "tok", "refresh_token": "ref",
+            "uid": "u-wb", "nickname": "WB One", "email": "wb@example.com",
+            "profile_raw": {"type": "ultimate"},
+        }, "/tmp/anything.json")
+        self.assertEqual(acc["id"], "wb-1")
+        self.assertEqual(acc["uid"], "u-wb")
+        self.assertEqual(acc["name"], "WB One")
+        self.assertEqual(acc["source"], "cockpit")
+        self.assertEqual(wb._account_from_data({"id": "x"}, "/tmp/x.json"), None)
+        self.assertEqual(cockpit._wb_plan_from_resources(
+            "workbuddy", [{"PackageCode": cockpit.WB_PRO_PACKAGES["proMon"], "Status": 0}]), "专业版")
+        self.assertEqual(cockpit._wb_plan_from_resources(
+            "workbuddy", [{"PackageCode": cockpit.WB_PACKAGES["gift"], "Status": 0}]), "体验版")
+        self.assertEqual(cockpit._wb_plan_from_resources(
+            "workbuddy", [{"PackageCode": cockpit.WB_PACKAGES["free"], "Status": 0}]), "免费版")
+        self.assertEqual(cockpit._wb_plan_from_resources(
+            "workbuddy", [], {"profile_type": "ultimate"}), "企业版")
+        self.assertEqual(cockpit._wb_plan_from_resources(
+            "codebuddy_cn", [{"PackageCode": cockpit.WB_PRO_PACKAGES["advanced"], "Status": 0}]), "高级版")
+
+    def test_checkin_mocked(self) -> None:
+        acc = {"id": "wb-1", "uid": "u-wb", "name": "WB", "access_token": "tok", "expires_at": _future()}
+        state = {"checked": False}
+
+        def fake_post(a, platform, path, timeout=20):
+            if path.endswith("checkin-activity-status"):
+                return 200, {"code": 0, "data": {
+                    "active": True, "today_checked_in": state["checked"],
+                    "daily_credit": 20, "today_credit": 20, "streak_days": 3}}
+            if path.endswith("daily-checkin"):
+                state["checked"] = True
+                return 200, {"code": 0, "data": {"success": True, "credit": 20, "message": "签到成功"}}
+            return 404, {}
+
+        with mock.patch.object(wb, "_ensure_token", return_value={"ok": True}), \
+                mock.patch.object(wb, "_post", side_effect=fake_post):
+            st = wb.status_for("workbuddy", acc)
+            self.assertTrue(st["ok"])
+            self.assertFalse(st["today_checked_in"])
+            res = wb.checkin_account("workbuddy", acc)
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["credit"], 20)
+            again = wb.checkin_account("workbuddy", acc)
+            self.assertEqual(again["status"], "already_checked")
+        for plat in wb.SUPPORTED:
+            self.assertTrue(wb.PLATFORM_DIRS[plat])
+
+    def test_current_account_uid_sources(self) -> None:
+        cfg = os.path.join(self.root, "wb-config")
+        _support.write_json(os.path.join(cfg, "storage", "skeleton", "account-snapshot.json"),
+                            {"primary": {"uid": "wb-uid-snap"}})
+        self.assertEqual(wb_session_sync._current_workbuddy_like_uid(cfg), "wb-uid-snap")
+        # logged-out 标记优先（不能再用快照猜测）
+        os.makedirs(os.path.join(cfg, "auth"), exist_ok=True)
+        open(os.path.join(cfg, "auth", "workbuddy-desktop.info.logged-out"), "w").close()
+        self.assertEqual(wb_session_sync._current_workbuddy_like_uid(cfg), "")
+
+        home = os.path.join(self.root, "codebuddy-home")
+        db = wb_session_sync._codebuddy_state_db_path("codebuddy_cn", home)
+        _support.make_sqlite(db, "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);")
+        import sqlite3
+        con = sqlite3.connect(db)
+        try:
+            con.execute("INSERT INTO ItemTable VALUES (?, ?)", (
+                "genie.auth.deviceReportFingerprint",
+                "hash\x1fMy Mac\x1f11111111-2222-3333-4444-555555555555\x1f"))
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(wb_session_sync._current_codebuddy_fingerprint_uid("codebuddy_cn", home),
+                         "11111111-2222-3333-4444-555555555555")
+
+    def test_frozen_parallel_decrypt_does_not_spawn(self) -> None:
+        had = hasattr(sys, "frozen")
+        old = getattr(sys, "frozen", None)
+        sys.frozen = True  # type: ignore[attr-defined]
+        try:
+            with mock.patch("subprocess.run", side_effect=AssertionError("不应启动子进程")):
+                self.assertEqual(wb._decrypt_many_parallel([], "key"), {})
+        finally:
+            if had:
+                sys.frozen = old  # type: ignore[attr-defined]
+            else:
+                delattr(sys, "frozen")
+
+    def test_desktop_auth_nested_and_legacy_token_parsing(self) -> None:
+        future = int(time.time()) + 3600
+        nested = os.path.join(self.root, "nested-auth.info")
+        _support.write_json(nested, {
+            "token": "stale-top", "refreshToken": "stale-refresh", "expiresAt": 123,
+            "enterpriseId": "stale-ent",
+            "auth": {"accessToken": "new-access", "refreshToken": "new-refresh",
+                     "expiresAt": future * 1000, "enterpriseId": "provider-ent",
+                     "lastRefreshTime": future * 1000},
+            "account": {"uid": "u-nested", "nickname": "Nested", "email": "n@example.com",
+                        "enterpriseId": "team", "enterpriseName": "Team"},
+        })
+        uid, creds = wb._read_shared_auth_file(nested, platform="workbuddy")
+        self.assertEqual(uid, "u-nested")
+        self.assertEqual(creds["access_token"], "new-access")
+        self.assertEqual(creds["refresh_token"], "new-refresh")
+        self.assertEqual(creds["expires_at"], future)
+        self.assertEqual(creds["enterprise_id"], "team")
+        self.assertEqual(creds["enterprise_name"], "Team")
+        self.assertEqual(creds["last_refresh_time"], future)
+        self.assertEqual(wb._read_shared_auth_uid(nested, platform="workbuddy"), "u-nested")
+
+        # 嵌套 auth 缺少 refresh/expiry/enterprise 时不能拼接顶层旧登录字段
+        minimal = os.path.join(self.root, "nested-min.info")
+        _support.write_json(minimal, {
+            "token": "stale-top", "refreshToken": "wrong", "expiresAt": 123,
+            "enterpriseId": "old-ent",
+            "auth": {"accessToken": "only-access"},
+            "account": {"uid": "personal"},
+        })
+        uid2, creds2 = wb._read_shared_auth_file(minimal, platform="workbuddy")
+        self.assertEqual(uid2, "personal")
+        self.assertEqual(creds2["access_token"], "only-access")
+        self.assertIsNone(creds2.get("refresh_token"))
+        self.assertEqual(creds2["expires_at"], 0)
+        self.assertEqual(creds2["enterprise_id"], "")
+        self.assertEqual(creds2["refresh_expires_at"], 0)
+
+        # 旧版扁平 uid+token：只切第一个 +，保留 token 自身其它 +
+        flat = os.path.join(self.root, "flat-plus.info")
+        _support.write_json(flat, {"access_token": "uid-legacy+tok+part"})
+        uid3, creds3 = wb._read_shared_auth_file(flat, platform="workbuddy")
+        self.assertEqual(uid3, "uid-legacy")
+        self.assertEqual(creds3["access_token"], "tok+part")
+        self.assertEqual(creds3["uid"], "uid-legacy")
+        self.assertEqual(wb._read_shared_auth_uid(flat, platform="workbuddy"), "uid-legacy")
+
+        # CodeBuddy CN 嵌套 grant 是 opaque token，不能按 + 切分
+        cn_nested = os.path.join(self.root, "cn-nested-plus.info")
+        _support.write_json(cn_nested, {
+            "auth": {"accessToken": "opaque+token+value"},
+            "account": {"uid": "u-cn"},
+        })
+        uid4, creds4 = wb._read_shared_auth_file(cn_nested, platform="codebuddy_cn")
+        self.assertEqual(uid4, "u-cn")
+        self.assertEqual(creds4["access_token"], "opaque+token+value")
+
+    def test_local_auth_path_resolution_avoids_stale_shared(self) -> None:
+        future = int(time.time()) + 3600
+        local_wb = wb.LOCAL_AUTH_PATHS["workbuddy"][0]
+        shared_dir = wb.SHARED_AUTH_DIR
+        os.makedirs(shared_dir, exist_ok=True)
+        shared_file = os.path.join(shared_dir, "workbuddy-desktop.info")
+        _support.write_json(shared_file, {"uid": "shared-uid", "auth": {
+            "accessToken": "shared-tok", "expiresAt": future * 1000}})
+        # 本地实例文件不存在时读取共享目录旧副本
+        self.assertIn(shared_file, wb._local_auth_paths("workbuddy"))
+        self.assertEqual([a["uid"] for a in wb._local_client_accounts("workbuddy")], ["shared-uid"])
+        # 本地实例文件存在后只使用本地文件，忽略共享目录里的旧账号
+        os.makedirs(os.path.dirname(local_wb), exist_ok=True)
+        _support.write_json(local_wb, {"uid": "local-uid", "auth": {
+            "accessToken": "local-tok", "expiresAt": future * 1000}})
+        self.assertEqual(wb._local_auth_paths("workbuddy"), [local_wb])
+        self.assertEqual([a["uid"] for a in wb._local_client_accounts("workbuddy")], ["local-uid"])
+        # 登出标记变化必须立即生效（不能命中旧文件缓存）
+        open(local_wb + ".logged-out", "w").close()
+        self.assertEqual(wb._local_client_accounts("workbuddy"), [])
+        os.remove(local_wb + ".logged-out")
+        self.assertEqual([a["uid"] for a in wb._local_client_accounts("workbuddy")], ["local-uid"])
+        # 迁移标记存在但本地文件缺失时，也不能复活共享目录旧副本
+        os.remove(local_wb)
+        open(local_wb + ".migrated", "w").close()
+        self.assertEqual(wb._local_auth_paths("workbuddy"), [local_wb])
+        self.assertEqual(wb._local_client_accounts("workbuddy"), [])
+        # 默认路径包含 WorkBuddy 国际版真实实例文件名 workbuddy-desktop-ai.info
+        orig_ai = self._saved_wb[1]["workbuddy_ai"]
+        self.assertTrue(any(
+            str(p).endswith(os.path.join(".workbuddy-ai", "auth", "workbuddy-desktop-ai.info"))
+            for p in orig_ai))
+
+    def test_enterprise_headers_and_refresh_contract(self) -> None:
+        future = int(time.time()) + 3600
+        captured = []
+
+        class _Resp:
+            def __init__(self, body):
+                self._body = json.dumps(body).encode("utf-8")
+                self.status = 200
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=20, context=None):
+            captured.append(req)
+            if "refresh" in req.full_url:
+                return _Resp({"code": 0, "data": {
+                    "accessToken": "new-access", "refreshToken": "new-refresh",
+                    "expiresAt": future * 1000}})
+            return _Resp({"code": 0, "data": {"active": True}})
+
+        acc = {"id": "wb1", "uid": "u1", "name": "N", "access_token": "tok",
+               "expires_at": future, "enterprise_id": "team-1", "enterprise_name": "Team"}
+        with mock.patch.object(wb.urllib.request, "urlopen", side_effect=fake_urlopen):
+            wb._raw_post(acc, "workbuddy", "/v2/billing/meter/checkin-activity-status")
+            wb._raw_post(acc, "workbuddy_ai", "/v2/billing/meter/checkin-activity-status")
+            res = wb._refresh_token("codebuddy_cn", {
+                "access_token": "old", "refresh_token": "old-ref", "domain": "",
+                "enterprise_id": "team-1"})
+        self.assertEqual(len(captured), 3)
+        h1 = {k.lower(): v for k, v in captured[0].header_items()}
+        self.assertEqual(h1.get("x-enterprise-id"), "team-1")
+        self.assertEqual(h1.get("x-tenant-id"), "team-1")
+        self.assertEqual(h1.get("x-domain"), "www.workbuddy.cn")
+        self.assertEqual(h1.get("x-user-id"), "u1")
+        h2 = {k.lower(): v for k, v in captured[1].header_items()}
+        self.assertEqual(h2.get("x-product"), "SaaS")
+        self.assertEqual(h2.get("x-ide-type"), "WorkBuddy")
+        self.assertEqual(h2.get("user-agent"), "WorkBuddy/5.12.4")
+        self.assertEqual(h2.get("x-enterprise-id"), "team-1")
+        self.assertEqual(captured[2].full_url,
+                         "https://copilot.tencent.com/v2/plugin/auth/token/refresh")
+        h3 = {k.lower(): v for k, v in captured[2].header_items()}
+        self.assertEqual(h3.get("x-domain"), "copilot.tencent.com")
+        self.assertEqual(h3.get("x-enterprise-id"), "team-1")
+        self.assertEqual(h3.get("x-tenant-id"), "team-1")
+        self.assertEqual(h3.get("x-auth-refresh-source"), "ide-main")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["access_token"], "new-access")
+        self.assertEqual(res["refresh_token"], "new-refresh")
+        self.assertEqual(res["expires_at"], future)
+        self.assertGreater(res["last_refresh_time"], 0)
+
+    def test_adopt_newer_local_login_enterprise_and_last_refresh(self) -> None:
+        future = int(time.time()) + 7200
+        local = wb.LOCAL_AUTH_PATHS["workbuddy"][0]
+        os.makedirs(os.path.dirname(local), exist_ok=True)
+        _support.write_json(local, {
+            "auth": {"accessToken": "local-tok", "refreshToken": "local-ref",
+                     "expiresAt": (future + 3600) * 1000, "lastRefreshTime": future * 1000},
+            "account": {"uid": "u-adopt", "enterpriseId": "team"},
+        })
+        same = {"uid": "u-adopt", "enterprise_id": "team", "access_token": "old",
+                "refresh_token": "old-ref", "expires_at": future - 100,
+                "refresh_expires_at": future, "source": "oauth"}
+        self.assertTrue(wb._adopt_newer_local_login("workbuddy", same))
+        self.assertEqual(same["access_token"], "local-tok")
+        self.assertEqual(same["enterprise_id"], "team")
+        self.assertEqual(same["last_refresh_time"], future)
+
+        other = {"uid": "u-adopt", "enterprise_id": "other", "access_token": "old",
+                 "refresh_token": "old-ref", "expires_at": future - 100,
+                 "refresh_expires_at": future, "source": "oauth"}
+        self.assertFalse(wb._adopt_newer_local_login("workbuddy", other))
+        self.assertEqual(other["access_token"], "old")
+
+        # 仅 lastRefreshTime 更新（access 过期时间不更晚、refresh 过期也不更晚）也能采纳
+        _support.write_json(local, {
+            "auth": {"accessToken": "newer-tok", "refreshToken": "newer-ref",
+                     "expiresAt": (future + 100) * 1000, "lastRefreshTime": future * 1000},
+            "account": {"uid": "u-adopt", "enterpriseId": "team"},
+        })
+        only_refresh = {"uid": "u-adopt", "enterprise_id": "team", "access_token": "old",
+                        "refresh_token": "old-ref", "expires_at": future + 9000,
+                        "refresh_expires_at": future + 9000, "last_refresh_time": 100,
+                        "source": "oauth"}
+        self.assertTrue(wb._adopt_newer_local_login("workbuddy", only_refresh))
+        self.assertEqual(only_refresh["access_token"], "newer-tok")
+
+    def test_quota_slice_reset_and_alternate_resource_shapes(self) -> None:
+        end_dt = datetime.now() + timedelta(hours=5)
+        end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+        reset_dt = datetime.now() + timedelta(days=10)
+        reset_str = reset_dt.strftime("%Y-%m-%d %H:%M:%S")
+        rec = {
+            "PackageCode": cockpit.WB_PACKAGES["free"],
+            "PackageName": "Free Plan Subscription",
+            "Status": 0, "CapacityType": 4,
+            "CycleCapacitySizePrecise": 500, "CycleCapacityRemainPrecise": 400,
+            "CycleEndTime": "2099-01-01 00:00:00",
+            "SlicePeriodUsageDetails": [{
+                "SlicePeriodCapacitySizePrecise": 100,
+                "SlicePeriodCapacityRemainPrecise": 40,
+                "SlicePeriodEndTime": end_str,
+            }],
+        }
+        data = cockpit._wb_resource_wrap("workbuddy_ai", {"id": "a1"}, [rec])["quota"]["data"]
+        self.assertEqual(data["remainingCredits"], 40.0)
+        self.assertEqual(data["totalCredits"], 100.0)
+        self.assertEqual(len(data["packages"]), 1)
+        pkg = data["packages"][0]
+        self.assertTrue(pkg["monthly"])
+        self.assertEqual(pkg["remaining"], 40.0)
+        self.assertEqual(pkg["total"], 100.0)
+        self.assertEqual(pkg["expiresAtMs"], int(end_dt.replace(microsecond=0).timestamp() * 1000))
+        self.assertEqual(data["monthly"]["remaining"], 40.0)
+        self.assertEqual(data["monthly"]["total"], 100.0)
+
+        # 月度包优先展示 CycleResetTime（计费重置），而非更晚的 CycleEndTime
+        rec_reset = {
+            "PackageCode": cockpit.WB_PACKAGES["free"],
+            "PackageName": "体验版", "Status": 0,
+            "CycleCapacitySizePrecise": 200, "CycleCapacityRemainPrecise": 50,
+            "CycleEndTime": "2099-01-01 00:00:00", "CycleResetTime": reset_str,
+        }
+        data2 = cockpit._wb_resource_wrap("workbuddy", {"id": "a2"}, [rec_reset])["quota"]["data"]
+        self.assertEqual(data2["packages"][0]["expiresAtMs"],
+                         int(reset_dt.replace(microsecond=0).timestamp() * 1000))
+
+        # 兼容新版 resources 结构与摘要 Packages 兜底
+        body_wrap = {"code": 0, "data": {"data": {"resources": [{
+            "commodity_code": cockpit.WB_PRO_PACKAGES["proMon"], "name": "Pro",
+            "total": 300, "remaining": 120, "expire_at": "2099-01-01 00:00:00"}]}}}
+        with mock.patch.object(wb, "_post", return_value=(200, body_wrap)):
+            recs, err = cockpit._wb_resource_fetch("workbuddy", {"id": "a3"})
+        self.assertIsNone(err)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["PackageCode"], cockpit.WB_PRO_PACKAGES["proMon"])
+        self.assertEqual(recs[0]["CapacitySize"], 300)
+        self.assertEqual(recs[0]["CapacityRemain"], 120)
+        body_summary = {"code": 0, "data": {"resourceSummary": {"Packages": [{
+            "PackageCode": cockpit.WB_PACKAGES["free"],
+            "CycleTotalCapacity": 10, "CycleRemainCapacity": 7}]}}}
+        rows = cockpit._wb_extract_resource_records(body_summary)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["CycleCapacitySize"], 10)
+        self.assertEqual(rows[0]["CycleCapacityRemain"], 7)
+        self.assertEqual(rows[0]["Status"], 0)
+
+    def test_oauth_login_enterprise_and_reauth_guard(self) -> None:
+        future = int(time.time()) + 3600
+        self.assertEqual(oauth_login._profile_enterprise(
+            {"enterpriseId": "team", "enterpriseName": "Team"}), ("team", "Team"))
+        self.assertEqual(oauth_login._profile_enterprise(
+            {"account": {"enterprise_id": "t2", "enterprise_name": "T2"}}), ("t2", "T2"))
+        res = oauth_login._finish_login(
+            {"platform": "workbuddy", "target": {
+                "id": "acc1", "uid": "u1", "name": "A", "enterprise_id": "team"}},
+            {"uid": "u1", "nickname": "A", "enterpriseId": "other"},
+            {"access_token": "tok", "refresh_token": "ref", "expires_at": future,
+             "refresh_expires_at": future, "domain": "www.workbuddy.cn", "token_type": "Bearer"})
+        self.assertEqual(res["status"], "error")
+        self.assertIn("企业", res["error"])
+
+        conn = store.connect()
+        try:
+            oauth_login._save_overlay(
+                conn, "workbuddy", uid="u-ent", account_id="acc-ent", name="Ent",
+                email="e@example.com", token={
+                    "access_token": "tok", "refresh_token": "ref", "token_type": "Bearer",
+                    "expires_at": future, "refresh_expires_at": future,
+                    "domain": "www.workbuddy.cn"},
+                enterprise_id="team", enterprise_name="Team")
+        finally:
+            conn.close()
+        wb.clear_cache()
+        row = next(a for a in wb._imported("workbuddy") if a["id"] == "acc-ent")
+        self.assertEqual(row["enterprise_id"], "team")
+        self.assertEqual(row["enterprise_name"], "Team")
+
+    def test_transfer_export_and_import_keep_enterprise(self) -> None:
+        future = int(time.time()) + 3600
+        fake_acc = {"id": "a-transfer", "uid": "u-transfer", "name": "Trans",
+                    "email": "t@example.com", "access_token": "tok", "refresh_token": "ref",
+                    "token_type": "Bearer", "expires_at": future, "refresh_expires_at": future,
+                    "domain": "www.workbuddy.cn", "enterprise_id": "team",
+                    "enterprise_name": "Team", "source": "local", "expires_at": future}
+        conn = store.connect()
+        try:
+            with mock.patch.object(wb, "read_accounts", return_value=[fake_acc]):
+                exported = transfer.export_accounts(conn, "workbuddy")
+            doc = json.loads(exported["json"])
+            self.assertEqual(doc["accounts"][0]["enterprise_id"], "team")
+            self.assertEqual(doc["accounts"][0]["enterprise_name"], "Team")
+            payload = [{
+                "kind": "wb", "uid": "u-imp", "name": "Imp", "email": "i@example.com",
+                "access_token": "tok2", "refresh_token": "ref2",
+                "expires_at": future, "refresh_expires_at": future,
+                "domain": "www.workbuddy.cn", "enterprise_id": "team",
+                "enterprise_name": "Team"}]
+            with mock.patch.object(wb, "read_accounts", return_value=[]), \
+                    mock.patch.object(transfer, "_refresh_direct_after_import", return_value={}):
+                res = transfer._import_payload_direct(conn, "workbuddy", payload)
+            self.assertTrue(res["ok"])
+        finally:
+            conn.close()
+        wb.clear_cache()
+        row = next(a for a in wb._imported("workbuddy") if a["id"] == "u-imp")
+        self.assertEqual(row["enterprise_id"], "team")
+        self.assertEqual(row["enterprise_name"], "Team")
+
+    def test_encrypted_desktop_session_decode(self) -> None:
+        key = bytes(range(32))
+        future = int(time.time()) + 3600
+        session = {
+            "auth": {
+                "accessToken": _seal_wb_field("secret-access", key),
+                "refreshToken": _seal_wb_field("secret-refresh", key),
+                "expiresAt": future * 1000, "lastRefreshTime": future * 1000,
+                "domain": "www.workbuddy.cn", "tokenType": "Bearer",
+            },
+            "account": {
+                "uid": "u-enc", "type": "personal",
+                "nickname": _seal_wb_field("Encoded Name", key),
+            },
+        }
+        self.assertTrue(wb_desktop_crypto.contains_encrypted_wrapper(session))
+        with mock.patch.object(wb_desktop_crypto, "get_key", return_value=key):
+            decoded = wb_desktop_crypto.decode_session(session, international=False)
+            self.assertEqual(decoded["auth"]["accessToken"], "secret-access")
+            self.assertEqual(decoded["auth"]["refreshToken"], "secret-refresh")
+            self.assertEqual(decoded["account"]["nickname"], "Encoded Name")
+            path = os.path.join(self.root, "local-workbuddy-auth.info")
+            _support.write_json(path, session)
+            uid, creds = wb._read_shared_auth_file(path, platform="workbuddy")
+        self.assertEqual(uid, "u-enc")
+        self.assertEqual(creds["name"], "Encoded Name")
+        self.assertEqual(creds["access_token"], "secret-access")
+        self.assertEqual(creds["refresh_token"], "secret-refresh")
+        self.assertEqual(creds["expires_at"], future)
+        self.assertEqual(creds["last_refresh_time"], future)
+        # 密钥不匹配时刷新一次仍失败应安静返回 None
+        bad_key = b"\x55" * 32
+        with mock.patch.object(wb_desktop_crypto, "get_key", return_value=bad_key) as gk:
+            self.assertIsNone(wb_desktop_crypto.decode_session(session, international=False))
+        self.assertGreaterEqual(gk.call_count, 2)
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script helper test")
+    def test_key_helper_reads_bounded_line(self) -> None:
+        key = b"k" * 32
+        encoded = base64.b64encode(key).decode("ascii")
+        script = os.path.join(self.root, "fake-electron")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nprintf '%s\\n' '" + encoded + "'\nexit 0\n")
+        os.chmod(script, 0o755)
+        self.assertEqual(wb_desktop_crypto._read_key_from_executable(script), key)
+        bad = os.path.join(self.root, "bad-electron")
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nprintf 'truncated\\n'\nexit 0\n")
+        os.chmod(bad, 0o755)
+        self.assertIsNone(wb_desktop_crypto._read_key_from_executable(bad))
+
+    def test_windows_versioned_node_selection(self) -> None:
+        base = os.path.join(self.root, "WB")
+        versions = os.path.join(base, "versions")
+        for ver in ("1.2.0", "1.10.0"):
+            os.makedirs(os.path.join(versions, ver), exist_ok=True)
+            open(os.path.join(versions, ver, "WorkBuddy-app.exe"), "w").close()
+        launcher = os.path.join(base, "WorkBuddy.exe")
+        open(launcher, "w").close()
+        got = wb_desktop_crypto._windows_versioned_node(launcher, "WorkBuddy-app.exe")
+        self.assertEqual(os.path.basename(os.path.dirname(got)), "1.10.0")
+        self.assertEqual(
+            wb_desktop_crypto._windows_versioned_node(launcher, "Missing-app.exe"), launcher)
+
+
+class MiniMaxTests(_support.IsolatedCase):
+    def test_local_accounts_and_current_selection(self) -> None:
+        auth_path = os.path.join(self.root, "auth", "prod", "cn", "mcode-public", "auth.json")
+        _support.write_json(auth_path, {
+            "schemaVersion": 1,
+            "records": {
+                "key-old": {"clientId": "mcode-public", "accessToken": "tok-old",
+                            "refreshToken": "ref-old", "expiresAtMs": _future() * 1000,
+                            "userId": "u-old", "generation": 1},
+                "key-new": {"clientId": "mcode-public", "accessToken": "tok-new",
+                            "refreshToken": "ref-new", "expiresAtMs": _future(60) * 1000,
+                            "userId": "u-new", "generation": 9},
+            },
+        })
+        with mock.patch.dict(os.environ, {"MINIMAX_AUTH_JSON": auth_path}), \
+                mock.patch.object(mm, "_local_identity", return_value={}):
+            mm._LOCAL_CACHE.clear()
+            rows = mm.read_local_accounts(force=True)
+            self.assertEqual({r["uid"] for r in rows}, {"u-old", "u-new"})
+            self.assertTrue(all(r["source"] == "local" for r in rows))
+            best = mm.current_local_account(force=True)
+            self.assertIsNotNone(best)
+            self.assertEqual(best["uid"], "u-new")
+            self.assertEqual(best["generation"], 9)
+
+    def test_plan_tier_and_checkin_mocked(self) -> None:
+        self.assertEqual(mm._normalize_minimax_tier("ultra"), "Ultra")
+        self.assertEqual(mm._normalize_minimax_tier("Weird"), "Weird")
+        acc = {"id": "mm1", "uid": "u1", "access_token": "tok", "expires_at": _future()}
+        response = {"mode": "claimable"}
+
+        def fake_req(a, method, path, body=None, timeout=20):
+            if "signin/status" in path:
+                st = 2 if response["mode"] == "claimable" else 3
+                return 200, {"code": 0, "data": {"days": [
+                    {"is_today": True, "status": st, "points": 30, "day_no": 1}]}}
+            if "signin/claim" in path:
+                response["mode"] = "claimed"
+                return 200, {"code": 0, "data": {"points": 30, "message": "ok"}}
+            return 200, {"code": 0, "data": {}}
+
+        with mock.patch.object(mm, "_ensure_token", return_value={"ok": True}), \
+                mock.patch.object(mm, "_req", side_effect=fake_req):
+            st = mm.status_for(acc)
+            self.assertTrue(st["ok"] and st["today_claimable"] and st["active"])
+            self.assertEqual(st["today_credit"], 30)
+            res = mm.checkin_account("minimaxcode", acc)
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["credit"], 30)
+            again = mm.checkin_account("minimaxcode", acc)
+            self.assertEqual(again["status"], "already_checked")
+
+    def test_quota_mocked(self) -> None:
+        acc = {"id": "mm1", "uid": "u1", "access_token": "tok", "expires_at": _future()}
+        now_ms = int(time.time() * 1000)
+        details = [
+            {"remaining_amount": 10, "granted_amount": 50, "expire_at_ms": now_ms + 10 * 86400 * 1000,
+             "credit_type": 1},
+            {"remaining_amount": 2, "granted_amount": 5, "expire_at_ms": now_ms - 1000, "credit_type": 0},
+        ]
+        with mock.patch.object(mm, "_ensure_token", return_value={"ok": True}), \
+                mock.patch.object(mm, "_req", return_value=(200, {"code": 0, "details": details})), \
+                mock.patch.object(mm, "_membership_plan", return_value="免费版"):
+            q = mm.quota(acc)
+        self.assertNotIn("error", q)
+        data = (q.get("quota") or {}).get("data") or {}
+        self.assertEqual(data.get("remainingCredits"), 10.0)
+        self.assertEqual(data.get("totalCredits"), 50.0)
+        self.assertEqual(len(data.get("packages") or []), 1)
+
+
+class HuaweiTests(_support.IsolatedCase):
+    def test_sign_request_headers(self) -> None:
+        headers = huaweiyundao.sign_request(
+            "post", huaweiyundao.BASE_HOST, "/snap-manager/v1/statistics/plugin",
+            {"b": "2", "a": "1"}, '{"x":1}', "ak-demo", "sk-demo", "sts-demo",
+        )
+        auth = headers["authorization"]
+        self.assertTrue(auth.startswith("SDK-HMAC-SHA256 Access=ak-demo, SignedHeaders="))
+        self.assertIn("Signature=", auth)
+        sig = auth.rsplit("Signature=", 1)[1]
+        self.assertEqual(len(sig), 64)
+        int(sig, 16)
+        self.assertEqual(headers["x-security-token"], "sts-demo")
+        self.assertRegex(headers["x-sdk-date"], r"^\d{8}T\d{6}Z$")
+        self.assertEqual(headers["host"], huaweiyundao.BASE_HOST)
+        self.assertEqual(headers["content-type"], "application/json")
+
+    def test_plan_label_and_stats_parsing(self) -> None:
+        cases = [
+            ({"package_name_cn": "体验版"}, "免费版"),
+            ({"package_name_cn": "标准版"}, "标准版"),
+            ({"spec_code": "advanced", "package_name_en": "Advanced"}, "高级版"),
+            ({"spec_code": "flagship"}, "旗舰版"),
+            ({"spec_code": "professional"}, "专业版"),
+            ({}, "免费版"),
+        ]
+        for pkg, expected in cases:
+            self.assertEqual(huaweiyundao._plan_label(pkg), expected)
+        q = huaweiyundao._quota_from_stats({
+            "metrics": [
+                {"name": "usageTotalPackageCredit", "package_credit_amount": 1000,
+                 "package_credit_used": 400, "package_credit_remain": 600},
+                {"name": "usageBasicPackageCredit", "package_credit_amount": 1000,
+                 "package_credit_used": 400, "package_credit_remain": 600},
+            ],
+            "package": {"package_name_cn": "标准版", "spec_code": "standard"},
+            "end_date": "2099-01-01",
+        })
+        self.assertEqual(q["remainingCredits"], 600.0)
+        self.assertEqual(q["totalCredits"], 1000.0)
+        self.assertEqual(q["usedCredits"], 400.0)
+        self.assertEqual(q["plan"], "标准版")
+        self.assertTrue(q["packages"])
+
+        acc = huaweiyundao._account_from_session({
+            "account": {"id": "hw1", "label": "HW User"},
+            "accessKey": "ak", "secretKey": "sk", "securityToken": "st",
+            "expiresAt": "2099-01-01T00:00:00Z",
+        })
+        self.assertEqual(acc["id"], "hw1")
+        self.assertEqual(acc["access_key"], "ak")
+        self.assertEqual(acc["security_token"], "st")
+        self.assertEqual(acc["source"], "local")
+        self.assertIsNone(huaweiyundao._account_from_session({}))
+
+    def test_read_local_account_snapshot_from_state_db(self) -> None:
+        db = os.path.join(self.root, "CodeArts Agent", "state.vscdb")
+        _support.make_sqlite(db, "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);")
+        import sqlite3
+        con = sqlite3.connect(db)
+        try:
+            snap = {
+                "userInfoKey": {"originData": {
+                    "id": "hw-snap-1", "name": "Snap User",
+                    "accessKey": "ak-snap", "secretKey": "sk-snap",
+                    "securityToken": "st-snap", "expiresAt": "2099-01-01T00:00:00Z",
+                }}
+            }
+            con.execute("INSERT INTO ItemTable VALUES (?, ?)",
+                        (huaweiyundao.SNAP_STATE_KEY, __import__("json").dumps(snap)))
+            con.commit()
+        finally:
+            con.close()
+        with mock.patch.dict(os.environ, {"CODEARTS_STATE_DB": db}):
+            acc = huaweiyundao.read_local_account()
+        self.assertIsNotNone(acc)
+        self.assertEqual(acc["id"], "hw-snap-1")
+        self.assertEqual(acc["access_key"], "ak-snap")
+        self.assertEqual(acc["source"], "local-fallback")
+        with mock.patch.dict(os.environ, {"CODEARTS_STATE_DB": os.path.join(self.root, "missing.vscdb")}):
+            self.assertIsNone(huaweiyundao.read_local_account())
+
+    def test_welfare_daily_selection_and_checkin_mocked(self) -> None:
+        items = [
+            {"type": "USER_LOGIN", "title": "每日登录领取", "status": "CLAIMED", "benefitAmount": 50},
+            {"type": "INVITE", "title": "首次邀请好友", "status": "ELIGIBLE", "claimable": True},
+        ]
+        daily = huaweiyundao._daily_items(items)
+        self.assertEqual(len(daily), 1)
+        self.assertEqual(daily[0]["type"], "USER_LOGIN")
+        with mock.patch.object(huaweiyundao, "_delivery", return_value={"ok": True, "items": items}):
+            st = huaweiyundao.status_for({"id": "hw1"})
+            self.assertTrue(st["ok"] and st["today_checked_in"])
+            self.assertEqual(st["today_credit"], 50)
+            chk = huaweiyundao.checkin_account("huaweiyundao", {"id": "hw1"})
+            self.assertEqual(chk["status"], "already_checked")
+            self.assertEqual(chk["credit"], 50)
+        claimable_items = [{"type": "USER_LOGIN", "title": "每日登录领取", "status": "ELIGIBLE",
+                            "claimable": True, "benefitAmount": 50, "campaignId": "c1", "benefitId": "b1"}]
+        with mock.patch.object(huaweiyundao, "_delivery", return_value={"ok": True, "items": claimable_items}):
+            st2 = huaweiyundao.status_for({"id": "hw1"})
+        self.assertTrue(st2["ok"])
+        self.assertFalse(st2["today_checked_in"])
+        self.assertTrue(st2["today_claimable"])
+
+    def test_windows_safe_storage_decrypt_helper(self) -> None:
+        with mock.patch("wooldash.winapi.dpapi_unprotect", return_value=b"plain-json"):
+            self.assertEqual(huaweiyundao._windows_safe_storage_decrypt(b"v10cipher"),
+                             b"plain-json")
+        with mock.patch("wooldash.winapi.dpapi_unprotect", return_value=None):
+            with self.assertRaises(ValueError):
+                huaweiyundao._windows_safe_storage_decrypt(b"v10bad")
+            with self.assertRaises(ValueError):
+                huaweiyundao._windows_safe_storage_decrypt(b"")
+
+
+class XiaohuanxiongTests(_support.IsolatedCase):
+    def test_account_from_payload_and_token_parsing(self) -> None:
+        tok = _support.fake_jwt({"sub": "x-sub-1", "exp": _future(), "name": "Raccoon"})
+        acc = xiaohuanxiong._account_from_payload({"access_token": tok, "refresh_token": "rt"},
+                                                   source="local")
+        self.assertEqual(acc["uid"], "x-sub-1")
+        self.assertEqual(acc["name"], "Raccoon")
+        self.assertEqual(acc["source"], "local")
+        self.assertEqual(acc["dedupe_key"], "x-sub-1")
+        web = xiaohuanxiong.parse_token_input(tok)
+        self.assertEqual(web["uid"], "x-sub-1")
+        self.assertEqual(web["source"], "web")
+        self.assertIsNone(xiaohuanxiong._account_from_payload({"foo": "bar"}))
+
+    def test_plan_claim_status_and_cookie_helpers(self) -> None:
+        cases = [
+            ({"active_plan": {"type": "none"}}, "免费版"),
+            ({"active_plan": {"type": "edu", "university_expired_at": "2099-01-01"}}, "教育版"),
+            ({"active_plan": {"type": "edu", "university_expired_at": "2020-01-01"}}, "免费版"),
+            ({"active_plan": {"type": "enterprise"}}, "企业版"),
+            ({"active_plan": {"type": "subscription", "subscription_expired_at": "2099-01-01"}}, "个人升级版"),
+            ({"active_plan": {"type": "subscription", "subscription_expired_at": "2020-01-01"}}, "免费版"),
+            ({"active_plan": {"name": "个人升级版"}}, "个人升级版"),
+        ]
+        for office, expected in cases:
+            self.assertEqual(xiaohuanxiong._plan_label_from_office(office), expected)
+        self.assertEqual(xiaohuanxiong._claim_status(
+            {"daily_point_claim": {"enabled": True, "status": "claimable", "points": 300}}),
+            ("claimable", 300.0))
+        self.assertEqual(xiaohuanxiong._claim_status(
+            {"daily_point_claim": {"enabled": False, "status": "claimable"}}), ("", None))
+        import hashlib
+        host = ".xiaohuanxiong.com"
+        plain = hashlib.sha256(host.encode()).digest() + b"secret-cookie"
+        self.assertEqual(xiaohuanxiong._strip_cookie_host_hash(plain, host), b"secret-cookie")
+        self.assertEqual(xiaohuanxiong._strip_cookie_host_hash(b"raw", host), b"raw")
+        self.assertEqual(xiaohuanxiong._decrypt_chromium_cookie_windows(b"v20abc", host, ""), "")
+
+    def test_headers_for_local_and_web(self) -> None:
+        acc = {"id": "x1", "uid": "u1", "access_token": "tok", "source": "local"}
+        h = xiaohuanxiong._headers(acc)
+        self.assertEqual(h["Authorization"], "Bearer tok")
+        self.assertEqual(h["X-Stainless-OS"], xiaohuanxiong._stainless_os())
+        self.assertIn("X-Stainless-Arch", h)
+        self.assertTrue(xiaohuanxiong._device_id(acc).startswith("dev"))
+        web = xiaohuanxiong._headers({**acc, "source": "web"})
+        self.assertEqual(web["authorization"], "Bearer tok")
+        self.assertEqual(web["cookie"], "xhx_token=tok")
+
+    def test_local_auth_files_and_current_selection(self) -> None:
+        old_path = os.path.join(self.root, "office-raccoon", "auth.json")
+        new_path = os.path.join(self.root, "box-agent", "auth.json")
+        _support.write_json(old_path, {
+            "access_token": _support.fake_jwt({"sub": "u-old", "name": "Old", "exp": _future()}),
+            "refresh_token": "rt-old",
+        })
+        _support.write_json(new_path, {
+            "access_token": _support.fake_jwt({"sub": "u-new", "name": "New", "exp": _future()}),
+            "refresh_token": "rt-new",
+        })
+        os.utime(old_path, (time.time() - 100, time.time() - 100))
+        os.utime(new_path, (time.time(), time.time()))
+        with mock.patch.object(xiaohuanxiong, "local_auth_paths", return_value=[old_path, new_path]):
+            xiaohuanxiong._LOCAL_CACHE.clear()
+            rows = xiaohuanxiong._read_auth_file_accounts(force=True)
+            self.assertEqual({r["uid"] for r in rows}, {"u-old", "u-new"})
+            best = xiaohuanxiong.current_local_account(force=True)
+            self.assertEqual(best["uid"], "u-new")
+            # 反转 mtime 后选择旧路径里的账号（仍只返回一个）
+            os.utime(old_path, (time.time() + 5, time.time() + 5))
+            xiaohuanxiong._LOCAL_CACHE.clear()
+            best2 = xiaohuanxiong.current_local_account(force=True)
+            self.assertEqual(best2["uid"], "u-old")
+
+    def test_quota_mocked(self) -> None:
+        acc = {"id": "xhx1", "uid": "xhx1", "access_token": "tok", "source": "local",
+               "expires_at": _future()}
+
+        def fake_req(a, method, path, body=None, timeout=20, heartbeat=False):
+            if "balance" in path:
+                return {"ok": True, "data": {"available_points": 123.5, "enterprise_topup_points": 0}}
+            if "entitlement" in path:
+                return {"ok": True, "data": {"office": {"active_plan": {
+                    "type": "subscription", "subscription_expired_at": "2099-01-01"}}}}
+            return {"ok": True, "data": {}}
+
+        with mock.patch.object(xiaohuanxiong, "_ensure_token", return_value={"ok": True}), \
+                mock.patch.object(xiaohuanxiong, "_request", side_effect=fake_req), \
+                mock.patch.object(xiaohuanxiong, "_bills_items", return_value=([], "")), \
+                mock.patch.object(xiaohuanxiong, "_account_created_ms", return_value=None):
+            q = xiaohuanxiong.quota(acc)
+        self.assertNotIn("error", q)
+        data = (q.get("quota") or {}).get("data") or {}
+        self.assertEqual(data.get("remainingCredits"), 123.5)
+        self.assertEqual(data.get("plan"), "个人升级版")
+
+
+if __name__ == "__main__":
+    unittest.main()

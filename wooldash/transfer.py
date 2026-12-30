@@ -32,6 +32,11 @@ _CACHE: dict[str, tuple] = {}
 
 # ---------------- 基础工具 ----------------
 
+def _cred_text(v) -> str:
+    """清理导入凭据文本：去掉首尾空白，过滤界面脱敏占位串（••••）。"""
+    t = str(v or "").strip()
+    return "" if not t or t.startswith("•") else t
+
 def _jwt_claims(token: str | None) -> dict:
     if not token or token.count(".") != 2:
         return {}
@@ -128,10 +133,16 @@ def read_cockpit_trae_accounts(force: bool = False) -> list[dict]:
     if not key or not os.path.isdir(TRAE_DIR):
         return []
     out: list[dict] = []
-    for path in sorted(glob.glob(os.path.join(TRAE_DIR, "*.json"))):
+    paths = sorted(glob.glob(os.path.join(TRAE_DIR, "*.json")))
+    if _CACHE:
+        live = set(paths)
+        for stale in [p for p in _CACHE if os.path.dirname(p) == TRAE_DIR and p not in live]:
+            _CACHE.pop(stale, None)
+    for path in paths:
         try:
             st = os.stat(path)
         except OSError:
+            _CACHE.pop(path, None)
             continue
         stamp = (st.st_mtime_ns, st.st_size, key)
         hit = _CACHE.get(path)
@@ -449,51 +460,31 @@ def _refresh_summary(refresh: dict) -> dict:
 
 def _refresh_direct_after_import(conn: sqlite3.Connection, platform: str) -> dict:
     """WorkBuddy / MiniMax 账号落库后立即刷新额度与登录状态；刷新失败不回滚导入结果。"""
-    from . import huaweiyundao as hyd_mod, mm as mm_mod, report, store, wb as wb_mod, xiaohuanxiong as xhx_mod
+    from . import mm as mm_mod, report, ro_common, store
     summary = {"refreshed": False, "accounts": 0, "available": 0, "invalid": 0, "failed": 0, "unknown": 0}
     try:
-        if platform in wb_mod.SUPPORTED:
-            wb_mod.clear_cache(platform)
-        elif platform == mm_mod.PLATFORM:
-            mm_mod.clear_cache()
-        elif platform == hyd_mod.PLATFORM:
-            hyd_mod.clear_cache()
-        elif platform == xhx_mod.PLATFORM:
-            xhx_mod.clear_cache()
-        # mm 的签到状态由 sync_platform 内部刷新；华为/小浣熊在下面显式补一次，避免重复请求。
+        ro_common.clear_cache(platform)
+        # mm 的签到状态由 sync_platform 内部刷新；其余平台在下面显式补一次，避免重复请求。
         info = report.sync_platform(conn, platform, with_quota=True, refresh_quota=True,
                                     refresh_status=(platform == mm_mod.PLATFORM))
         summary["accounts"] = int(info.get("accounts") or 0)
         # 额度接口已能验证 token；再补一次只读签到/活跃状态，并复用统一的失效状态落库逻辑。
-        if platform in wb_mod.SUPPORTED:
+        if platform != mm_mod.PLATFORM:
             try:
-                sts = wb_mod.refresh_status(platform)
-                wb_mod.persist_status(conn, platform, sts.get("items") or {},
-                                      datetime.now().date().isoformat())
-            except Exception:
-                pass
-        elif platform == hyd_mod.PLATFORM:
-            try:
-                sts = hyd_mod.refresh_status(platform)
-                hyd_mod.persist_status(conn, sts.get("items") or {},
-                                       datetime.now().date().isoformat())
-            except Exception:
-                pass
-        elif platform == xhx_mod.PLATFORM:
-            try:
-                sts = xhx_mod.refresh_status(platform)
-                xhx_mod.persist_status(conn, sts.get("items") or {},
-                                       datetime.now().date().isoformat())
+                sts = ro_common.refresh_status(platform)
+                ro_common.persist_status(conn, platform, sts.get("items") or {},
+                                         datetime.now().date().isoformat())
             except Exception:
                 pass
         # 状态刷新后再汇总，确保额度正常但签到接口鉴权失败的账号也计入失效。
+        from . import cockpit as cockpit_mod
         rows = store.load_accounts(conn).get(platform) or []
         for row in rows:
             q = row.get("quota") or {}
             st = str(q.get("status") or "").lower()
-            if st in ("invalid", "reauth", "reauth_required"):
+            if st in cockpit_mod.QUOTA_INVALID_STATUSES:
                 summary["invalid"] += 1
-            elif st in ("error", "failed"):
+            elif st in cockpit_mod.QUOTA_FAILED_STATUSES:
                 summary["failed"] += 1
             elif st in ("available", "ok", "success") or q.get("remaining") is not None:
                 summary["available"] += 1
@@ -545,7 +536,7 @@ def import_from_cockpit(conn: sqlite3.Connection, platform: str = "trae_cn", ids
 def _direct_cockpit_import(conn: sqlite3.Connection, platform: str, raw: list[dict], ids: list[str] | None,
                            now: int) -> dict | None:
     """把用户明确选择的 Cockpit 账号复制到本工具自己的账号库。"""
-    from . import mm as mm_mod, report, store, wb as wb_mod
+    from . import mm as mm_mod, store, wb as wb_mod
     is_wb = platform in wb_mod.SUPPORTED
     picked = raw
     if ids:
@@ -622,7 +613,7 @@ def _direct_cockpit_import(conn: sqlite3.Connection, platform: str, raw: list[di
         else:
             extra["domain"] = str(a.get("domain") or extra.get("domain") or "")
             extra["refresh_expires_at"] = new_rexp
-            for mk in ("profile_type", "plan_type", "payment_type"):
+            for mk in ("profile_type", "plan_type", "payment_type", "enterprise_id", "enterprise_name"):
                 if a.get(mk) and not extra.get(mk):
                     extra[mk] = str(a.get(mk))
         item = {
@@ -660,7 +651,7 @@ def _direct_cockpit_import(conn: sqlite3.Connection, platform: str, raw: list[di
 
 def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | None = None,
                    source: str = "local") -> dict:
-    from . import huaweiyundao as hyd_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod, report, store
+    from . import huaweiyundao as hyd_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod, store
     if not (platform == mm_mod.PLATFORM or platform in wb_mod.SUPPORTED or platform == hyd_mod.PLATFORM
             or platform == xhx_mod.PLATFORM):
         return {"ok": False, "error": "该平台暂不支持导入账号"}
@@ -813,7 +804,6 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
     after_rows = store.load_accounts(conn).get(platform) or []
     if quota_summary.get("error") and not after_rows:
         return {"ok": False, "error": "读取本机账号失败，请确认已登录本机客户端后重试"}
-    sync = {"accounts": len(after_rows), "ids": [r["account_id"] for r in after_rows]}
     after = {r["account_id"]: r for r in after_rows}
     results = []
     failed = 0
@@ -841,7 +831,7 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
 
 
 def _import_payload_direct(conn: sqlite3.Connection, platform: str, items: list) -> dict:
-    from . import mm as mm_mod, wb as wb_mod, report, store
+    from . import mm as mm_mod, store, wb as wb_mod
     now = int(time.time())
     cands: list[dict] = []
     snapshots: list[dict] = []
@@ -849,12 +839,11 @@ def _import_payload_direct(conn: sqlite3.Connection, platform: str, items: list)
         if not isinstance(it, dict):
             continue
         auth_raw = it.get("auth_raw") if isinstance(it.get("auth_raw"), dict) else {}
-        def _cred(v) -> str:
-            t = str(v or "").strip()
-            return "" if not t or t.startswith("•") else t
-        access = _cred(it.get("access_token") or it.get("accessToken") or auth_raw.get("accessToken"))
-        refresh_tok = _cred(it.get("refresh_token") or it.get("refreshToken") or
-                            auth_raw.get("refreshToken") or auth_raw.get("refresh_token"))
+        auth_inner = auth_raw.get("auth") if isinstance(auth_raw.get("auth"), dict) else {}
+        profile_raw = it.get("profile_raw") if isinstance(it.get("profile_raw"), dict) else {}
+        access = _cred_text(it.get("access_token") or it.get("accessToken") or auth_raw.get("accessToken"))
+        refresh_tok = _cred_text(it.get("refresh_token") or it.get("refreshToken") or
+                                 auth_raw.get("refreshToken") or auth_raw.get("refresh_token"))
         uid = str(it.get("uid") or it.get("user_id") or auth_raw.get("uid") or "")
         aid = str(it.get("id") or it.get("account_id") or "")
         name = str(it.get("name") or it.get("nickname") or it.get("email") or uid or aid or "")
@@ -882,6 +871,14 @@ def _import_payload_direct(conn: sqlite3.Connection, platform: str, items: list)
                     val = it.get(mk) or auth_raw.get(mk)
                     if val:
                         extra[mk] = str(val)
+                eid = wb_mod._account_enterprise(it, auth_raw, auth_inner, profile_raw,
+                                                 "enterprise_id", "enterpriseId")
+                if eid:
+                    extra["enterprise_id"] = eid
+                ename = wb_mod._account_enterprise(it, auth_raw, auth_inner, profile_raw,
+                                                   "enterprise_name", "enterpriseName")
+                if ename:
+                    extra["enterprise_name"] = ename
             cands.append({
                 "dedupe_key": dedupe_key, "account_id": account_id, "uid": uid,
                 "name": name or account_id, "email": str(it.get("email") or ""),
@@ -982,11 +979,8 @@ def import_payload(conn: sqlite3.Connection, platform: str, obj) -> dict:
     for it in items:
         if not isinstance(it, dict):
             continue
-        def _cred(v) -> str:
-            t = str(v or "").strip()
-            return "" if not t or t.startswith("•") else t
-        access = _cred(it.get("access_token") or (it.get("trae_auth_raw") or {}).get("accessToken"))
-        refresh = _cred(it.get("refresh_token") or (it.get("trae_auth_raw") or {}).get("refreshToken"))
+        access = _cred_text(it.get("access_token") or (it.get("trae_auth_raw") or {}).get("accessToken"))
+        refresh = _cred_text(it.get("refresh_token") or (it.get("trae_auth_raw") or {}).get("refreshToken"))
         uid = str(it.get("uid") or it.get("user_id") or _jwt_claims(access).get("data", {}).get("id") or "")
         if not uid or (not access and not refresh):
             continue
@@ -1043,10 +1037,6 @@ def _import_payload_huaweiyundao(conn: sqlite3.Connection, items: list) -> dict:
             if k:
                 by_key.setdefault(str(k), r)
 
-    def _cred(v) -> str:
-        t = str(v or "").strip()
-        return "" if not t or t.startswith("•") else t
-
     results = []
     imported = updated = 0
     for it in items:
@@ -1080,18 +1070,18 @@ def _import_payload_huaweiyundao(conn: sqlite3.Connection, items: list) -> dict:
             lc_in = {}
         prev_lc = prev_extra.get("login_context") if isinstance(prev_extra.get("login_context"), dict) else {}
 
-        ak_in = _cred(it.get("access_key") or it.get("accessKey") or extra_in.get("access_key"))
-        sk_in = _cred(it.get("secret_key") or it.get("secretKey") or extra_in.get("secret_key"))
-        tok_in = _cred(it.get("security_token") or it.get("securityToken") or extra_in.get("security_token")
+        ak_in = _cred_text(it.get("access_key") or it.get("accessKey") or extra_in.get("access_key"))
+        sk_in = _cred_text(it.get("secret_key") or it.get("secretKey") or extra_in.get("secret_key"))
+        tok_in = _cred_text(it.get("security_token") or it.get("securityToken") or extra_in.get("security_token")
                        or it.get("access_token") or it.get("accessToken") or extra_in.get("access_token"))
-        rt_in = _cred(it.get("refresh_token") or extra_in.get("refresh_token"))
+        rt_in = _cred_text(it.get("refresh_token") or extra_in.get("refresh_token"))
 
-        old_tok = _cred(prev_extra.get("security_token") or (prev or {}).get("access_token") or "")
-        old_rt = _cred((prev or {}).get("refresh_token") or "")
+        old_tok = _cred_text(prev_extra.get("security_token") or (prev or {}).get("access_token") or "")
+        old_rt = _cred_text((prev or {}).get("refresh_token") or "")
         tok = tok_in or old_tok
         rt = rt_in or old_rt
-        ak = ak_in or _cred(prev_extra.get("access_key"))
-        sk = sk_in or _cred(prev_extra.get("secret_key"))
+        ak = ak_in or _cred_text(prev_extra.get("access_key"))
+        sk = sk_in or _cred_text(prev_extra.get("secret_key"))
         lc = lc_in if lc_in else prev_lc
         if not isinstance(lc, dict):
             lc = {}
@@ -1180,6 +1170,26 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
     results = []
     imported = updated = skipped = 0
     after_items = []
+    # 预先按 uid / account_id / dedupe_key / JWT 主体建立索引，避免逐条查询造成 O(N^2)。
+    by_key: dict[str, dict] = {}
+
+    def _index_row(row: dict) -> None:
+        for k in (row.get("dedupe_key"), row.get("account_id"), row.get("uid")):
+            if k:
+                by_key[str(k)] = row
+        subj = xhx_mod.subject_of({"access_token": row.get("access_token") or "",
+                                   "refresh_token": row.get("refresh_token") or ""})
+        if subj:
+            by_key["subj:" + subj] = row
+
+    for r in store.imported_accounts(conn, xhx_mod.PLATFORM):
+        for k in (r.get("dedupe_key"), r.get("account_id"), r.get("uid")):
+            if k:
+                by_key.setdefault(str(k), r)
+        subj = xhx_mod.subject_of({"access_token": r.get("access_token") or "",
+                                   "refresh_token": r.get("refresh_token") or ""})
+        if subj:
+            by_key.setdefault("subj:" + subj, r)
     for raw in items:
         if isinstance(raw, dict):
             # 导出摘要/快照如果没有凭据则跳过
@@ -1196,16 +1206,11 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
                             "error": "缺少可用的 access_token / xhx_token"})
             continue
         uid = acc["uid"]
-        old_rows = store.imported_accounts(conn, xhx_mod.PLATFORM)
-        old = next((r for r in old_rows if str(r.get("uid") or "") == uid
-                    or str(r.get("account_id") or "") == acc["id"]), None)
+        old = by_key.get(uid) or by_key.get(acc["id"])
         if old is None:
             subj = xhx_mod.subject_of(acc)
             if subj:
-                old = next((r for r in old_rows
-                            if xhx_mod.subject_of({"access_token": r.get("access_token") or "",
-                                                   "refresh_token": r.get("refresh_token") or ""}) == subj),
-                           None)
+                old = by_key.get("subj:" + subj)
             if old is not None:
                 canon = str(old.get("uid") or old.get("account_id") or uid).strip()
                 if canon:
@@ -1226,7 +1231,7 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
             subj = xhx_mod.subject_of(acc)
             if str(acc.get("name") or "") in ("", uid, str(acc.get("id") or ""), subj) and old.get("name"):
                 save_name = old.get("name")
-        store.save_imported_account(conn, xhx_mod.PLATFORM, {
+        saved = {
             "dedupe_key": dedupe_key,
             "account_id": acc["id"],
             "uid": uid,
@@ -1238,11 +1243,15 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
             "expires_at": int(acc.get("expires_at") or 0),
             "refresh_expires_at": rexp,
             "extra": {"region": "cn", "source": source},
-        })
+        }
+        store.save_imported_account(conn, xhx_mod.PLATFORM, saved)
         if old:
+            old.update(saved)
+            _index_row(old)
             updated += 1
             action = "updated"
         else:
+            _index_row(saved)
             imported += 1
             action = "imported"
         results.append({"id": acc["id"], "uid": uid, "name": save_name or acc.get("name") or uid, "action": action})
@@ -1363,6 +1372,10 @@ def export_accounts(conn: sqlite3.Connection, platform: str) -> dict:
                 it["region"] = a.get("region") or "cn"
             else:
                 it["domain"] = a.get("domain") or ""
+                if a.get("enterprise_id"):
+                    it["enterprise_id"] = a.get("enterprise_id")
+                if a.get("enterprise_name"):
+                    it["enterprise_name"] = a.get("enterprise_name")
             items.append(it)
         doc = {"format": "tokenwool-accounts-v1", "exported_at": now_iso, "platform": platform,
                "platform_label": label, "count": len(items), "accounts": items}

@@ -1,13 +1,16 @@
 """本地服务：只监听 127.0.0.1。"""
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
 import sys
 import threading
 import time
 import urllib.parse
 from datetime import date, timedelta
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, xiaohuanxiong
@@ -38,6 +41,28 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
         ".png": "image/png", ".webp": "image/webp", ".ico": "image/x-icon"}
 _sync_lock = threading.Lock()
+
+# 进程级会话令牌：前端页面加载时写入 HttpOnly + SameSite=Strict Cookie，
+# 其它本地进程直接调用 /api/* 需携带 X-Token 或该 Cookie（/api/ping 豁免）。
+_TOKEN_LOCK = threading.Lock()
+_SESSION_TOKEN = ""
+
+
+def session_token() -> str:
+    global _SESSION_TOKEN
+    if not _SESSION_TOKEN:
+        with _TOKEN_LOCK:
+            if not _SESSION_TOKEN:
+                _SESSION_TOKEN = secrets.token_urlsafe(32)
+    return _SESSION_TOKEN
+
+
+def rotate_session_token() -> str:
+    """重新生成会话令牌（新进程启动或测试时调用）。"""
+    global _SESSION_TOKEN
+    with _TOKEN_LOCK:
+        _SESSION_TOKEN = secrets.token_urlsafe(32)
+    return _SESSION_TOKEN
 
 
 def _rt_log(msg: str) -> None:
@@ -73,23 +98,124 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str):
+    def _send(self, code: int, body: bytes, ctype: str, set_cookie: bool = False):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if set_cookie:
+            self.send_header("Set-Cookie",
+                             f"td_token={session_token()}; Path=/; HttpOnly; SameSite=Strict")
         self.end_headers()
         self.wfile.write(body)
 
     def _json(self, data, code: int = 200):
         self._send(code, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
+    def _forbidden_reason(self, *, post: bool = False) -> str:
+        """校验请求来源，防止恶意网页通过 CSRF / DNS rebinding 访问本机服务。"""
+        host_hdr = (self.headers.get("Host") or "").strip()
+        srv_port = 0
+        try:
+            if self.server and getattr(self.server, "server_address", None):
+                srv_port = int(self.server.server_address[1])
+        except (TypeError, ValueError):
+            srv_port = 0
+        if not host_hdr:
+            return "缺少 Host 头"
+        host, port = host_hdr, ""
+        if host.startswith("["):
+            end = host.find("]")
+            if end < 0:
+                return "Host 无效"
+            host, rest = host[:end + 1], host[end + 1:]
+            port = rest[1:] if rest.startswith(":") else ""
+        elif ":" in host:
+            host, _, port = host.rpartition(":")
+        if host.lower() not in ("127.0.0.1", "localhost", "[::1]"):
+            return "Host 非本机回环地址"
+        if srv_port and srv_port != 80:
+            if not port or not port.isdigit() or int(port) != srv_port:
+                return "Host 端口不匹配"
+        elif port and (not port.isdigit() or (srv_port and int(port) != srv_port)):
+            return "Host 端口不匹配"
+
+        def _same_origin(value: str) -> bool:
+            try:
+                u = urllib.parse.urlsplit(value)
+            except ValueError:
+                return False
+            if u.scheme not in ("http", "https"):
+                return False
+            if (u.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+                return False
+            try:
+                eff_port = u.port or (443 if u.scheme == "https" else 80)
+            except ValueError:
+                return False
+            if srv_port and eff_port != srv_port:
+                return False
+            return True
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not _same_origin(origin):
+            return "Origin 非同源"
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer and not _same_origin(referer):
+            return "Referer 非同源"
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return "Sec-Fetch-Site 非同源"
+        if post:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return "POST 仅接受 application/json"
+        return ""
+
+    def _guard_request(self, *, post: bool = False) -> bool:
+        reason = self._forbidden_reason(post=post)
+        if reason:
+            self._json({"ok": False, "error": f"forbidden: {reason}"}, 403)
+            return False
+        return True
+
+    def _has_session_token(self) -> bool:
+        expected = session_token()
+        hdr = (self.headers.get("X-Token") or "").strip()
+        if hdr and hmac.compare_digest(hdr, expected):
+            return True
+        raw = self.headers.get("Cookie") or ""
+        if raw:
+            try:
+                jar = SimpleCookie()
+                jar.load(raw)
+                morsel = jar.get("td_token")
+                if morsel is not None and hmac.compare_digest(str(morsel.value or ""), expected):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _guard_api_token(self) -> bool:
+        if self._has_session_token():
+            return True
+        self._json({"ok": False, "error": "forbidden: missing or invalid session token"}, 403)
+        return False
+
     # ---------- GET ----------
 
     def do_GET(self):
+        if not self._guard_request():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+
+        # /api/ping 供桌面壳探活，不要求会话令牌；其余 /api/* 需通过令牌校验
+        if path.startswith("/api/") and path != "/api/ping":
+            if not self._guard_api_token():
+                return
 
         if path == "/api/ping":
             self._json({"ok": True})
@@ -115,10 +241,14 @@ class Handler(BaseHTTPRequestHandler):
             conn = store.connect()
             try:
                 ameta = store.account_meta(conn)
+                current_uids = report.current_account_uids()
                 managed = []
                 for a in accounts.list_accounts(conn):
                     m = ameta.get(f"{a['platform']}::{a['id']}") or {}
-                    managed.append({**a, "alias": m.get("alias") or "", "tag": m.get("tag") or ""})
+                    item = {**a, "alias": m.get("alias") or "", "tag": m.get("tag") or ""}
+                    item["current"] = report.account_is_current(
+                        item.get("platform"), item.get("id"), item.get("uid"), current_uids)
+                    managed.append(item)
                 hidden = store.hidden_ro_accounts(conn)
                 cockpit_view = []
                 for plat, rows in store.load_accounts(conn).items():
@@ -255,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
                 today = date.today().isoformat()
                 schedules = {}
                 for plat in scheduler.RO_PLATFORMS:
-                    for acc in scheduler._ro_accounts(plat, force=True):
+                    for acc in scheduler._ro_accounts(plat, force=False):
                         aid = str(acc.get("id") or "")
                         if not aid:
                             continue
@@ -441,25 +571,31 @@ class Handler(BaseHTTPRequestHandler):
             full = os.path.join(WEB_DIR, "xhx_claim.html")
             try:
                 with open(full, "rb") as fh:
-                    self._send(200, fh.read(), "text/html; charset=utf-8")
+                    self._send(200, fh.read(), "text/html; charset=utf-8", set_cookie=True)
             except OSError:
                 self._send(500, b"claim page missing", "text/plain; charset=utf-8")
             return
 
         name = "index.html" if path in ("/", "") else path.lstrip("/")
         full = os.path.normpath(os.path.join(WEB_DIR, name))
-        if not full.startswith(WEB_DIR) or not os.path.isfile(full):
+        web_root = os.path.normpath(WEB_DIR) + os.sep
+        if not (full + os.sep).startswith(web_root) or not os.path.isfile(full):
             self._send(404, b"not found", "text/plain; charset=utf-8")
             return
         ext = os.path.splitext(full)[1]
         with open(full, "rb") as fh:
-            self._send(200, fh.read(), MIME.get(ext, "application/octet-stream"))
+            self._send(200, fh.read(), MIME.get(ext, "application/octet-stream"),
+                       set_cookie=(ext == ".html"))
 
     # ---------- POST ----------
 
     def do_POST(self):
+        if not self._guard_request(post=True):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if not self._guard_api_token():
+            return
         length = int(self.headers.get("Content-Length") or 0)
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
@@ -664,7 +800,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not wacc:
                     self._json({"ok": False, "error": "未找到该账号的本地登录数据，请确认已在客户端登录或重新导入"}, 400)
                     return
-                sq = cockpit.wb_resource_quota(plat, acc_id)
+                sq = cockpit.wb_resource_quota(plat, acc_id, acc=wacc)
                 raw = sq
             else:
                 self._json({"ok": False, "error": "该平台暂不支持刷新额度"}, 400)
@@ -692,7 +828,6 @@ class Handler(BaseHTTPRequestHandler):
                 store.update_account_quota(conn, plat, acc_id, sq)
                 if plat in wb.SUPPORTED:
                     try:
-                        wacc = wb.find_account(plat, acc_id)
                         st = wb.status_for(plat, wacc) if wacc else {}
                         wb.persist_status(conn, plat, {acc_id: st}, date.today().isoformat())
                     except Exception:
@@ -948,8 +1083,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if raw:
                 p = os.path.expanduser(raw)
-                if not p.endswith(".app") or not os.path.isdir(p):
-                    self._json({"ok": False, "error": "请填写有效的 .app 应用路径（例如 /Applications/Trae CN.app）"}, 400)
+                if os.name == "nt":
+                    valid = p.lower().endswith((".exe", ".lnk", ".bat", ".cmd")) and os.path.isfile(p)
+                    err_msg = "请填写有效的应用路径（例如 C:\\Users\\...\\Trae CN.exe 或 .lnk 快捷方式）"
+                else:
+                    valid = p.endswith(".app") and os.path.isdir(p)
+                    err_msg = "请填写有效的 .app 应用路径（例如 /Applications/Trae CN.app）"
+                if not valid:
+                    self._json({"ok": False, "error": err_msg}, 400)
                     return
                 raw = p
             conn = store.connect()
@@ -1203,6 +1344,10 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_DELETE(self):
+        if not self._guard_request():
+            return
+        if not self._guard_api_token():
+            return
         parsed = urllib.parse.urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) == 3 and parts[:2] == ["api", "accounts"]:
@@ -1214,7 +1359,10 @@ class Handler(BaseHTTPRequestHandler):
                     report.sync_platform(conn, trae.PLATFORM)
             finally:
                 conn.close()
-            self._json({"ok": ok})
+            if not ok:
+                self._json({"ok": False, "error": "账号不存在或删除失败"}, 404)
+                return
+            self._json({"ok": True})
             return
         self._json({"error": "not found"}, 404)
 
@@ -1303,16 +1451,28 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
 
+class _LocalHTTPServer(ThreadingHTTPServer):
+    # Windows 上 SO_REUSEADDR 允许抢占已被监听的端口，不启用端口复用
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # 端口传 0 时由系统分配，记录实际监听端口供回调页面 URL 使用
+        self.server_port = self.server_address[1]
+
+
 def serve(port: int = 8765):
-    scheduler.start()
-    platform_refresh.start()
-    trae.cleanup_sessions()
-    sessions.start_sync_watcher()
-    try:
-        sessions.prune_session_backups()
-    except Exception:
-        pass
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    rotate_session_token()
+    if os.environ.get("TOKENDECK_NO_BACKGROUND") != "1":
+        scheduler.start()
+        platform_refresh.start()
+        trae.cleanup_sessions()
+        sessions.start_sync_watcher()
+        try:
+            sessions.prune_session_backups()
+        except Exception:
+            pass
+    httpd = _LocalHTTPServer(("127.0.0.1", port), Handler)
     print(f"TokenDeck 已启动：http://127.0.0.1:{port}")
     print("Ctrl+C 停止")
     _rt_log("后端服务已就绪，开始监听请求")

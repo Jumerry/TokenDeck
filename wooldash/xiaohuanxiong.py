@@ -27,7 +27,6 @@ import re
 import secrets
 import shutil
 import sqlite3
-import ssl
 import struct
 import subprocess
 import sys
@@ -40,6 +39,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+
+from . import sslctx
 
 PLATFORM = "xiaohuanxiong"
 ORIGIN = "https://xiaohuanxiong.com"
@@ -68,19 +69,12 @@ _LAST_REFRESH: dict[str, dict] = {}
 _CACHE: dict[str, tuple[float, list[dict]]] = {}
 _LOCAL_CACHE: dict[str, tuple] = {}
 _TTL = 20.0
-_SSL = None
+_ssl_ctx = sslctx.default_context
 _BROWSER_COOKIE_CACHE: tuple[float, list[dict]] | None = None
 _BROWSER_COOKIE_TTL = 5.0
 _BROWSER_KEY_PW: dict[str, str] = {}
 _BROWSER_KEY_RETRY: dict[str, float] = {}
 _BROWSER_LOCK = threading.Lock()
-
-
-def _ssl_ctx():
-    global _SSL
-    if _SSL is None:
-        _SSL = ssl.create_default_context()
-    return _SSL
 
 
 def local_auth_paths() -> list[str]:
@@ -327,34 +321,81 @@ def _read_auth_file_accounts(force: bool = False) -> list[dict]:
     return out
 
 
-def _chromium_cookie_dbs() -> list[tuple[str, str]]:
+def current_local_account(force: bool = False) -> dict | None:
+    """本机商汤小浣熊客户端当前使用的账号（最多返回一个）。
+
+    `local_auth_paths()` 可能同时存在新旧两份 `auth.json`（office-raccoon / box-agent）；
+    按文件修改时间取最新的一份（时间相同时优先 `local_auth_paths()` 中靠前的路径），
+    避免历史残留文件导致多个账号同时显示「当前使用」。
+    """
+    rows = [a for a in _read_auth_file_accounts(force=force)
+            if str(a.get("source") or "") == "local" and a.get("access_token")]
+    if not rows:
+        return None
+    order_paths = [_norm_path(p) for p in local_auth_paths()]
+
+    def _rank(item: tuple[int, dict]) -> tuple:
+        idx, a = item
+        try:
+            mt = os.path.getmtime(a.get("source_file") or "")
+        except OSError:
+            mt = 0.0
+        src = _norm_path(a.get("source_file") or "")
+        try:
+            order = order_paths.index(src)
+        except ValueError:
+            order = len(order_paths) + idx
+        return (mt, -order)
+
+    _, best = max(enumerate(rows), key=_rank)
+    return dict(best)
+
+
+def _norm_path(path: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.expanduser(str(path or ""))))
+
+
+def _chromium_cookie_dbs() -> list[tuple[str, str, str]]:
+    """返回 [(Cookies 数据库路径, 钥匙串服务名, Chromium 用户数据根目录)]（macOS / Windows）。"""
+    from . import ospaths
     home = os.path.expanduser("~")
-    support = os.path.join(home, "Library", "Application Support")
-    specs = [
-        ("Google/Chrome", "Chrome Safe Storage"),
-        ("Google/Chrome Beta", "Chrome Safe Storage"),
-        ("Chromium", "Chromium Safe Storage"),
-        ("Microsoft Edge", "Microsoft Edge Safe Storage"),
-        ("BraveSoftware/Brave-Browser", "Brave Safe Storage"),
-        ("Vivaldi", "Vivaldi Safe Storage"),
-        ("Arc/User Data", "Arc Safe Storage"),
-    ]
-    out: list[tuple[str, str]] = []
-    for rel, service in specs:
-        base = os.path.join(support, rel)
+    if os.name == "nt":
+        local = ospaths.local_app_data(home)
+        roots = [
+            (os.path.join(local, "Google", "Chrome", "User Data"), ""),
+            (os.path.join(local, "Google", "Chrome Beta", "User Data"), ""),
+            (os.path.join(local, "Chromium", "User Data"), ""),
+            (os.path.join(local, "Microsoft", "Edge", "User Data"), ""),
+            (os.path.join(local, "BraveSoftware", "Brave-Browser", "User Data"), ""),
+            (os.path.join(local, "Vivaldi", "User Data"), ""),
+        ]
+    else:
+        support = ospaths.app_support_base(home)
+        roots = [
+            (os.path.join(support, "Google", "Chrome"), "Chrome Safe Storage"),
+            (os.path.join(support, "Google", "Chrome Beta"), "Chrome Safe Storage"),
+            (os.path.join(support, "Chromium"), "Chromium Safe Storage"),
+            (os.path.join(support, "Microsoft Edge"), "Microsoft Edge Safe Storage"),
+            (os.path.join(support, "BraveSoftware", "Brave-Browser"), "Brave Safe Storage"),
+            (os.path.join(support, "Vivaldi"), "Vivaldi Safe Storage"),
+            (os.path.join(support, "Arc", "User Data"), "Arc Safe Storage"),
+        ]
+    out: list[tuple[str, str, str]] = []
+    for base, service in roots:
         if not os.path.isdir(base):
             continue
-        for prof in sorted(os.listdir(base)):
+        try:
+            profiles = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for prof in profiles:
             if not (prof == "Default" or prof.startswith("Profile ")):
                 continue
             pdir = os.path.join(base, prof)
             for cand in (os.path.join(pdir, "Network", "Cookies"), os.path.join(pdir, "Cookies")):
                 if os.path.isfile(cand):
-                    out.append((cand, service))
+                    out.append((cand, service, base))
                     break
-    if os.path.isdir(support):
-        for extra in ("Microsoft/Edge", "Firefox/Profiles"):
-            pass
     return out
 
 
@@ -380,9 +421,86 @@ def _browser_keychain_password(service: str) -> str:
         return ""
 
 
-def _decrypt_chromium_cookie(blob: bytes, host_key: str, service: str) -> str:
+def _strip_cookie_host_hash(plain: bytes, host_key: str) -> bytes:
+    """Chrome 130+ 会在明文前拼 32 字节 host_key 的 SHA-256，用于绑定域名。"""
+    try:
+        host_hash = hashlib.sha256(host_key.encode("utf-8")).digest()
+        if plain[:32] == host_hash:
+            return plain[32:]
+    except Exception:
+        pass
+    return plain
+
+
+def _dpapi_unprotect(blob: bytes) -> bytes | None:
+    """Windows DPAPI 解密（CryptUnprotectData）；非 Windows 或失败返回 None。"""
+    from . import winapi
+    return winapi.dpapi_unprotect(blob)
+
+
+def _windows_cookie_key(user_data_dir: str) -> bytes | None:
+    """读取 Chrome/Edge 的 Local State（os_crypt.encrypted_key → DPAPI）得到 Cookie 密钥。"""
+    if not user_data_dir:
+        return None
+    cache_key = f"win-key::{user_data_dir}"
+    with _BROWSER_LOCK:
+        cached = _BROWSER_KEY_PW.get(cache_key)
+    if cached:
+        try:
+            return base64.b64decode(cached)
+        except Exception:
+            return None
+    now = time.time()
+    if now - _BROWSER_KEY_RETRY.get(cache_key, 0) < 30:
+        return None
+    try:
+        with open(os.path.join(user_data_dir, "Local State"), "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        enc_key = str(((state.get("os_crypt") or {}).get("encrypted_key")) or "")
+        raw = base64.b64decode(enc_key)
+        if raw[:5] == b"DPAPI":
+            key = _dpapi_unprotect(raw[5:]) or b""
+            if len(key) == 32:
+                with _BROWSER_LOCK:
+                    _BROWSER_KEY_PW[cache_key] = base64.b64encode(key).decode("ascii")
+                return key
+    except Exception:
+        pass
+    _BROWSER_KEY_RETRY[cache_key] = now
+    return None
+
+
+def _decrypt_chromium_cookie_windows(blob: bytes, host_key: str, user_data_dir: str) -> str:
+    """Windows Chromium Cookie：v10/v11（AES-256-GCM + Local State 密钥）或旧版 DPAPI。"""
+    from . import aesgcm
+    if blob[:3] == b"v20":
+        return ""  # Chrome 127+ App-Bound Encryption，无法离线解密
+    payload = blob
+    if blob[:3] in (b"v10", b"v11"):
+        payload = blob[3:]
+        key = _windows_cookie_key(user_data_dir)
+        if key and len(payload) > 28:
+            try:
+                plain = aesgcm.decrypt(key, payload[:12], payload[12:])
+                return _strip_cookie_host_hash(plain, host_key).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+    plain = _dpapi_unprotect(payload)
+    if plain is None and payload is not blob:
+        plain = _dpapi_unprotect(blob)
+    if plain is None:
+        try:
+            return blob.decode("utf-8")
+        except Exception:
+            return ""
+    return _strip_cookie_host_hash(plain, host_key).decode("utf-8", errors="replace")
+
+
+def _decrypt_chromium_cookie(blob: bytes, host_key: str, service: str, user_data_dir: str = "") -> str:
     if not blob:
         return ""
+    if os.name == "nt":
+        return _decrypt_chromium_cookie_windows(blob, host_key, user_data_dir)
     if blob[:3] not in (b"v10", b"v11"):
         try:
             return blob.decode("utf-8")
@@ -408,13 +526,7 @@ def _decrypt_chromium_cookie(blob: bytes, host_key: str, service: str) -> str:
             if pad < 1 or pad > 16 or plain[-pad:] != bytes([pad]) * pad:
                 continue
             plain = plain[:-pad]
-            # Chrome 130+ 会在明文前拼 32 字节 host_key 的 SHA-256，用于绑定域名
-            try:
-                host_hash = hashlib.sha256(host_key.encode("utf-8")).digest()
-                if plain[:32] == host_hash:
-                    plain = plain[32:]
-            except Exception:
-                pass
+            plain = _strip_cookie_host_hash(plain, host_key)
             return plain.decode("utf-8", errors="replace")
         except Exception:
             continue
@@ -424,12 +536,13 @@ def _decrypt_chromium_cookie(blob: bytes, host_key: str, service: str) -> str:
 def _read_chromium_xhx_cookies() -> list[dict]:
     out: list[dict] = []
     now = time.time()
-    for db, service in _chromium_cookie_dbs():
+    for db, service, user_data_dir in _chromium_cookie_dbs():
         con = None
         tmpdir = ""
         try:
             try:
-                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+                from . import ospaths
+                con = ospaths.sqlite_connect_ro(db, timeout=2)
                 rows = con.execute(
                     "SELECT host_key, name, value, encrypted_value, expires_utc FROM cookies "
                     "WHERE host_key LIKE '%xiaohuanxiong%' AND (name = 'xhx_token' OR name LIKE '%raccoon_token') "
@@ -472,7 +585,7 @@ def _read_chromium_xhx_cookies() -> list[dict]:
                 continue
             tok = _clean_token(value) if value else ""
             if not tok:
-                tok = _clean_token(_decrypt_chromium_cookie(enc or b"", str(host_key or ""), service))
+                tok = _clean_token(_decrypt_chromium_cookie(enc or b"", str(host_key or ""), service, user_data_dir))
             if not tok:
                 continue
             acc = _account_from_payload({"xhx_token": tok, "source": "web"}, source="web")
@@ -488,12 +601,22 @@ def _read_firefox_xhx_cookies() -> list[dict]:
     out: list[dict] = []
     home = os.path.expanduser("~")
     now = time.time()
-    for db in sorted(glob.glob(os.path.join(home, "Library", "Application Support", "Firefox", "Profiles", "*", "cookies.sqlite"))):
+    from . import ospaths
+    if os.name == "nt":
+        patterns = [os.path.join(ospaths.app_support_base(home), "Mozilla", "Firefox", "Profiles", "*", "cookies.sqlite")]
+    elif sys.platform == "darwin":
+        patterns = [os.path.join(home, "Library", "Application Support", "Firefox", "Profiles", "*", "cookies.sqlite")]
+    else:
+        patterns = [os.path.join(home, ".mozilla", "firefox", "*", "cookies.sqlite")]
+    dbs: list[str] = []
+    for pat in patterns:
+        dbs.extend(sorted(glob.glob(pat)))
+    for db in dbs:
         con = None
         tmpdir = ""
         try:
             try:
-                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+                con = ospaths.sqlite_connect_ro(db, timeout=2)
                 rows = con.execute(
                     "SELECT host, name, value, expiry FROM moz_cookies "
                     "WHERE host LIKE '%xiaohuanxiong%' AND (name = 'xhx_token' OR name LIKE '%raccoon_token') "
@@ -609,6 +732,8 @@ def _safari_binary_cookies(path: str) -> list[tuple[str, str, str, float]]:
 
 
 def _read_safari_xhx_cookies() -> list[dict]:
+    if sys.platform != "darwin":
+        return []
     home = os.path.expanduser("~")
     paths = [
         os.path.join(home, "Library", "Cookies", "Cookies.binarycookies"),
@@ -678,6 +803,11 @@ def read_local_accounts(force: bool = False) -> list[dict]:
 def clear_cache() -> None:
     with _LOCK:
         _CACHE.pop(PLATFORM, None)
+    try:
+        from . import ro_common
+        ro_common.invalidate_ro_cache(PLATFORM)
+    except Exception:
+        pass
 
 
 def _imported(strict: bool = False) -> list[dict]:
@@ -1511,42 +1641,16 @@ def refresh_status(platform: str) -> dict:
 
 
 def persist_status(conn, items: dict, today: str | None = None) -> None:
-    from . import store
-    day = today or date.today().isoformat()
-    existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(PLATFORM) or [])}
-    now_ts = int(time.time())
-    for aid, st in (items or {}).items():
-        aid = str(aid or "")
-        if not aid or not isinstance(st, dict):
-            continue
-        own = store.ro_checkin_state(conn).get(f"{PLATFORM}::{aid}") or {}
-        same_day_success = own.get("date") == day and own.get("status") == "success"
-        if st.get("ok") and st.get("today_checked_in"):
-            if not same_day_success:
-                store.set_ro_checkin_state(conn, PLATFORM, aid, day, "already_checked",
-                                           st.get("today_credit"), "今日每日积分已领取")
-        elif st.get("ok") and (st.get("active") is False or st.get("manual_required") or st.get("status") == "inactive"):
-            if not same_day_success:
-                msg = str(st.get("message") or "")
-                if not msg:
-                    msg = MANUAL_CLAIM_MSG if st.get("manual_required") else "当前不可签到"
-                store.set_ro_checkin_state(conn, PLATFORM, aid, day, "inactive", None, msg)
-        elif st.get("ok"):
-            # 需手动领取/不可签到的 inactive 状态保留，避免自动调度反复请求
-            if own.get("date") == day and own.get("status") in ("invalid", "failed"):
-                store.clear_ro_checkin_state(conn, PLATFORM, aid)
-        oldq = dict((existing.get(aid) or {}).get("quota") or {})
-        if st.get("ok"):
-            if oldq.get("status") == "invalid":
-                oldq["status"] = "available" if oldq.get("remaining") is not None else "ok"
-                oldq.pop("error", None)
-                oldq["checked_at"] = now_ts
-                store.update_account_quota(conn, PLATFORM, aid, oldq)
-        elif st.get("auth"):
-            oldq["status"] = "invalid"
-            oldq["error"] = str(st.get("message") or "小浣熊登录已过期，请打开商汤小浣熊客户端重新登录")[:300]
-            oldq["checked_at"] = now_ts
-            store.update_account_quota(conn, PLATFORM, aid, oldq)
+    from . import ro_common
+    ro_common.write_status(conn, PLATFORM, items, today,
+                           already_msg="今日每日积分已领取",
+                           inactive_msg="当前不可签到",
+                           auth_default_msg="小浣熊登录已过期，请打开商汤小浣熊客户端重新登录",
+                           checked_by_status=False,
+                           inactive_uses_st_message=True,
+                           manual_required_inactive=True,
+                           manual_required_msg=MANUAL_CLAIM_MSG,
+                           clear_mode="xhx")
 
 
 # ---------- 额度 / 积分余额 ----------

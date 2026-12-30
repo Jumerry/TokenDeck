@@ -16,7 +16,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from . import store
+from . import sslctx, store
 from .version import GITHUB_REPO, __version__ as CURRENT_VERSION
 
 API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -31,6 +31,7 @@ _state = {
     "error": "", "started_at": 0.0, "finished_at": 0.0,
 }
 _download_thread: threading.Thread | None = None
+_ssl_ctx = sslctx.default_context
 
 
 def platform_info() -> tuple[str, str]:
@@ -72,7 +73,7 @@ def _json_get(url: str, timeout: int = 10) -> dict:
     headers = _headers("application/vnd.github+json")
     headers["X-GitHub-Api-Version"] = "2022-11-28"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
         return json.loads(r.read().decode("utf-8", errors="replace") or "{}")
 
 
@@ -126,7 +127,7 @@ def _fetch_atom(timeout: int = 10) -> tuple[dict | None, str]:
     url = f"https://github.com/{GITHUB_REPO}/releases.atom"
     try:
         req = urllib.request.Request(url, headers=_headers("application/atom+xml"))
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
             raw = r.read().decode("utf-8", errors="replace")
         rel = parse_release_atom(raw)
         if rel is None:
@@ -342,7 +343,7 @@ def _download_worker(asset: dict, dest: Path) -> None:
             "User-Agent": _UA,
             "Accept": "application/octet-stream",
         })
-        with urllib.request.urlopen(req, timeout=30) as r, open(part, "wb") as f:
+        with urllib.request.urlopen(req, timeout=30, context=_ssl_ctx()) as r, open(part, "wb") as f:
             total = int(r.headers.get("Content-Length") or total or 0)
             with _lock:
                 _state["total"] = total

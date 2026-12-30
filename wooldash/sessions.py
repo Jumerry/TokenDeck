@@ -12,20 +12,21 @@
 """
 from __future__ import annotations
 
-import glob
 import json
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
-import tempfile
+import sys
 import threading
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
+
+from .backup_retention import backup_base_dir, prune_session_backups
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 
@@ -50,14 +51,16 @@ def _codebuddy_config_dir(h: str) -> str:
 
 def _plat_cfg(plat: str) -> dict:
     """按平台返回本机路径配置（每次按当前 HOME / CODEBUDDY_CONFIG_DIR 计算，便于测试隔离）。"""
+    from . import ospaths
     h = _home()
+    support = ospaths.app_support_base(h)
     if plat == "workbuddy":
         return {
             "kind": "sqlite",
             "db": os.path.join(h, ".workbuddy", "workbuddy.db"),
             "table": "sessions",
             "root": os.path.join(h, ".workbuddy", "projects"),
-            "vscdb": os.path.join(h, "Library", "Application Support", "WorkBuddy", "codebuddy-sessions.vscdb"),
+            "vscdb": os.path.join(support, "WorkBuddy", "codebuddy-sessions.vscdb"),
             "uid_dirs": os.path.join(h, ".workbuddy"),
         }
     if plat == "workbuddy_ai":
@@ -66,7 +69,7 @@ def _plat_cfg(plat: str) -> dict:
             "db": os.path.join(h, ".workbuddy-ai", "workbuddy.db"),
             "table": "sessions",
             "root": os.path.join(h, ".workbuddy-ai", "projects"),
-            "vscdb": os.path.join(h, "Library", "Application Support", "WorkBuddy AI", "codebuddy-sessions.vscdb"),
+            "vscdb": os.path.join(support, "WorkBuddy AI", "codebuddy-sessions.vscdb"),
             "uid_dirs": os.path.join(h, ".workbuddy-ai"),
         }
     cb_dir = _codebuddy_config_dir(h)
@@ -77,7 +80,7 @@ def _plat_cfg(plat: str) -> dict:
             "db": catalog_db,
             "table": "conversations",
             "root": os.path.join(cb_dir, "projects"),
-            "vscdb": os.path.join(h, "Library", "Application Support", "CodeBuddy CN", "codebuddy-sessions.vscdb"),
+            "vscdb": os.path.join(support, "CodeBuddy CN", "codebuddy-sessions.vscdb"),
             "history": os.path.join(cb_dir, "history.jsonl"),
             "uid_dirs": None,
         }
@@ -86,7 +89,7 @@ def _plat_cfg(plat: str) -> dict:
         "db": catalog_db,
         "table": "conversations",
         "root": os.path.join(cb_dir, "projects"),
-        "vscdb": os.path.join(h, "Library", "Application Support", "CodeBuddy", "codebuddy-sessions.vscdb"),
+        "vscdb": os.path.join(support, "CodeBuddy", "codebuddy-sessions.vscdb"),
         "history": os.path.join(cb_dir, "history.jsonl"),
         "uid_dirs": None,
     }
@@ -112,7 +115,7 @@ def _prefix_at_byte_limit(value: str, limit: int) -> str:
 
 def _cwd_slug(cwd: str) -> str:
     """客户端 projects 下的目录名：标准路径直接替换分隔符；超过 255 字节时截断并追加 hash 后缀。"""
-    base = _workspace_base(str(cwd or "").rstrip("/"))
+    base = _workspace_base(str(cwd or "").rstrip("/\\"))
     raw = base.encode("utf-8")
     if len(raw) <= 255:
         return base
@@ -211,46 +214,73 @@ def _configured_app_path(plat: str) -> str:
 
 
 def _client_process_markers(plat: str) -> tuple[str, ...]:
-    markers: set[str] = {
-        "workbuddy": {"/applications/workbuddy.app/"},
-        "workbuddy_ai": {"/applications/workbuddy ai.app/", "/applications/workbuddy.app/"},
-        "codebuddy_cn": {
-            "/applications/workbuddy code cn.app/",
-            "/applications/workbuddy code.app/",
-            "/applications/codebuddy cn.app/",
-            "/applications/workbuddy code cn.app/",
-            "/application support/codebuddy cn",
-        },
-        "codebuddy": {
-            "/applications/codebuddy.app/",
-            "/applications/workbuddy code.app/",
-            "/application support/codebuddy/",
-        },
-    }.get(plat, set())
+    names: set[str] = {
+        "workbuddy": ("workbuddy",),
+        "workbuddy_ai": ("workbuddy ai", "workbuddy"),
+        "codebuddy_cn": ("workbuddy code cn", "workbuddy code", "codebuddy cn", "codebuddy"),
+        "codebuddy": ("codebuddy", "workbuddy code"),
+    }.get(plat, ())
     try:
         from . import apps
         for name in apps.PLATFORM_APPS.get(plat, ([], ""))[0]:
-            markers.add(f"/applications/{name.lower()}/")
+            base = name[:-4] if name.lower().endswith(".app") else name
+            names.add(base.lower())
     except Exception:
         pass
     custom = _configured_app_path(plat)
+    if os.name == "nt":
+        markers = {f"{n}.exe" for n in names if n}
+        if custom:
+            base = os.path.basename(custom).lower()
+            markers.add(base if base.endswith(".exe") else f"{base}.exe")
+            markers.add(os.path.normcase(custom).lower())
+        return tuple(sorted(markers))
+    markers = {f"/applications/{n}.app/" for n in names if n}
+    markers.update({
+        "codebuddy_cn": {"/application support/codebuddy cn"},
+        "codebuddy": {"/application support/codebuddy/"},
+    }.get(plat, set()))
     if custom:
-        variants = {custom.lower().rstrip("/") + "/"}
+        variants = {custom.lower().rstrip("/\\") + "/"}
         try:
-            variants.add(os.path.realpath(custom).lower().rstrip("/") + "/")
+            variants.add(os.path.realpath(custom).lower().rstrip("/\\") + "/")
         except Exception:
             pass
         markers.update(v for v in variants if v not in ("/", ""))
     return tuple(sorted(markers))
 
 
+def _process_command_lines() -> str:
+    """返回当前进程命令行文本（macOS/Linux 用 ps，Windows 用 PowerShell / tasklist）。"""
+    if os.name == "nt":
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        commands = (
+            ["tasklist", "/FO", "CSV", "/NH"],
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine"],
+            ["wmic", "process", "get", "CommandLine"],
+        )
+        for cmd in commands:
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, creationflags=no_window)
+                out = (r.stdout or "").strip()
+                if out:
+                    return out.lower()
+            except Exception:
+                continue
+        return ""
+    try:
+        r = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, timeout=3)
+        return (r.stdout or "").lower()
+    except Exception:
+        return ""
+
+
 def _client_running(plat: str) -> bool:
     if os.environ.get("WOOL_ALLOW_REBIND_WHILE_RUNNING") == "1":
         return False
-    try:
-        r = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, timeout=3)
-        low = (r.stdout or "").lower()
-    except Exception:
+    low = _process_command_lines()
+    if not low:
         return False
     return any(m in low for m in _client_process_markers(plat))
 
@@ -448,7 +478,7 @@ def _codebuddy_keep_filter(plat: str):
     """计算共享 CodeBuddy Catalog 的 UID 归属过滤；异常时安全降级为只匹配当前 UID/不展示。"""
     try:
         from . import wb
-        from .wb_session_sync import codebuddy_catalog_owner, current_account_uid
+        from .wb_session_sync import codebuddy_catalog_owner
         cn_uids = {str(a.get("uid") or "") for a in wb.read_accounts("codebuddy_cn") if a.get("uid")}
         intl_uids = {str(a.get("uid") or "") for a in wb.read_accounts("codebuddy") if a.get("uid")}
         cur_cn = current_account_uid("codebuddy_cn")
@@ -471,8 +501,8 @@ def _codebuddy_keep_filter(plat: str):
     except Exception:
         pass
     try:
-        from .wb_session_sync import current_account_uid
-        cur = current_account_uid(plat)
+        from .wb_session_sync import current_account_uid as _cur_uid
+        cur = _cur_uid(plat)
         if cur:
             return lambda uid, _cur=cur: uid == _cur
     except Exception:
@@ -639,9 +669,8 @@ def _read_vscdb_sessions(cfg: dict) -> list[dict]:
 
 
 # ================= WorkBuddy 会话同步（切换账号时保持会话可见） =================
-# 实现见 wooldash/wb_session_sync.py：对齐 Cockpit Tools v1.6.5 的 WorkBuddy
+# 实现见 wooldash/wb_session_sync.py：对齐 Cockpit Tools 的 WorkBuddy
 # 正文/数据库/旧版 vscdb/置顶项同步，默认开启，关闭后不自动同步。
-from .backup_retention import prune_session_backups
 from .wb_session_sync import (
     SYNC_META_KEY,
     SYNC_PLATFORMS,
@@ -655,6 +684,21 @@ from .wb_session_sync import (
     set_sync_config,
     start_sync_watcher,
 )
+
+# 兼容旧调用方：这些符号从 sessions 模块继续导出（实际实现在 wb_session_sync）
+__all__ = [
+    "SYNC_META_KEY",
+    "SYNC_PLATFORMS",
+    "current_account_uid",
+    "current_workbuddy_uid",
+    "sync_workbuddy_sessions",
+    "sync_all_sessions",
+    "maybe_sync_workbuddy_sessions",
+    "get_sync_config",
+    "set_sync_config",
+    "start_sync_watcher",
+    "prune_session_backups",
+]
 
 
 def _is_blank_session(r: dict, f: dict) -> bool:
@@ -790,7 +834,7 @@ def list_sessions() -> dict:
                 "id": sid,
                 "title": r.get("title") or "",
                 "cwd": cwd,
-                "workspace_name": os.path.basename(cwd.rstrip("/")) if cwd else "未知目录",
+                "workspace_name": os.path.basename(cwd.rstrip("/\\")) if cwd else "未知目录",
                 "user_id": r.get("user_id") or "",
                 "user_name": disp_user,
                 "user": disp_user or (str(r.get("user_id") or "")[:8] or "未知用户"),
@@ -864,21 +908,38 @@ def open_session_target(plat: str, sid: str, what: str = "dir") -> dict:
         p = it.get("file_path") or ""
         if not p or not os.path.isfile(p):
             return {"ok": False, "error": "未找到该会话的消息文件（可能为旧版会话，仅保存在客户端索引中）"}
-        args = ["open", "-R", p]
     else:
         p = it.get("cwd") or ""
         if not p or not os.path.isdir(p):
             return {"ok": False, "error": f"工作目录不存在：{p or '—'}"}
-        args = ["open", p]
+    if os.name == "nt":
+        if what == "file":
+            args = ["explorer", f"/select,{p}"]
+        else:
+            try:
+                os.startfile(p)  # type: ignore[attr-defined]
+                return {"ok": True, "path": p, "what": what}
+            except OSError:
+                args = ["explorer", p]
+        popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    elif sys.platform == "darwin":
+        args = ["open", "-R", p] if what == "file" else ["open", p]
+        popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "start_new_session": True}
+    else:
+        target = os.path.dirname(p) if what == "file" else p
+        args = ["xdg-open", target]
+        popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "start_new_session": True}
     try:
-        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.Popen(args, **popen_kwargs)
         return {"ok": True, "path": p, "what": what}
     except Exception as exc:
         return {"ok": False, "error": f"打开失败：{exc}"}
 
 
 def pick_folder(prompt: str = "选择新的工作区目录", default_dir: str = "") -> dict:
-    """弹出 macOS 原生目录选择框，返回 POSIX 路径。"""
+    """弹出系统目录选择框（macOS 用 osascript，Windows 用 PowerShell FolderBrowserDialog）。"""
+    if os.name == "nt":
+        return _pick_folder_windows(prompt, default_dir)
     if not shutil.which("osascript"):
         return {"ok": False, "error": "当前系统不支持目录选择框"}
     def esc_as(s: str) -> str:
@@ -906,17 +967,38 @@ def pick_folder(prompt: str = "选择新的工作区目录", default_dir: str = 
     return {"ok": True, "path": path}
 
 
+def _pick_folder_windows(prompt: str, default_dir: str) -> dict:
+    """Windows 目录选择框：PowerShell + FolderBrowserDialog（临时文件传 UTF-8 路径，不依赖 tkinter）。"""
+    def ps_quote(s: str) -> str:
+        return "'" + str(s or "").replace("'", "''") + "'"
+    initial = default_dir if default_dir and os.path.isdir(default_dir) else ""
+    body = (
+        "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        f"$f.Description = {ps_quote(prompt)}; "
+        f"$f.SelectedPath = {ps_quote(initial)}; "
+        "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {"
+        " [System.IO.File]::WriteAllText($outFile, $f.SelectedPath, (New-Object System.Text.UTF8Encoding($false))) }"
+    )
+    from . import winapi
+    try:
+        path = winapi.powershell_pick(body, timeout=300)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "cancelled": True}
+    except Exception as exc:
+        return {"ok": False, "error": f"打开目录选择框失败：{exc}"}
+    if not path:
+        return {"ok": False, "cancelled": True}
+    if not os.path.isdir(path):
+        return {"ok": False, "error": "选择的目录不存在"}
+    return {"ok": True, "path": os.path.normpath(path)}
+
+
 def _backup_file(path: str, plat: str) -> str:
     """备份一个文件到 data/session_backups；SQLite 使用在线 Backup 生成 WAL 一致快照。"""
     if not path or not os.path.isfile(path):
         return ""
     _reject_symlink(path, "待备份文件")
-    try:
-        from . import store
-        data_dir = store.DATA_DIR
-    except Exception:
-        data_dir = os.path.join(PROJECT_ROOT, "data")
-    base = os.environ.get("WOOL_SESSION_BACKUP_DIR") or os.path.join(data_dir, "session_backups")
+    base = backup_base_dir()
     os.makedirs(base, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     dst = os.path.join(base, f"{plat}-{os.path.basename(path)}-{ts}.bak")
@@ -940,8 +1022,8 @@ def _replace_cwd_in_jsonl(path: str, old: str, new: str, rb: "_FileRollback | No
     """只替换 JSONL 行里 cwd 字段的取值，避免误改对话正文。"""
     if not os.path.isfile(path) or os.path.islink(path):
         return False
-    old_raw = old.rstrip("/")
-    variants = {old_raw, old, old_raw + "/"}
+    old_raw = old.rstrip("/\\")
+    variants = {old_raw, old, old_raw + "/", old_raw + "\\"}
     pats = []
     for v in variants:
         for enc in (json.dumps(v, ensure_ascii=False)[1:-1], json.dumps(v, ensure_ascii=True)[1:-1]):
@@ -983,7 +1065,7 @@ def _resolve_source_project_dir(root: str, cwd: str) -> str:
     p = os.path.join(root, slug)
     if p and os.path.isdir(p) and not os.path.islink(p):
         return p
-    base = _workspace_base(str(cwd or "").rstrip("/"))
+    base = _workspace_base(str(cwd or "").rstrip("/\\"))
     if len(base.encode("utf-8")) > 255:
         prefix = _prefix_at_byte_limit(base, 180)
         try:
@@ -1057,20 +1139,25 @@ def _update_json_file(p: str, old: str, new: str, rb: "_FileRollback | None" = N
         if os.path.getsize(p) > 2_000_000:
             return 0
         raw = Path(p).read_text(encoding="utf-8")
-        if old not in raw and json.dumps(old, ensure_ascii=True)[1:-1] not in raw:
+        if os.name != "nt" and (old not in raw and old.replace("\\", "/") not in raw
+                                 and json.dumps(old, ensure_ascii=True)[1:-1] not in raw):
             return 0
         data = json.loads(raw)
     except Exception:
         return 0
-    old_cmp = old.rstrip("/") or old
-    new_cmp = new.rstrip("/") or new
+    old_cmp = old.rstrip("/\\") or old
+    new_cmp = new.rstrip("/\\") or new
+    old_norm = old_cmp.replace("\\", "/")
+    old_key = old_norm.lower() if os.name == "nt" else old_norm
 
     def map_path(v):
         if not isinstance(v, str):
             return v
-        if v == old or v.rstrip("/") == old_cmp:
+        v_norm = v.rstrip("/\\").replace("\\", "/")
+        v_key = v_norm.lower() if os.name == "nt" else v_norm
+        if v_key == old_key:
             return new
-        if v.startswith(old_cmp + "/"):
+        if v_key.startswith(old_key + "/"):
             return new_cmp + v[len(old_cmp):]
         return v
 
@@ -1330,6 +1417,25 @@ def _move_session_files_by_ids(root: str, old: str, new: str, sids: set[str],
     return moved, updated
 
 
+def _bump_catalog_head_revision(con) -> None:
+    """更新共享 Catalog 的 head_revision，促使已打开的客户端重新加载整个目录。"""
+    mcols = {r[1] for r in con.execute("PRAGMA table_info(catalog_metadata)")}
+    if not {"singleton", "head_revision"}.issubset(mcols):
+        return
+    ccols = {r[1] for r in con.execute("PRAGMA table_info(conversations)")}
+    if "revision" in ccols:
+        con.execute(
+            "UPDATE catalog_metadata SET head_revision = "
+            "MAX(head_revision + 2, COALESCE((SELECT MAX(revision) FROM conversations), 0) + 1) "
+            "WHERE singleton = 1"
+        )
+    else:
+        con.execute(
+            "UPDATE catalog_metadata SET head_revision = COALESCE(head_revision, 0) + 2 "
+            "WHERE singleton = 1"
+        )
+
+
 def _rebind_codebuddy(cfg: dict, old: str, new: str, sids: set[str] | None = None,
                       update_history: bool = True, ensure_idle=None) -> dict:
     db = cfg["db"]
@@ -1423,7 +1529,7 @@ def _rebind_codebuddy(cfg: dict, old: str, new: str, sids: set[str] | None = Non
                 vals.append(uri)
             if "workspace_display_name" in cols:
                 sets.append("workspace_display_name=?")
-                vals.append(os.path.basename(new.rstrip("/")) or new)
+                vals.append(os.path.basename(new.rstrip("/\\")) or new)
             if sets:
                 ph = ",".join("?" * len(ids))
                 cur = con.execute(
@@ -1434,19 +1540,7 @@ def _rebind_codebuddy(cfg: dict, old: str, new: str, sids: set[str] | None = Non
                 if changed != len(ids):
                     raise RuntimeError(f"会话索引在重绑过程中发生变化（预期 {len(ids)} 行，实际 {changed} 行），已回滚")
             if "catalog_metadata" in tabs:
-                mcols = {r[1] for r in con.execute("PRAGMA table_info(catalog_metadata)")}
-                if {"singleton", "head_revision"}.issubset(mcols):
-                    if "revision" in cols:
-                        con.execute(
-                            "UPDATE catalog_metadata SET head_revision = "
-                            "MAX(head_revision + 2, COALESCE((SELECT MAX(revision) FROM conversations), 0) + 1) "
-                            "WHERE singleton = 1"
-                        )
-                    else:
-                        con.execute(
-                            "UPDATE catalog_metadata SET head_revision = COALESCE(head_revision, 0) + 2 "
-                            "WHERE singleton = 1"
-                        )
+                _bump_catalog_head_revision(con)
             if ensure_idle is not None:
                 ensure_idle()
             con.commit()
@@ -1521,7 +1615,7 @@ def rebind_workspace(plat: str, old_dir: str, new_dir: str) -> dict:
             targets = [
                 it for it in all_items
                 if it["platform"] == plat
-                and os.path.normpath(it.get("cwd") or "") == old
+                and _same_dir(it.get("cwd") or "", old)
                 and str(it.get("transport") or "").lower() != "cloud"
                 and not it.get("legacy")
             ]
@@ -1548,7 +1642,7 @@ def rebind_workspace(plat: str, old_dir: str, new_dir: str) -> dict:
                     sids = {it["id"] for it in targets if _safe_session_id(it["id"])}
                     other_shared = any(
                         it["platform"] != plat
-                        and _norm_dir(it.get("cwd") or "") == old
+                        and _same_dir(it.get("cwd") or "", old)
                         and str(it.get("transport") or "").lower() != "cloud"
                         for it in all_items
                     )
@@ -1592,16 +1686,19 @@ def _norm_dir(p: str) -> str:
     try:
         return os.path.normpath(os.path.expanduser(p))
     except Exception:
-        return p.rstrip("/")
+        return p.rstrip("/\\")
+
+
+def _same_dir(a: str, b: str) -> bool:
+    """跨平台路径相等判断（Windows 忽略大小写与正/反斜杠）。"""
+    da, db = _norm_dir(a), _norm_dir(b)
+    if not da or not db:
+        return False
+    return os.path.normcase(da) == os.path.normcase(db)
 
 
 def _delete_backup_base() -> str:
-    try:
-        from . import store
-        data_dir = store.DATA_DIR
-    except Exception:
-        data_dir = os.path.join(PROJECT_ROOT, "data")
-    base = os.environ.get("WOOL_SESSION_BACKUP_DIR") or os.path.join(data_dir, "session_backups")
+    base = backup_base_dir()
     os.makedirs(base, exist_ok=True)
     return base
 
@@ -1639,20 +1736,7 @@ def _delete_rows_in_conn(con: sqlite3.Connection, table: str, sids: set[str]) ->
     # CodeBuddy Catalog 删除后 bump head_revision，促使打开的客户端重新加载整个目录
     if table == "conversations" and "catalog_metadata" in tabs:
         try:
-            mcols = {r[1] for r in con.execute("PRAGMA table_info(catalog_metadata)")}
-            if {"singleton", "head_revision"}.issubset(mcols):
-                ccols = {r[1] for r in con.execute("PRAGMA table_info(conversations)")}
-                if "revision" in ccols:
-                    con.execute(
-                        "UPDATE catalog_metadata SET head_revision = "
-                        "MAX(head_revision + 2, COALESCE((SELECT MAX(revision) FROM conversations), 0) + 1) "
-                        "WHERE singleton = 1"
-                    )
-                else:
-                    con.execute(
-                        "UPDATE catalog_metadata SET head_revision = COALESCE(head_revision, 0) + 2 "
-                        "WHERE singleton = 1"
-                    )
+            _bump_catalog_head_revision(con)
         except Exception:
             pass
     return deleted, matched
@@ -1923,7 +2007,7 @@ def _delete_workspace_sessions_locked(plat: str, cwd: str) -> dict:
     targets = [
         it for it in all_items
         if it["platform"] == plat
-        and _norm_dir(it.get("cwd") or "") == target_dir
+        and _same_dir(it.get("cwd") or "", target_dir)
         and str(it.get("transport") or "").lower() != "cloud"
         and not it.get("legacy")
     ]
@@ -1934,7 +2018,7 @@ def _delete_workspace_sessions_locked(plat: str, cwd: str) -> dict:
         return {"ok": False, "error": "未找到可删除的会话记录"}
     res = _delete_sessions_impl(plat, sids)
     if res.get("ok"):
-        res.update({"cwd": cwd or "", "workspace_name": os.path.basename(target_dir.rstrip("/")) if target_dir else "未知目录",
+        res.update({"cwd": cwd or "", "workspace_name": os.path.basename(target_dir.rstrip("/\\")) if target_dir else "未知目录",
                     "targets": len(sids), "remaining": max(0, len(sids) - int(res.get("deleted") or 0))})
     return res
 

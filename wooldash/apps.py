@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import glob
 import os
 import shutil
 import subprocess
@@ -39,7 +40,9 @@ _TTL = 30.0
 
 
 def _find_app(names: list[str]) -> str | None:
-    """按名称在 Applications 目录里找 .app；找不到再用 Spotlight 索引兜底。"""
+    """按名称查找本机应用（macOS .app / Windows .exe 或开始菜单 .lnk）。"""
+    if os.name == "nt":
+        return _find_app_windows(names)
     for name in names:
         for root in _APP_ROOTS:
             p = os.path.join(root, name)
@@ -55,6 +58,73 @@ def _find_app(names: list[str]) -> str | None:
                 line = line.strip()
                 if line.endswith("/" + name) and os.path.isdir(line):
                     return line
+    return None
+
+
+def _windows_app_roots() -> list[str]:
+    home = os.path.expanduser("~")
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    roots = [
+        os.path.join(local, "Programs"),
+        os.environ.get("ProgramFiles") or r"C:\Program Files",
+        os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)",
+    ]
+    return [r for r in roots if r and os.path.isdir(r)]
+
+
+_WIN_INDEX: dict[str, tuple[float, dict[str, str]]] = {}
+_WIN_INDEX_TTL = 60.0
+
+
+def _win_app_index() -> dict[str, str]:
+    """扫一次 Windows 开始菜单 .lnk 与安装目录 .exe，缓存 60 秒（避免 all_apps 反复扫盘）。"""
+    now = time.time()
+    hit = _WIN_INDEX.get("index")
+    if hit and now - hit[0] < _WIN_INDEX_TTL:
+        return hit[1]
+    idx: dict[str, str] = {}
+    home = os.path.expanduser("~")
+    roaming = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+    programdata = os.environ.get("ProgramData") or r"C:\ProgramData"
+    for d in (
+        os.path.join(roaming, "Microsoft", "Windows", "Start Menu", "Programs"),
+        os.path.join(programdata, "Microsoft", "Windows", "Start Menu", "Programs"),
+    ):
+        if not os.path.isdir(d):
+            continue
+        try:
+            for dirpath, _dirs, files in os.walk(d):
+                for fn in files:
+                    low = fn.lower()
+                    if low.endswith(".lnk") and low not in idx:
+                        idx[low] = os.path.join(dirpath, fn)
+        except OSError:
+            continue
+    for root in _windows_app_roots():
+        for pat in (os.path.join(root, "*", "*.exe"), os.path.join(root, "*", "*", "*.exe")):
+            try:
+                for p in sorted(glob.glob(pat)):
+                    low = os.path.basename(p).lower()
+                    if low not in idx:
+                        idx[low] = p
+            except OSError:
+                continue
+    _WIN_INDEX["index"] = (now, idx)
+    return idx
+
+
+def _find_app_windows(names: list[str]) -> str | None:
+    """Windows 应用定位：优先开始菜单快捷方式（.lnk），其次常见安装目录下的 .exe。"""
+    idx = _win_app_index()
+    bases: list[str] = []
+    for name in names:
+        base = name[:-4] if name.lower().endswith(".app") else name
+        if base and base not in bases:
+            bases.append(base)
+    for b in bases:
+        hit = idx.get(b.lower() + ".lnk") or idx.get(b.lower() + ".exe")
+        if hit:
+            return hit
     return None
 
 
@@ -74,10 +144,22 @@ def detect_app(platform: str, force: bool = False) -> str | None:
 def _usable_override(path: str | None) -> str | None:
     if not path:
         return None
-    p = os.path.expanduser(str(path).strip())
+    p = os.path.expanduser(str(path).strip().strip('"'))
+    if os.name == "nt":
+        if p.lower().endswith((".exe", ".lnk", ".bat", ".cmd")) and os.path.isfile(p):
+            return p
+        return None
     if p.endswith(".app") and os.path.isdir(p):
         return p
     return None
+
+
+def current_os() -> str:
+    if os.name == "nt":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
 
 
 def app_info(platform: str, override: str | None = None, force: bool = False) -> dict:
@@ -87,7 +169,7 @@ def app_info(platform: str, override: str | None = None, force: bool = False) ->
     custom = _usable_override(override)
     app = custom or auto
     return {
-        "platform": platform, "app": app,
+        "platform": platform, "os": current_os(), "app": app,
         "app_name": os.path.splitext(os.path.basename(app))[0] if app else None,
         "auto_app": auto, "auto_app_name": os.path.splitext(os.path.basename(auto))[0] if auto else None,
         "custom": bool(custom),
@@ -97,10 +179,36 @@ def app_info(platform: str, override: str | None = None, force: bool = False) ->
     }
 
 
+def _pick_app_windows(prompt: str) -> dict:
+    """Windows 应用选择框：PowerShell + OpenFileDialog（临时文件传 UTF-8 路径，不依赖 tkinter）。"""
+    def ps_quote(s: str) -> str:
+        return "'" + str(s or "").replace("'", "''") + "'"
+    body = (
+        "$f = New-Object System.Windows.Forms.OpenFileDialog; "
+        f"$f.Title = {ps_quote(prompt)}; "
+        "$f.Filter = '应用程序 (*.exe;*.lnk)|*.exe;*.lnk'; "
+        "$f.CheckFileExists = $true; "
+        "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {"
+        " [System.IO.File]::WriteAllText($outFile, $f.FileName, (New-Object System.Text.UTF8Encoding($false))) }"
+    )
+    from . import winapi
+    try:
+        path = winapi.powershell_pick(body, timeout=300)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "cancelled": True}
+    except Exception as exc:
+        return {"ok": False, "error": f"打开应用选择框失败：{exc}"}
+    if not path:
+        return {"ok": False, "cancelled": True}
+    if not os.path.isfile(path):
+        return {"ok": False, "error": "选择的应用不存在"}
+    return {"ok": True, "path": os.path.normpath(path)}
+
+
 def pick_app(prompt: str = "选择要关联的应用") -> dict:
-    """弹出 macOS 原生应用选择框（osascript），返回用户选中的 .app 路径。"""
+    """弹出系统应用选择框：macOS 用 osascript（.app），Windows 用 PowerShell OpenFileDialog（.exe/.lnk）。"""
     if os.name == "nt":
-        return {"ok": False, "error": "Windows 版暂不支持手动选择本机应用，可直接打开官网访问"}
+        return _pick_app_windows(prompt)
     if not shutil.which("osascript"):
         return {"ok": False, "error": "当前系统不支持应用选择框"}
     script = f'POSIX path of (choose application with prompt "{prompt}")'
@@ -168,8 +276,7 @@ def open_cockpit() -> dict:
     app = detect_cockpit()
     if app:
         try:
-            subprocess.Popen(["open", "-a", app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+            _open_external(app, as_app=True)
             return {"ok": True, "via": "app", "app": app, "name": os.path.splitext(os.path.basename(app))[0]}
         except Exception as exc:
             return {"ok": False, "error": f"启动 {app} 失败：{exc}"}

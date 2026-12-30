@@ -5,7 +5,7 @@ import threading
 import time
 from datetime import date, datetime
 
-from . import accounts, huaweiyundao, mm, store, trae, wb, xiaohuanxiong
+from . import accounts, huaweiyundao, mm, ro_common, store, trae, wb, xiaohuanxiong
 
 ADAPTERS = {trae.PLATFORM: trae}
 RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)
@@ -37,21 +37,18 @@ def _ro_key(platform: str, account_id: str) -> str:
 
 
 def _ro_uid_map() -> dict[tuple[str, str], str]:
-    out: dict[tuple[str, str], str] = {}
     try:
-        for plat in wb.SUPPORTED:
-            try:
-                rows = wb.read_accounts(plat)
-            except Exception:
-                continue
-            for a in rows:
-                aid = str(a.get("id") or "")
-                uid = str(a.get("uid") or "")
-                if aid and uid:
-                    out[(plat, aid)] = uid
+        return wb.uid_map()
     except Exception:
-        pass
-    return out
+        return {}
+
+
+def invalidate_ro_cache(platform: str | None = None) -> None:
+    """账号导入 / 重新授权 / 缓存清理后失效只读账号列表缓存。"""
+    if platform:
+        _RO_ACC_CACHE.pop(platform, None)
+    else:
+        _RO_ACC_CACHE.clear()
 
 
 def _ro_family_done_uids(conn, uid_map: dict[tuple[str, str], str] | None = None) -> set[str]:
@@ -105,16 +102,7 @@ def _ro_accounts(platform: str, force: bool = False) -> list[dict]:
         cached = hit[1]
     else:
         try:
-            if platform == mm.PLATFORM:
-                cached = mm.read_accounts(force=True)
-            elif platform == huaweiyundao.PLATFORM:
-                cached = huaweiyundao.read_accounts(force=True)
-            elif platform == xiaohuanxiong.PLATFORM:
-                cached = xiaohuanxiong.read_accounts(force=True)
-            elif platform in wb.SUPPORTED:
-                cached = wb.read_accounts(platform, force=True)
-            else:
-                cached = []
+            cached = ro_common.read_accounts(platform, force=True)
         except Exception:
             cached = []
         _RO_ACC_CACHE[platform] = (now, cached)
@@ -134,39 +122,17 @@ def _ro_accounts(platform: str, force: bool = False) -> list[dict]:
 
 def _ro_checkin_account(platform: str, acc: dict) -> dict:
     try:
-        if platform == mm.PLATFORM:
-            return mm.checkin_account(platform, acc)
-        if platform == huaweiyundao.PLATFORM:
-            return huaweiyundao.checkin_account(platform, acc)
-        if platform == xiaohuanxiong.PLATFORM:
-            return xiaohuanxiong.checkin_account(platform, acc)
-        return wb.checkin_account(platform, acc)
+        return ro_common.checkin_account(platform, acc)
     except Exception as exc:
         return {"ok": False, "status": "failed", "message": f"执行异常：{exc}"}
 
 
 def _refresh_ro_quota(conn, platform: str, account_id: str) -> None:
-    """WorkBuddy / MiniMax 签到成功后同步刷新该账号额度缓存，与 TRAE 行为保持一致。"""
+    """只读平台签到成功后同步刷新该账号额度缓存，与 TRAE 行为保持一致。"""
     try:
         from . import cockpit
-        if platform == mm.PLATFORM:
-            acc = mm.find_account(account_id, force=True)
-            if not acc:
-                return
-            sq = cockpit.summarize_quota(platform, mm.quota(acc))
-        elif platform == huaweiyundao.PLATFORM:
-            acc = huaweiyundao.find_account(account_id, force=True)
-            if not acc:
-                return
-            sq = cockpit.summarize_quota(platform, huaweiyundao.quota(acc))
-        elif platform == xiaohuanxiong.PLATFORM:
-            acc = xiaohuanxiong.find_account(account_id, force=True)
-            if not acc:
-                return
-            sq = cockpit.summarize_quota(platform, xiaohuanxiong.quota(acc))
-        else:
-            sq = cockpit.wb_resource_quota(platform, account_id)
-        if isinstance(sq, dict) and not sq.get("error") and sq.get("status") not in ("error", "failed", "invalid"):
+        sq = ro_common.quota_summary(platform, account_id)
+        if isinstance(sq, dict) and cockpit.quota_status_kind(sq) == "ok":
             store.update_account_quota(conn, platform, account_id, sq)
     except Exception:
         pass
@@ -199,14 +165,7 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
                                    final_status, None, res.get("message") or "")
         store.log_checkin(conn, platform, account_id, name or account_id,
                           final_status, res.get("message") or "", None, action=action)
-    if platform == mm.PLATFORM:
-        mm.persist_status(conn, {account_id: res}, today)
-    elif platform == huaweiyundao.PLATFORM:
-        huaweiyundao.persist_status(conn, {account_id: res}, today)
-    elif platform == xiaohuanxiong.PLATFORM:
-        xiaohuanxiong.persist_status(conn, {account_id: res}, today)
-    elif platform in wb.SUPPORTED:
-        wb.persist_status(conn, platform, {account_id: res}, today)
+    ro_common.persist_status(conn, platform, {account_id: res}, today)
     if refresh_quota and res.get("ok") and status in ("success", "already_checked"):
         _refresh_ro_quota(conn, platform, account_id)
 
@@ -245,14 +204,7 @@ def run_ro_checkin(conn, platform: str, account_id: str, action: str = "manual")
     """对 WorkBuddy 四端 / MiniMax Code 的单个账号执行签到，并写入统一状态与日志。"""
     acc = None
     try:
-        if platform == mm.PLATFORM:
-            acc = mm.find_account(account_id, force=True)
-        elif platform == huaweiyundao.PLATFORM:
-            acc = huaweiyundao.find_account(account_id, force=True)
-        elif platform == xiaohuanxiong.PLATFORM:
-            acc = xiaohuanxiong.find_account(account_id, force=True)
-        elif platform in wb.SUPPORTED:
-            acc = wb.find_account(platform, account_id, force=True)
+        acc = ro_common.find_account(platform, account_id, force=True)
     except Exception:
         acc = None
     if not acc:
@@ -266,6 +218,11 @@ def run_ro_checkin(conn, platform: str, account_id: str, action: str = "manual")
             msg = "未找到该账号的登录凭据，请重新登录对应客户端"
         return {"ok": False, "status": "failed", "auth": True, "error": msg, "message": msg}
     name = acc.get("name") or account_id
+    if platform in wb.SUPPORTED:
+        uid = str(acc.get("uid") or "")
+        if uid and uid in _ro_family_done_uids(conn):
+            return {"ok": True, "skipped": True, "status": "already_checked",
+                    "message": "今日已签到，跳过", "account_id": account_id, "name": name}
     done = _ro_done_status(conn, platform, account_id)
     if done:
         norm = "already_checked" if done == "success" else done

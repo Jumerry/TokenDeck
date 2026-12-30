@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from datetime import date, datetime, timedelta
 
@@ -35,9 +36,65 @@ PLATFORM_SCOPE = {
 # 合并成一个包，并用最早到期时间代表全部剩余，导致到期日/当日过期失真）。
 WB_RESOURCE_PLATFORMS = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy")
 
+QUOTA_INVALID_STATUSES = ("invalid", "reauth", "reauth_required")
+QUOTA_FAILED_STATUSES = ("error", "failed")
+_EVIDENCE_LOCK = threading.Lock()
+_EVIDENCE_CACHE: dict[int, tuple] = {}
+
+
+def quota_status_kind(sq) -> str:
+    """额度摘要状态分类：ok / invalid / failed。"""
+    if not isinstance(sq, dict) or not sq:
+        return "failed"
+    st = str(sq.get("status") or "").lower()
+    if st in QUOTA_INVALID_STATUSES:
+        return "invalid"
+    if st in QUOTA_FAILED_STATUSES or sq.get("error"):
+        return "failed"
+    return "ok"
+
+
+def merge_quota_result(oldq, sq, now_ts=None) -> dict:
+    """合并额度结果：成功用新结果；失败保留历史余额/明细，只覆盖状态与错误。"""
+    oldq = oldq if isinstance(oldq, dict) else {}
+    sq = sq if isinstance(sq, dict) else {}
+    kind = quota_status_kind(sq)
+    if kind == "ok":
+        return sq
+    if not sq and not oldq:
+        return {}
+    merged = dict(oldq)
+    if sq:
+        merged["status"] = sq.get("status") or ("invalid" if kind == "invalid" else "error")
+        merged["error"] = str(sq.get("error") or ("登录已失效" if kind == "invalid" else "额度查询失败"))[:300]
+        merged["checked_at"] = sq.get("checked_at") or int(now_ts or time.time())
+    elif not merged.get("status"):
+        merged["status"] = "error"
+    return merged
+
+
+def _bundled_candidates() -> tuple[str, ...]:
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        return tuple(
+            os.path.join(base, name, exe)
+            for base in (os.path.join(local, "Programs"), pf)
+            for name in ("Cockpit Tools", "cockpit-tools", "Cockpit")
+            for exe in ("cockpit-cli-bundled.exe", "cockpit-cli.exe")
+        )
+    return (BUNDLED,)
+
 
 def resolve_cli() -> str | None:
-    for cand in (os.environ.get("COCKPIT_CLI"), BUNDLED, shutil.which("cockpit-cli"), shutil.which("cockpit-cli-bundled")):
+    for cand in (
+        os.environ.get("COCKPIT_CLI"),
+        *_bundled_candidates(),
+        shutil.which("cockpit-cli"),
+        shutil.which("cockpit-cli-bundled"),
+        shutil.which("cockpit-cli.exe"),
+        shutil.which("cockpit-cli-bundled.exe"),
+    ):
         if cand and os.path.exists(cand):
             return cand
     return None
@@ -250,6 +307,132 @@ def wb_failure_summary(acc: dict, err: str) -> dict:
     }
 
 
+def _wb_time_dt(val):
+    """解析 WorkBuddy 资源时间：兼容日期字符串与秒/毫秒时间戳。"""
+    numeric = None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        numeric = float(val)
+    elif isinstance(val, str) and val.strip():
+        try:
+            numeric = float(val.strip())
+        except ValueError:
+            numeric = None
+    if numeric is not None and numeric > 0:
+        secs = numeric / 1000.0 if numeric >= 10 ** 12 else numeric
+        try:
+            return datetime.fromtimestamp(secs)
+        except (ValueError, OSError, OverflowError):
+            return None
+    return _parse_dt_str(val)
+
+
+def _wb_current_slice(rec: dict):
+    """WorkBuddy 5.9 按日请求时 CapacityType=4 使用 SlicePeriodUsageDetails[0]。"""
+    if not isinstance(rec, dict):
+        return None
+    try:
+        ctype = int(float(str(rec.get("CapacityType")).strip()))
+    except (TypeError, ValueError):
+        return None
+    if ctype != 4:
+        return None
+    arr = rec.get("SlicePeriodUsageDetails")
+    if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+        return arr[0]
+    return None
+
+
+def _wb_resource_path(obj, *parts):
+    cur = obj
+    for part in parts:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+    return cur
+
+
+def _wb_normalize_resource_row(row) -> dict | None:
+    """兼容新版 resources 结构（commodity_code/total/remaining/expire_at）。"""
+    if not isinstance(row, dict):
+        return None
+    if isinstance(row.get("PackageCode"), str) and row.get("PackageCode", "").strip():
+        return row
+    out = dict(row)
+    code = (row.get("commodity_code") or row.get("commodityCode")
+            or row.get("package_code") or row.get("packageCode"))
+    if code not in (None, ""):
+        out["PackageCode"] = str(code).strip()
+    name = row.get("name") or row.get("package_name") or row.get("packageName")
+    if name:
+        out.setdefault("PackageName", str(name))
+    total = row.get("total")
+    if total in (None, ""):
+        total = row.get("limit_num", row.get("limitNum"))
+    remain = row.get("remaining")
+    if remain in (None, ""):
+        remain = row.get("remain")
+    if total not in (None, ""):
+        out.setdefault("CapacitySize", total)
+    if remain not in (None, ""):
+        out.setdefault("CapacityRemain", remain)
+    exp = row.get("expire_at") if row.get("expire_at") not in (None, "") else row.get("expireAt")
+    if exp not in (None, ""):
+        out.setdefault("CycleEndTime", exp)
+    if row.get("status") is None and row.get("Status") is None:
+        out["Status"] = 0
+    return out
+
+
+def _wb_summary_package_row(row) -> dict | None:
+    if not isinstance(row, dict):
+        return None
+    out = dict(row)
+    if out.get("CycleCapacitySize") in (None, "") and out.get("CycleCapacitySizePrecise") in (None, ""):
+        if out.get("CycleTotalCapacity") not in (None, ""):
+            out["CycleCapacitySize"] = out["CycleTotalCapacity"]
+    if out.get("CycleCapacityRemain") in (None, "") and out.get("CycleCapacityRemainPrecise") in (None, ""):
+        if out.get("CycleRemainCapacity") not in (None, ""):
+            out["CycleCapacityRemain"] = out["CycleRemainCapacity"]
+    if row.get("status") is None and row.get("Status") is None:
+        out["Status"] = 0
+    return out
+
+
+def _wb_extract_resource_records(body) -> list | None:
+    """从额度接口响应中取资源明细（兼容旧版 Accounts / 新版 resources / summary）。"""
+    if not isinstance(body, dict):
+        return None
+    saw_empty = False
+    for path in (
+        ("data", "Response", "Data", "Accounts"),
+        ("data", "data", "Response", "Data", "Accounts"),
+        ("Response", "Data", "Accounts"),
+        ("data", "resources"),
+        ("data", "data", "resources"),
+    ):
+        val = _wb_resource_path(body, *path)
+        if not isinstance(val, list):
+            continue
+        if path[-1] == "Accounts":
+            if val:
+                return val
+            saw_empty = True
+            continue
+        rows = [_wb_normalize_resource_row(r) for r in val]
+        rows = [r for r in rows if isinstance(r, dict)]
+        if rows:
+            return rows
+    for path in (("data", "data", "resourceSummary", "Packages"),
+                 ("data", "resourceSummary", "Packages")):
+        val = _wb_resource_path(body, *path)
+        if isinstance(val, list) and val:
+            rows = [_wb_summary_package_row(r) for r in val]
+            rows = [r for r in rows if isinstance(r, dict)]
+            if rows:
+                return rows
+    return [] if saw_empty else None
+
+
 def _wb_resource_fetch(platform: str, acc: dict):
     """拉取单个 WorkBuddy 系账号的官方资源明细记录。"""
     from . import wb
@@ -259,12 +442,7 @@ def _wb_resource_fetch(platform: str, acc: dict):
     if code != 200 or wb._api_code(body) != 0:
         msg = body.get("message") or body.get("error_msg") or ""
         return None, f"http={code} {msg}".strip()
-    data = body.get("data") or {}
-    if not isinstance(data, dict):
-        return None, "返回数据格式异常"
-    resp = data.get("Response")
-    d = resp.get("Data") if isinstance(resp, dict) else None
-    recs = d.get("Accounts") if isinstance(d, dict) else None
+    recs = _wb_extract_resource_records(body)
     if not isinstance(recs, list):
         return None, "返回数据缺少资源明细"
     return recs, None
@@ -413,15 +591,18 @@ def _wb_resource_wrap(platform: str, acc: dict, recs: list) -> dict:
     monthly_pkgs = []
     total_all = 0.0
     rem_all = 0.0
+    free_daily_codes = {WB_PACKAGES["free"], WB_PACKAGES["freeMon"], WB_PACKAGES["freeMonIntl"]}
     for r in recs:
         if not isinstance(r, dict):
             continue
         # WorkBuddy 的月度体验包 Capacity* 是包生命周期总量，当前周期实际使用
         # 要看 CycleCapacity*（如 CapacityRemain=500 但 CycleCapacityRemain=48）。
         # 优先用 Precise 字段，避免整型截断导致「已使用/剩余」不准确。
-        def _first_num(*keys):
+        def _first_num(obj, *keys):
+            if not isinstance(obj, dict):
+                return None
             for key in keys:
-                v = r.get(key)
+                v = obj.get(key)
                 if v in (None, ""):
                     continue
                 try:
@@ -430,32 +611,33 @@ def _wb_resource_wrap(platform: str, acc: dict, recs: list) -> dict:
                     continue
             return None
 
-        size = _first_num("CycleCapacitySizePrecise", "CycleCapacitySize",
-                          "CapacitySizePrecise", "CapacitySize")
+        # WorkBuddy 5.9 按日切片（CapacityType=4）：周期总量/余量读当前日切片，
+        # 到期/重置时间也取切片结束时间，而不是整个长周期包的结束时间。
+        slice_obj = _wb_current_slice(r)
+        size = rem = None
+        if slice_obj is not None:
+            size = _first_num(slice_obj, "SlicePeriodCapacitySizePrecise", "SlicePeriodCapacitySize")
+            rem = _first_num(slice_obj, "SlicePeriodCapacityRemainPrecise", "SlicePeriodCapacityRemain")
+        if size is None:
+            size = _first_num(r, "CycleCapacitySizePrecise", "CycleCapacitySize",
+                              "CycleTotalCapacity", "CapacitySizePrecise", "CapacitySize")
         if size is None:
             size = 0.0
-        rem = _first_num("CycleCapacityRemainPrecise", "CycleCapacityRemain",
-                         "CapacityRemainPrecise", "CapacityRemain")
+        if rem is None:
+            rem = _first_num(r, "CycleCapacityRemainPrecise", "CycleCapacityRemain",
+                             "CycleRemainCapacity", "CapacityRemainPrecise", "CapacityRemain")
         if rem is None:
             rem = 0.0
-        dt = _parse_dt_str(r.get("CycleEndTime"))
-        if dt is None:
+        end_dt = _wb_time_dt(r.get("CycleEndTime"))
+        if end_dt is None:
             for key in ("DeductionEndTime", "CycleEndAtMs", "ExpiredTime"):
                 v = r.get(key)
                 if v in (None, ""):
                     continue
-                try:
-                    f = float(v)
-                    if f > 1e12:
-                        f /= 1000.0
-                    dt = datetime.fromtimestamp(f)
+                end_dt = _wb_time_dt(v)
+                if end_dt is not None:
                     break
-                except (TypeError, ValueError, OSError):
-                    dt = _parse_dt_str(v)
-                    if dt:
-                        break
-        if dt is not None and dt < now_dt:
-            continue
+        reset_dt = _wb_time_dt(r.get("CycleResetTime"))
         attrs = {}
         for a in r.get("AccountAttributes") or []:
             if isinstance(a, dict) and a.get("Key"):
@@ -464,6 +646,7 @@ def _wb_resource_wrap(platform: str, acc: dict, recs: list) -> dict:
         sub_name = str(r.get("SubProductName") or "")
         reason = attrs.get("grantReason") or ""
         source = attrs.get("grantSource") or ""
+        pkg_code = _wb_active_package_code(r)
         monthly = False
         if source == "daily_checkin" or "签到" in reason:
             group, name = "", "每日签到奖励"
@@ -471,10 +654,23 @@ def _wb_resource_wrap(platform: str, acc: dict, recs: list) -> dict:
             group, name = "", "活动赠送额度"
         elif "体验版" in pkg_name or "Free Plan Subscription" in pkg_name or "免费版" in pkg_name:
             group, name, monthly = "基础体验包", "基础体验包", True
+        elif slice_obj is not None and pkg_code in free_daily_codes:
+            group, name, monthly = "基础体验包", "基础体验包", True
         elif "订阅" in pkg_name:
             group, name = "", "订阅基础额度"
         else:
             group, name = "", (pkg_name or sub_name or "额度包")
+        dt = None
+        if slice_obj is not None:
+            dt = _wb_time_dt(slice_obj.get("SlicePeriodEndTime"))
+        if dt is None:
+            # 套餐基础包/免费包展示计费重置时间（CycleResetTime），奖励与加量包仍看实际到期。
+            if monthly and reset_dt is not None:
+                dt = reset_dt
+            else:
+                dt = end_dt or (reset_dt if monthly else None)
+        if dt is not None and dt < now_dt:
+            continue
         p = {"group": group, "name": name, "monthly": monthly,
              "remaining": round(rem, 2),
              "total": round(size, 2) if size > 0 else None}
@@ -518,10 +714,17 @@ def wb_resource_quotas(platform: str) -> dict:
     out: dict[str, dict] = {}
 
     def work(acc):
-        recs, err = _wb_resource_fetch(platform, acc)
-        if recs is None:
-            return acc.get("id"), wb_failure_summary(acc, err), err
-        return acc.get("id"), summarize_quota(platform, _wb_resource_wrap(platform, acc, recs)), None
+        try:
+            recs, err = _wb_resource_fetch(platform, acc)
+            if recs is None:
+                return acc.get("id"), wb_failure_summary(acc, err), err
+            return acc.get("id"), summarize_quota(platform, _wb_resource_wrap(platform, acc, recs)), None
+        except Exception as exc:  # 单个账号异常不影响其它账号返回
+            try:
+                sq = wb_failure_summary(acc, str(exc))
+            except Exception:
+                sq = {"status": "error", "error": str(exc)[:300]}
+            return acc.get("id"), sq, str(exc)
 
     if not accs:
         return out
@@ -532,10 +735,11 @@ def wb_resource_quotas(platform: str) -> dict:
     return out
 
 
-def wb_resource_quota(platform: str, account_id: str) -> dict:
-    """刷新单个 WorkBuddy 系账号的精确额度摘要。"""
+def wb_resource_quota(platform: str, account_id: str, acc: dict | None = None) -> dict:
+    """刷新单个 WorkBuddy 系账号的精确额度摘要；调用方已有账号对象时可传入避免重复读文件。"""
     from . import wb
-    acc = wb.find_account(platform, account_id, force=True)
+    if acc is None:
+        acc = wb.find_account(platform, account_id, force=True)
     if not acc:
         return {"error": "未找到该账号的本地登录凭据，请确认已在客户端登录"}
     recs, err = _wb_resource_fetch(platform, acc)
@@ -641,19 +845,41 @@ def _readonly(path: str) -> sqlite3.Connection | None:
     if not os.path.exists(path):
         return None
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
-        conn.row_factory = sqlite3.Row
+        from . import ospaths
+        conn = ospaths.sqlite_connect_ro(path, timeout=3, rows=True)
         return conn
     except sqlite3.Error:
         return None
+
+
+def _evidence_stat_sig(path: str):
+    sig = []
+    for p in (path, path + "-wal", path + "-shm"):
+        try:
+            st = os.stat(p)
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
 
 
 def checkin_evidence(days: int = 2) -> dict:
     """返回 {scope: {account_id: {...}}}，取最近一次签到结果。
 
     status: success / already_checked / failed
+    按数据库文件（含 WAL）的 mtime/size 缓存解析结果，避免每次概览都重复打开解析。
     """
-    conn = _readonly(os.path.join(DATA_DIR, "checkin_history.sqlite"))
+    path = os.path.join(DATA_DIR, "checkin_history.sqlite")
+    sig = _evidence_stat_sig(path)
+    if sig[0] is None:
+        with _EVIDENCE_LOCK:
+            _EVIDENCE_CACHE.pop(days, None)
+        return {}
+    with _EVIDENCE_LOCK:
+        hit = _EVIDENCE_CACHE.get(days)
+        if hit and hit[0] == sig:
+            return hit[1]
+    conn = _readonly(path)
     if not conn:
         return {}
     cutoff = (date.today() - timedelta(days=days)).isoformat()
@@ -665,6 +891,9 @@ def checkin_evidence(days: int = 2) -> dict:
         return {}
     finally:
         conn.close()
+    with _EVIDENCE_LOCK:
+        if len(_EVIDENCE_CACHE) > 8:
+            _EVIDENCE_CACHE.clear()
 
     out: dict[str, dict] = {}
     for r in rows:
@@ -701,6 +930,8 @@ def checkin_evidence(days: int = 2) -> dict:
                 "day": day,
                 "name": str(det.get("email") or det.get("name") or ""),
             }
+    with _EVIDENCE_LOCK:
+        _EVIDENCE_CACHE[days] = (sig, out)
     return out
 
 

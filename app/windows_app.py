@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
 import socket
@@ -100,14 +101,52 @@ def server_alive(port: int) -> bool:
 
 def free_port(start: int = DEFAULT_PORT, tries: int = 20) -> int:
     for port in range(start, start + tries):
+        if _port_in_use(port):
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # Windows 的 SO_REUSEADDR 允许抢占已被监听的端口，探测时不能设置
+            if os.name != "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind((HOST, port))
                 return port
             except OSError:
                 continue
-    raise RuntimeError("没有可用端口（8765-8784）")
+    raise RuntimeError(f"没有可用端口（{start}-{start + tries - 1}）")
+
+
+def _port_in_use(port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            return s.connect_ex((HOST, port)) == 0
+    except OSError:
+        return False
+
+
+def webview2_runtime_present() -> bool:
+    """检测 Windows 是否已安装 Edge WebView2 Runtime（缺它时强制 EdgeChromium 会失败以回退浏览器）。"""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        guid = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+        keys = [
+            (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\" + guid),
+            (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\" + guid),
+            (winreg.HKEY_CURRENT_USER, "Software\\Microsoft\\EdgeUpdate\\Clients\\" + guid),
+        ]
+        for root, sub in keys:
+            try:
+                with winreg.OpenKey(root, sub) as k:
+                    pv, _ = winreg.QueryValueEx(k, "pv")
+                    if pv and str(pv) not in ("", "0.0.0.0"):
+                        return True
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return False
 
 
 def prepare_runtime() -> tuple[Path, Path, Path]:
@@ -146,9 +185,13 @@ def wait_server(port: int, timeout: float = 20.0) -> bool:
     return False
 
 
-def http_probe(url: str) -> tuple[bool, str]:
+def http_probe(url: str, opener=None) -> tuple[bool, str]:
     try:
-        with urllib.request.urlopen(url, timeout=8) as r:
+        if opener is not None:
+            r = opener.open(urllib.request.Request(url), timeout=8)
+        else:
+            r = urllib.request.urlopen(url, timeout=8)
+        with r:
             data = r.read(256)
             ok = r.status == 200 and len(data) > 0
             return ok, f"HTTP {r.status} ({len(data)} bytes)"
@@ -169,20 +212,25 @@ def run_selftest(out_path: str | None = None) -> int:
                 raise RuntimeError("后端服务启动超时")
         result["port"] = port
         checks = {}
+        # 先访问首页获取 HttpOnly 会话 Cookie，再验证 /api/overview 等接口
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         for path in ("/api/ping", "/", "/app.js", "/app.css", "/api/overview"):
-            ok, info = http_probe(f"http://{HOST}:{port}{path}")
+            ok, info = http_probe(f"http://{HOST}:{port}{path}", opener=opener)
             checks[path] = {"ok": ok, "info": info}
         result["http"] = checks
         result["webview_import"] = "not tested"
         result["edgechromium_import"] = "not tested"
+        result["webview2_runtime"] = "n/a"
         try:
-            import webview  # noqa: F401
+            import importlib
+            importlib.import_module("webview")
             result["webview_import"] = "ok"
         except Exception as exc:
             result["webview_import"] = f"{type(exc).__name__}: {exc}"
         if os.name == "nt":
+            result["webview2_runtime"] = "ok" if webview2_runtime_present() else "missing"
             try:
-                import webview.platforms.edgechromium  # noqa: F401
+                importlib.import_module("webview.platforms.edgechromium")
                 result["edgechromium_import"] = "ok"
             except Exception as exc:
                 result["edgechromium_import"] = f"{type(exc).__name__}: {exc}"
@@ -206,13 +254,28 @@ def run_browser_fallback(url: str, log_path: Path) -> int:
     try:
         import tkinter as tk
     except Exception as exc:
-        print(f"[TokenDeck] tkinter 不可用（{exc}），已打开默认浏览器，后台服务保持运行：{url}", flush=True)
+        print(f"[TokenDeck] tkinter 不可用（{exc}），已打开默认浏览器并在后台保持服务运行：{url}", flush=True)
         try:
             webbrowser.open(url)
         except Exception:
             pass
-        while True:
-            time.sleep(3600)
+        # 无 tk 窗口时用系统消息框保持后端存活；用户点确定后退出（避免无明显退出口的僵尸进程）
+        if os.name == "nt":
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    f"TokenDeck 已在默认浏览器中打开：\n{url}\n\n点击「确定」将退出 TokenDeck。\n日志：{log_path}",
+                    APP_NAME, 0x40,
+                )
+                return 0
+            except Exception:
+                pass
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            return 0
 
     root = tk.Tk()
     root.title(APP_NAME)
@@ -273,7 +336,12 @@ def main(argv: list[str] | None = None) -> int:
             height=880,
             min_size=(1080, 720),
         )
-        webview.start()
+        # Windows 必须显式指定 EdgeChromium（WebView2）：不指定 gui 时若缺 WebView2，
+        # pywebview 会静默退到 MSHTML（IE 内核），本前端无法运行且不会触发浏览器兜底。
+        if os.name == "nt":
+            webview.start(gui="edgechromium")
+        else:
+            webview.start()
         return 0
     except Exception as exc:
         print(f"[TokenDeck] pywebview 启动失败，自动回退到系统浏览器：{exc}", file=sys.stderr, flush=True)

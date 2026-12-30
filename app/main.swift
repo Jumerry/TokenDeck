@@ -3,8 +3,8 @@ import WebKit
 import UniformTypeIdentifiers
 import Darwin
 
-let PORT = 8765
-let BASE = URL(string: "http://127.0.0.1:\(PORT)/")!
+var PORT = 8765
+var BASE = URL(string: "http://127.0.0.1:\(PORT)/")!
 
 var usingBundledRuntime = false
 
@@ -51,6 +51,32 @@ func serverAlive() -> Bool {
     return alive
 }
 
+func isPortFree(_ port: Int) -> Bool {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    if fd < 0 { return false }
+    defer { close(fd) }
+    var yes: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = in_port_t(UInt16(port).bigEndian)
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let rc = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    return rc == 0
+}
+
+func pickPort() -> Int {
+    for p in PORT..<(PORT + 20) where isPortFree(p) {
+        return p
+    }
+    return PORT
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     var window: NSWindow!
     var webView: WKWebView!
@@ -68,6 +94,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         buildMenu()
         root = findProjectRoot()
         if !serverAlive() {
+            let chosen = pickPort()
+            if chosen != PORT {
+                PORT = chosen
+                BASE = URL(string: "http://127.0.0.1:\(PORT)/")!
+            }
             startBackend()
         }
         buildWindow()
@@ -168,8 +199,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let logDir = usingBundledRuntime ? appSupportDataDir() : (root as NSString).appendingPathComponent("data")
         try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
         let logPath = (logDir as NSString).appendingPathComponent("app-backend.log")
-        FileManager.default.createFile(atPath: logPath, contents: nil)
+        if !FileManager.default.fileExists(atPath: logPath) {
+            FileManager.default.createFile(atPath: logPath, contents: nil)
+        }
         let logHandle = FileHandle(forWritingAtPath: logPath)
+        logHandle?.seekToEndOfFile()
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"

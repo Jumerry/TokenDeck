@@ -13,12 +13,13 @@ import base64
 import hashlib
 import json
 import secrets
-import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import sslctx
 
 PLATFORM = "minimaxcode"
 CLIENT_ID = "mcode-public"
@@ -42,21 +43,11 @@ _SIGN_SALT = "I*7Cf%WZ#S&%1RlZJ&C2"
 _LOCK = threading.Lock()
 _SESSIONS: dict[str, dict] = {}
 _SESSION_KEEP = 180.0  # 完成后保留结果，供前端重复轮询
-_SSL = None
+_ssl_ctx = sslctx.default_context
 
 
 class MMPollError(Exception):
     """设备码流程中的明确错误。"""
-
-
-def _ssl_ctx():
-    global _SSL
-    if _SSL is None:
-        try:
-            _SSL = ssl.create_default_context()
-        except Exception:
-            _SSL = ssl._create_unverified_context()
-    return _SSL
 
 
 def _region(value: str | None) -> str:

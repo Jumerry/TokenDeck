@@ -23,6 +23,8 @@ import uuid
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import sslctx
+
 PLATFORM = "trae_cn"
 CLIENT_ID = "ono9krqynydwx5"
 APP_VERSION = "3.5.54"
@@ -68,6 +70,9 @@ def _jwt_exp(token: str) -> int:
         return 0
 
 
+_ssl_ctx = sslctx.default_context
+
+
 def _http_json(url: str, body: dict, headers: dict | None = None, timeout: int = 20):
     data = json.dumps(body).encode()
     hdrs = {"Accept": "application/json", "Content-Type": "application/json",
@@ -76,7 +81,7 @@ def _http_json(url: str, body: dict, headers: dict | None = None, timeout: int =
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             status = resp.status
     except urllib.error.HTTPError as exc:
@@ -139,7 +144,8 @@ def _device_keypair() -> tuple[str, str]:
     return priv, pub
 
 
-def _mac_info() -> tuple[str, str, str]:
+def _mac_info() -> tuple[str, str, str, str]:
+    """返回 (设备类型 mac/win, 品牌, 系统版本, 设备型号)。"""
     if os.name == "nt":
         osver = f"Windows {platform.release() or platform.version()}".strip()
         model = platform.machine() or "PC"
@@ -169,14 +175,14 @@ def _guidance_host(trace: str) -> str:
 
 
 def _build_auth_url(login_host: str, trace: str, callback_url: str, challenge: str,
-                    device_id: str, machine_id: str, brand: str, osver: str) -> str:
+                    device_id: str, machine_id: str, brand: str, osver: str, device_type: str = "mac") -> str:
     params = [
         ("login_version", "1"), ("auth_from", AUTH_FROM), ("login_channel", "native_ide"),
         ("plugin_version", PLUGIN_VERSION), ("auth_type", "local"), ("client_id", CLIENT_ID),
         ("redirect", "0"), ("login_trace_id", trace), ("auth_callback_url", callback_url),
         ("machine_id", machine_id), ("device_id", device_id),
         ("x_device_id", device_id), ("x_machine_id", machine_id),
-        ("x_device_brand", brand), ("x_device_type", "mac"), ("x_os_version", osver),
+        ("x_device_brand", brand), ("x_device_type", device_type), ("x_os_version", osver),
         ("x_env", ""), ("x_app_version", APP_VERSION), ("x_app_type", "stable"),
         ("code_challenge", challenge), ("code_challenge_method", "S256"),
     ]
@@ -185,12 +191,14 @@ def _build_auth_url(login_host: str, trace: str, callback_url: str, challenge: s
 
 
 def _exchange_by_auth_code(auth_code: str, verifier: str, public_pem: str,
-                           device_id: str, machine_id: str, brand: str, osver: str, model: str):
+                           device_id: str, machine_id: str, brand: str, osver: str, model: str,
+                           device_type: str = "mac"):
+    device_name = os.environ.get("USER") or os.environ.get("USERNAME") or "PC"
     device_info = {
         "DeviceID": device_id, "MachineID": machine_id, "PlatformCode": "IDE_PC",
-        "DeviceType": "PC", "DeviceName": os.environ.get("USER", "PC"),
-        "DeviceModel": brand, "ClientVersion": APP_VERSION, "DevicePublicKey": public_pem,
-        "DeviceBrand": "Apple", "DeviceCPU": "", "OSInfo": "mac", "OSVersion": osver,
+        "DeviceType": "PC", "DeviceName": device_name,
+        "DeviceModel": model or brand, "ClientVersion": APP_VERSION, "DevicePublicKey": public_pem,
+        "DeviceBrand": brand, "DeviceCPU": "", "OSInfo": device_type, "OSVersion": osver,
     }
     body = {"ClientID": CLIENT_ID, "AuthCode": auth_code, "CodeVerifier": verifier,
             "DeviceInfo": device_info, "IDEVersion": APP_VERSION}
@@ -237,6 +245,7 @@ def _extract_account_fields(exchange: dict, user_info: dict, callback_params: di
 
 
 def start_login() -> dict:
+    cleanup_sessions()
     login_id = uuid.uuid4().hex
     trace = str(uuid.uuid4())
     verifier, challenge = _pkce()
@@ -244,13 +253,14 @@ def start_login() -> dict:
     # Trae CN 客户端使用 15 位纯数字设备号（国际站为 19 位），hex 形态会被签到风控 9074 拒绝
     device_id = str(random.randint(1, 9)) + "".join(str(random.randint(0, 9)) for _ in range(14))
     machine_id = hashlib.sha256(uuid.uuid4().bytes).hexdigest()[:32]
-    _, _, osver, model = _mac_info()
+    device_type, brand, osver, model = _mac_info()
 
     login_host = _guidance_host(trace)
 
     session: dict = {"id": login_id, "trace": trace, "verifier": verifier, "private_pem": priv_pem,
                      "public_pem": pub_pem, "device_id": device_id, "machine_id": machine_id,
-                     "brand": model, "osver": osver, "login_host": login_host,
+                     "brand": brand, "model": model, "device_type": device_type, "osver": osver,
+                     "login_host": login_host,
                      "created": time.time(), "status": "pending", "error": None, "account": None}
 
     class Callback(BaseHTTPRequestHandler):
@@ -287,7 +297,7 @@ def start_login() -> dict:
     callback_url = f"http://127.0.0.1:{port}/authorize"
     try:
         verification_uri = _build_auth_url(login_host, trace, callback_url, challenge,
-                                           device_id, machine_id, "Apple", osver)
+                                           device_id, machine_id, brand, osver, device_type)
     except Exception:
         try:
             httpd.server_close()
@@ -318,6 +328,10 @@ def _stop_session_server(session: dict):
             timer.cancel()
         except Exception:
             pass
+    if session.get("status") in ("done", "error", "expired"):
+        # 会话已结束后不再保留 PKCE / 设备私钥等敏感材料
+        for secret_key in ("verifier", "private_pem", "public_pem"):
+            session.pop(secret_key, None)
     if httpd is None:
         return
 
@@ -354,7 +368,8 @@ def _finish_login(session: dict, params: dict):
 
     exchange, origin = _exchange_by_auth_code(
         auth_code, session["verifier"], session["public_pem"],
-        session["device_id"], session["machine_id"], session["brand"], session["osver"], "Apple")
+        session["device_id"], session["machine_id"], session["brand"], session["osver"],
+        session.get("model") or session["brand"], session.get("device_type") or "mac")
     fields = _extract_account_fields(exchange, {}, params)
     user_info = _get_user_info(fields["access_token"], origin)
     fields = _extract_account_fields(exchange, user_info, params)
@@ -367,7 +382,9 @@ def _finish_login(session: dict, params: dict):
             "refresh_token": fields["refresh_token"], "device_id": session["device_id"],
             "machine_id": session["machine_id"], "device_key": session["private_pem"],
             "extra": {"api_host": origin, "login_host": session["login_host"],
-                      "device_model": session["brand"], "os_version": session["osver"]},
+                      "device_model": session.get("model") or session["brand"],
+                      "device_brand": session["brand"], "device_type": session.get("device_type") or "mac",
+                      "os_version": session["osver"]},
         })
         try:
             detail = fetch_credits(acc)
@@ -401,15 +418,23 @@ def poll_login(login_id: str) -> dict:
     if time.time() - session["created"] > LOGIN_TTL:
         session["status"] = "expired"
         _stop_session_server(session)
+        with _lock:
+            if _sessions.get(login_id) is session:
+                _sessions.pop(login_id, None)
     return {"status": session["status"], "error": session.get("error"), "account": session.get("account")}
 
 
 def cleanup_sessions():
-    cutoff = time.time() - LOGIN_TTL * 2
+    now = time.time()
+    cutoff = now - LOGIN_TTL * 2
+    done_grace = now - 300
     removed = []
     with _lock:
-        for k in [k for k, s in _sessions.items() if s["created"] < cutoff]:
-            removed.append(_sessions.pop(k))
+        for k, s in list(_sessions.items()):
+            st = s.get("status")
+            stale_done = st in ("done", "error") and s.get("created", 0) < done_grace
+            if st == "expired" or s.get("created", 0) < cutoff or stale_done:
+                removed.append(_sessions.pop(k))
     for s in removed:
         _stop_session_server(s)
 
@@ -448,16 +473,12 @@ def local_storage_paths() -> list[str]:
     env = os.environ.get("TRAE_STATE_JSON")
     if env:
         return [os.path.expanduser(env)]
+    from . import ospaths
     home = os.path.expanduser("~")
-    if os.name == "nt":
-        appdata = os.environ.get("APPDATA") or home
-        return [
-            os.path.join(appdata, "Trae CN", "User", "globalStorage", "storage.json"),
-            os.path.join(appdata, "Trae", "User", "globalStorage", "storage.json"),
-        ]
+    base = ospaths.app_support_base(home)
     return [
-        os.path.join(home, "Library", "Application Support", "Trae CN", "User", "globalStorage", "storage.json"),
-        os.path.join(home, "Library", "Application Support", "Trae", "User", "globalStorage", "storage.json"),
+        os.path.join(base, "Trae CN", "User", "globalStorage", "storage.json"),
+        os.path.join(base, "Trae", "User", "globalStorage", "storage.json"),
     ]
 
 
@@ -607,6 +628,77 @@ def read_local_accounts(force: bool = False) -> list[dict]:
                 seen.add(a["uid"])
                 out.append(a)
     return out
+
+
+def current_local_uids() -> set[str]:
+    """读取本机 TRAE 客户端当前登录账号 UID（最多返回一个，避免历史残留导致多选）。
+
+    优先读取客户端登录缓存（`iCubeAuthInfo://icube.cloudide` 等），没有时回退
+    `iCubeAuthInfo://usertag` 中与当前客户端区域匹配的 UID；CN 客户端与 intl 客户端
+    同时存在时只取 CN（`trae_cn`）。
+    """
+    paths = local_storage_paths()
+    target = ""
+    is_cn = True
+    if os.environ.get("TRAE_STATE_JSON"):
+        target = paths[0] if paths else ""
+    else:
+        for p in paths:
+            if os.path.isfile(p):
+                target = p
+                is_cn = "Trae CN" in p.replace("\\", "/")
+                break
+    if not target and paths:
+        target = paths[0]
+
+    def _norm(p: str) -> str:
+        v = os.path.normcase(os.path.normpath(os.path.expanduser(str(p or ""))))
+        return v
+
+    if target:
+        want = _norm(target)
+        try:
+            for a in read_local_accounts():
+                if _norm(a.get("source_file") or "") == want:
+                    uid = str(a.get("uid") or "").strip()
+                    if uid:
+                        return {uid}
+        except Exception:
+            pass
+
+    if not target or not os.path.isfile(target):
+        return set()
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    val = data.get("iCubeAuthInfo://usertag")
+    if isinstance(val, str) and val.strip():
+        plain = _icube_decrypt_text(val.strip())
+        if plain:
+            try:
+                val = json.loads(plain.decode("utf-8"))
+            except Exception:
+                val = None
+    if not isinstance(val, dict):
+        return set()
+    digits: list[tuple[str, str]] = []
+    for key, tag in val.items():
+        uid = str(key or "").strip()
+        if uid.isdigit():
+            digits.append((uid, str(tag or "").strip().lower()))
+    if not digits:
+        return set()
+    if is_cn:
+        matched = [uid for uid, tag in digits if tag in ("", "cn", "china")]
+    else:
+        matched = [uid for uid, tag in digits if tag not in ("cn", "china")]
+    if not matched and len(digits) == 1:
+        matched = [digits[0][0]]
+    return {matched[-1]} if matched else set()
 
 
 def _checkin_headers(acc: dict) -> dict:
@@ -982,7 +1074,7 @@ def _auth_get_json(acc: dict, url: str, retry: bool = True) -> dict:
     req = urllib.request.Request(url, headers=h, method="GET")
     status, raw = 0, ""
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=20, context=_ssl_ctx()) as resp:
             status = resp.status
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:

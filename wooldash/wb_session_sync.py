@@ -1,4 +1,4 @@
-"""WorkBuddy 本地会话跨账号同步（对齐 Cockpit Tools v1.6.5 实现）。
+"""WorkBuddy 本地会话跨账号同步（对齐 Cockpit Tools 实现）。
 
 WorkBuddy 5.x 将会话正文按 UID 存放在
 ``~/Library/Application Support/WorkBuddyExtension/Data/<uid>/<IDE>/<uid>/history``，
@@ -25,10 +25,11 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+
+from .backup_retention import backup_base_dir as _backup_base_dir
 
 SYNC_META_KEY = "workbuddy_session_sync"
 SYNC_PLATFORMS = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy")
@@ -48,6 +49,18 @@ _ACTIVE_DELETED_SQL = "(deleted_at IS NULL OR deleted_at = -1)"
 
 def _home() -> str:
     return os.path.expanduser("~")
+
+
+def _support_dir(home: str) -> str:
+    """Electron userData 根目录：macOS ~/Library/Application Support，Windows %APPDATA%。"""
+    from . import ospaths
+    return ospaths.app_support_base(home)
+
+
+def _shared_dir(home: str) -> str:
+    """扩展共享数据根目录：macOS ~/Library/Application Support，Windows %LOCALAPPDATA%。"""
+    from . import ospaths
+    return ospaths.shared_data_base(home)
 
 
 def _safe_component(v) -> str:
@@ -97,15 +110,6 @@ def _reject_symlink(path: str) -> None:
             raise RuntimeError(f"拒绝通过符号链接读写 WorkBuddy 会话: {path}")
     except OSError:
         pass
-
-
-def _backup_base_dir() -> str:
-    try:
-        from . import store
-        data_dir = store.DATA_DIR
-    except Exception:
-        data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-    return os.environ.get("WOOL_SESSION_BACKUP_DIR") or os.path.join(data_dir, "session_backups")
 
 
 class _TransferBackup:
@@ -508,7 +512,7 @@ def _account_has_history(extension_data_dir: str, uid: str) -> bool:
 
 
 def _select_extension_data_roots(home: str, source_uid: str) -> list[tuple[str, str]]:
-    base = os.path.join(home, "Library", "Application Support")
+    base = _shared_dir(home)
     current = os.path.join(base, "WorkBuddyExtension", "Data")
     if _account_has_history(current, source_uid):
         return [("workbuddy-extension", current)]
@@ -560,7 +564,8 @@ def _sync_history_between_accounts(ext_dir: str, source_uid: str, target_uid: st
 def _sqlite_connect(path: str, readonly: bool = False) -> sqlite3.Connection:
     _reject_symlink(path)
     if readonly:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=8)
+        from . import ospaths
+        con = ospaths.sqlite_connect_ro(path, timeout=8)
     else:
         con = sqlite3.connect(path, timeout=8)
         con.isolation_level = None
@@ -835,9 +840,24 @@ def _storage_root(config_dir: str) -> str:
     return os.path.join(config_dir, "storage")
 
 
+def _workbuddy_auth_path(config_dir: str) -> str:
+    """桌面端认证文件路径：国际版新版文件名为 workbuddy-desktop-ai.info。"""
+    name = ("workbuddy-desktop-ai.info"
+            if os.path.basename(os.path.normpath(config_dir)) == ".workbuddy-ai"
+            else "workbuddy-desktop.info")
+    path = os.path.join(config_dir, "auth", name)
+    if os.path.exists(path + ".logged-out") or os.path.exists(path):
+        return path
+    if name != "workbuddy-desktop.info":
+        legacy = os.path.join(config_dir, "auth", "workbuddy-desktop.info")
+        if os.path.exists(legacy) or os.path.exists(legacy + ".logged-out"):
+            return legacy
+    return path
+
+
 def _account_enterprise_id(config_dir: str, uid: str) -> str:
     """读取本地登录信息中的 enterprise_id，缺省为 personal（对齐 Cockpit account scope）。"""
-    auth_file = os.path.join(config_dir, "auth", "workbuddy-desktop.info")
+    auth_file = _workbuddy_auth_path(config_dir)
     if os.path.exists(auth_file + ".logged-out"):
         return "personal"
     info = _read_json_file(auth_file)
@@ -1059,13 +1079,16 @@ def _workbuddy_config_dir(home: str, platform: str = "workbuddy") -> str:
 
 def _current_workbuddy_like_uid(config_dir: str) -> str:
     """从 WorkBuddy / WorkBuddy 国际版配置目录读取当前登录 uid（只读 uid，不读取/输出凭据）。"""
-    auth_file = os.path.join(config_dir, "auth", "workbuddy-desktop.info")
+    auth_file = _workbuddy_auth_path(config_dir)
     # .logged-out 表示客户端已登出/凭据失效，此时不能再用快照或目录名兜底猜当前账号
     if os.path.exists(auth_file + ".logged-out"):
         return ""
     try:
         from . import wb
-        uid = _valid_uid(wb._read_shared_auth_uid(auth_file))
+        platform = ("workbuddy_ai"
+                    if os.path.basename(os.path.normpath(config_dir)) == ".workbuddy-ai"
+                    else "workbuddy")
+        uid = _valid_uid(wb._read_shared_auth_uid(auth_file, platform=platform))
         if uid:
             return uid
     except Exception:
@@ -1098,7 +1121,8 @@ def _cockpit_current_account_id(platform: str) -> str:
     if not os.path.isfile(db):
         return ""
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+        from . import ospaths
+        con = ospaths.sqlite_connect_ro(db, timeout=2)
         try:
             row = con.execute("SELECT account_id FROM current_refs WHERE platform=?", (platform,)).fetchone()
             return str(row[0] or "") if row else ""
@@ -1134,7 +1158,7 @@ def _current_local_account_switched_uid(platform: str) -> str:
 
 
 def _codebuddy_state_db_path(platform: str, home: str) -> str:
-    support = os.path.join(home, "Library", "Application Support")
+    support = _support_dir(home)
     app_dir = "CodeBuddy CN" if platform == "codebuddy_cn" else "CodeBuddy"
     return os.path.join(support, app_dir, "User", "globalStorage", "state.vscdb")
 
@@ -1145,7 +1169,8 @@ def _current_codebuddy_fingerprint_uid(platform: str, home: str) -> str:
     if not os.path.isfile(db):
         return ""
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+        from . import ospaths
+        con = ospaths.sqlite_connect_ro(db, timeout=2)
         try:
             row = con.execute(
                 "SELECT value FROM ItemTable WHERE key='genie.auth.deviceReportFingerprint'"
@@ -1188,21 +1213,29 @@ _RUNNING_PROC_CACHE: dict = {"at": 0.0, "out": set()}
 def _codebuddy_running_platforms(home: str) -> set[str]:
     """检测 WorkBuddy Code 国内版 / 国际版客户端是否正在运行（两者共用同一会话目录）。"""
     now = time.time()
-    if now - float(_RUNNING_PROC_CACHE.get("at") or 0) < 2.0:
+    if now - float(_RUNNING_PROC_CACHE.get("at") or 0) < 10.0:
         return set(_RUNNING_PROC_CACHE.get("out") or set())
     out: set[str] = set()
     try:
-        r = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, timeout=3)
-        cmdline = r.stdout or ""
+        from . import sessions as _sessions
+        low = _sessions._process_command_lines()
     except Exception:
         return out
-    low = cmdline.lower()
-    if ("workbuddy code cn.app/" in low or "codebuddy cn.app/" in low
-            or "/application support/codebuddy cn" in low):
-        out.add("codebuddy_cn")
-    if ("/applications/codebuddy.app/" in low or "/applications/workbuddy code.app/" in low
-            or "/application support/codebuddy/" in low):
-        out.add("codebuddy")
+    if not low:
+        return out
+    if os.name == "nt":
+        if ("workbuddy code cn.exe" in low or "codebuddy cn.exe" in low
+                or "\\workbuddy code cn\\" in low):
+            out.add("codebuddy_cn")
+        if "workbuddy code.exe" in low or "codebuddy.exe" in low:
+            out.add("codebuddy")
+    else:
+        if ("workbuddy code cn.app/" in low or "codebuddy cn.app/" in low
+                or "/application support/codebuddy cn" in low):
+            out.add("codebuddy_cn")
+        if ("/applications/codebuddy.app/" in low or "/applications/workbuddy code.app/" in low
+                or "/application support/codebuddy/" in low):
+            out.add("codebuddy")
     _RUNNING_PROC_CACHE.update({"at": now, "out": set(out)})
     return out
 
@@ -1330,12 +1363,12 @@ def _active_foreign_uids(db: str, cur: str) -> list[str]:
 def _workbuddy_paths(home: str, platform: str = "workbuddy") -> tuple[str, str, str]:
     config_dir = _workbuddy_config_dir(home, platform)
     db_path = os.path.join(config_dir, "workbuddy.db")
-    support = os.path.join(home, "Library", "Application Support")
+    support = _support_dir(home)
     return config_dir, db_path, support
 
 
 def _workbuddy_legacy_db_candidates(home: str, platform: str, config_dir: str) -> list[str]:
-    support = os.path.join(home, "Library", "Application Support")
+    support = _support_dir(home)
     if platform == "workbuddy_ai":
         return [
             os.path.join(support, "WorkBuddy AI", _LEGACY_VSCDB_NAME),
@@ -1356,13 +1389,12 @@ def _codebuddy_catalog_db_path(home: str) -> str:
 
 
 def _codebuddy_user_data_dir(home: str, platform: str) -> str:
-    support = os.path.join(home, "Library", "Application Support")
+    support = _support_dir(home)
     return os.path.join(support, "CodeBuddy CN" if platform == "codebuddy_cn" else "CodeBuddy")
 
 
 def _codebuddy_legacy_dbs(home: str, platform: str) -> list[str]:
     """按 Cockpit 口径返回第一个存在的旧版 vscdb（避免多份同名数据库共用同一备份名）。"""
-    support = os.path.join(home, "Library", "Application Support")
     user_data = _codebuddy_user_data_dir(home, platform)
     candidates = [os.path.join(user_data, _LEGACY_VSCDB_NAME)]
     cfg_dir = os.environ.get("CODEBUDDY_CONFIG_DIR") or os.path.join(home, ".codebuddy")
@@ -1379,7 +1411,7 @@ def _codebuddy_legacy_dbs(home: str, platform: str) -> list[str]:
 
 
 def _codebuddy_extension_data_dir(home: str) -> str:
-    return os.path.join(home, "Library", "Application Support", "CodeBuddyExtension", "Data")
+    return os.path.join(_shared_dir(home), "CodeBuddyExtension", "Data")
 
 
 def _codebuddy_active_catalog_uids(db_path: str, target_uid: str) -> list[str]:
@@ -1734,8 +1766,8 @@ def sync_all_sessions(reason: str = "manual", force: bool = True) -> dict:
     }
 
 
-def _maybe_sync_platform(platform: str) -> dict:
-    meta = _sync_meta_load()
+def _maybe_sync_platform(platform: str, meta: dict | None = None) -> dict:
+    meta = meta if isinstance(meta, dict) else _sync_meta_load()
     enabled = bool(meta.get("enabled", True))
     cur = current_account_uid(platform)
     pmeta = meta["platforms"].get(platform, {})
@@ -1791,9 +1823,10 @@ def _maybe_sync_platform(platform: str) -> dict:
 def maybe_sync_workbuddy_sessions() -> dict:
     """检查全部 WorkBuddy / WorkBuddy Code 平台当前账号与本地会话归属，必要时自动同步。"""
     platforms: dict[str, dict] = {}
+    meta = _sync_meta_load()
     for plat in SYNC_PLATFORMS:
         try:
-            platforms[plat] = _maybe_sync_platform(plat)
+            platforms[plat] = _maybe_sync_platform(plat, meta)
         except Exception as exc:
             platforms[plat] = {"ok": False, "platform": plat, "error": str(exc)}
     meta = _sync_meta_load()
@@ -1877,26 +1910,28 @@ def start_sync_watcher() -> None:
         while True:
             try:
                 home = _home()
+                support = _support_dir(home)
                 fp = []
-                watch_rels = (
-                    ".workbuddy/auth/workbuddy-desktop.info",
-                    ".workbuddy/storage/skeleton/account-snapshot.json",
-                    ".workbuddy-ai/auth/workbuddy-desktop.info",
-                    "Library/Application Support/CodeBuddy CN/User/globalStorage/state.vscdb",
-                    "Library/Application Support/CodeBuddy CN/User/globalStorage/state.vscdb-wal",
-                    "Library/Application Support/CodeBuddy/User/globalStorage/state.vscdb",
-                    "Library/Application Support/CodeBuddy/User/globalStorage/state.vscdb-wal",
-                    ".cockpit_tools/provider_current_accounts.sqlite",
+                watch_paths = (
+                    os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),
+                    os.path.join(home, ".workbuddy", "storage", "skeleton", "account-snapshot.json"),
+                    os.path.join(home, ".workbuddy-ai", "auth", "workbuddy-desktop-ai.info"),
+                    os.path.join(home, ".workbuddy-ai", "auth", "workbuddy-desktop.info"),
+                    os.path.join(support, "CodeBuddy CN", "User", "globalStorage", "state.vscdb"),
+                    os.path.join(support, "CodeBuddy CN", "User", "globalStorage", "state.vscdb-wal"),
+                    os.path.join(support, "CodeBuddy", "User", "globalStorage", "state.vscdb"),
+                    os.path.join(support, "CodeBuddy", "User", "globalStorage", "state.vscdb-wal"),
+                    os.path.join(home, ".cockpit_tools", "provider_current_accounts.sqlite"),
                 )
-                for rel in watch_rels:
-                    p = os.path.join(home, rel)
+                for p in watch_paths:
                     try:
                         st = os.stat(p)
-                        fp.append((rel, st.st_mtime_ns, st.st_size))
+                        fp.append((p, st.st_mtime_ns, st.st_size))
                     except OSError:
-                        fp.append((rel, 0, 0))
+                        fp.append((p, 0, 0))
                 fp = tuple(fp)
-                if fp != last_fp or ticks % 3 == 0:
+                # 指纹变化即时同步；无变化时每 60 秒兜底重试一次未完成的挂起同步。
+                if fp != last_fp or ticks % 15 == 0:
                     last_fp = fp
                     maybe_sync_workbuddy_sessions()
             except Exception:

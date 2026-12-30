@@ -9,6 +9,8 @@ import threading
 from datetime import date, datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_INIT_LOCK = threading.Lock()
+_INITIALIZED: set[str] = set()
 
 
 def _default_data_dir() -> str:
@@ -147,15 +149,45 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _ensure_initialized(db_path: str) -> None:
+    """首次连接时建表/迁移/设权限；之后每次连接只设 busy_timeout，避免重跑 schema 引发写锁竞争。"""
+    if db_path != ":memory:" and db_path in _INITIALIZED and os.path.exists(db_path):
+        return
+    with _INIT_LOCK:
+        if db_path != ":memory:" and db_path in _INITIALIZED and os.path.exists(db_path):
+            return
+        parent = os.path.dirname(db_path)
+        if parent and db_path != ":memory:":
+            os.makedirs(parent, exist_ok=True)
+        conn = sqlite3.connect(db_path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            if db_path != ":memory:":
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.Error:
+                    pass  # 旧库被其它进程占用时保持原 journal 模式，不阻断连接
+            conn.executescript(SCHEMA)
+            _migrate(conn)
+        finally:
+            conn.close()
+        if db_path != ":memory:":
+            try:
+                os.chmod(db_path, 0o600)  # 库里含登录凭据，仅本人可读
+            except OSError:
+                pass
+            _INITIALIZED.add(db_path)
+
+
 def connect() -> sqlite3.Connection:
     os.makedirs(DATA_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    db_path = DB_PATH
+    _ensure_initialized(db_path)
+    conn = sqlite3.connect(db_path, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
-    _migrate(conn)
     try:
-        os.chmod(DB_PATH, 0o600)  # 库里含登录凭据，仅本人可读
-    except OSError:
+        conn.execute("PRAGMA busy_timeout = 8000")
+    except sqlite3.Error:
         pass
     return conn
 
@@ -310,10 +342,13 @@ def load_accounts(conn: sqlite3.Connection) -> dict[str, list[dict]]:
 
 
 def update_account_quota(conn: sqlite3.Connection, platform: str, account_id: str, quota: dict):
-    """只更新某个 cockpit 只读账号的额度摘要，不重写整个平台。"""
+    """只更新某个只读账号的额度摘要，不重写整个平台；账号行尚未同步时先补一条占位记录。"""
     now = datetime.now().isoformat(timespec="seconds")
-    conn.execute("UPDATE accounts SET quota = ?, updated_at = ? WHERE platform = ? AND account_id = ?",
-                 (json.dumps(quota, ensure_ascii=False), now, platform, account_id))
+    conn.execute(
+        "INSERT INTO accounts (platform, account_id, name, plan, quota, updated_at) VALUES (?,?,?,'',?,?)"
+        " ON CONFLICT(platform, account_id) DO UPDATE SET quota=excluded.quota, updated_at=excluded.updated_at",
+        (platform, account_id, account_id, json.dumps(quota, ensure_ascii=False), now),
+    )
     conn.commit()
 
 
@@ -474,18 +509,23 @@ def log_checkin(conn: sqlite3.Connection, platform: str, account_id: str, accoun
     """为只读账号（Cockpit 托管）记录一次签到结果，供签到历史使用；同一天成功记录去重。"""
     now = datetime.now()
     today = now.date().isoformat()
+    vals = (now.isoformat(timespec="seconds"), today, platform, account_id,
+            account_name or account_id, action, status, (message or "")[:300], credit)
     if status in ("success", "already_checked"):
-        row = conn.execute(
-            "SELECT 1 FROM checkin_logs WHERE account_id=? AND date=? AND status IN ('success','already_checked') LIMIT 1",
-            (account_id, today)).fetchone()
-        if row:
-            return
-    conn.execute(
-        "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action, status, message, credit)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
-        (now.isoformat(timespec="seconds"), today, platform, account_id,
-         account_name or account_id, action, status, (message or "")[:300], credit),
-    )
+        # 单条 INSERT ... WHERE NOT EXISTS 在写锁内原子判重，避免并发请求重复写成功记录。
+        conn.execute(
+            "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action, status, message, credit)"
+            " SELECT ?,?,?,?,?,?,?,?,?"
+            " WHERE NOT EXISTS (SELECT 1 FROM checkin_logs WHERE account_id=? AND date=?"
+            " AND status IN ('success','already_checked') LIMIT 1)",
+            (*vals, account_id, today),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action, status, message, credit)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            vals,
+        )
     conn.commit()
 
 

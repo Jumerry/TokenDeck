@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import re
-import ssl
 import threading
 import time
 import urllib.error
@@ -20,7 +19,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
-from . import aesgcm, mm_oauth, transfer
+from . import aesgcm, mm_oauth, sslctx, transfer
 
 PLATFORM = "minimaxcode"
 ACCOUNT_DIR = "minimax_code_accounts"
@@ -33,17 +32,8 @@ _LOCK = threading.Lock()
 _TOKEN_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, list[dict]]] = {}
 _TTL = 20.0
-_SSL = None
-
-
-def _ssl_ctx():
-    global _SSL
-    if _SSL is None:
-        try:
-            _SSL = ssl.create_default_context()
-        except Exception:
-            _SSL = ssl._create_unverified_context()
-    return _SSL
+# 统一走跨平台信任库回退，共享 sslctx 懒加载上下文（修复 PyInstaller 打包版 CA 路径失效）
+_ssl_ctx = sslctx.default_context
 
 
 def _parse_account(path: str, key: str) -> dict | None:
@@ -112,6 +102,11 @@ def read_cockpit_accounts(force: bool = False) -> list[dict]:
 def clear_cache() -> None:
     with _LOCK:
         _CACHE.pop(PLATFORM, None)
+    try:
+        from . import ro_common
+        ro_common.invalidate_ro_cache(PLATFORM)
+    except Exception:
+        pass
 
 
 def read_accounts(force: bool = False, strict: bool = False) -> list[dict]:
@@ -162,11 +157,9 @@ def _local_auth_files() -> list[tuple[str, str]]:
 
 
 def _local_identity(region: str) -> dict:
+    from . import ospaths
     home = os.path.expanduser("~")
-    if os.name == "nt":
-        base = os.path.join(os.environ.get("APPDATA") or home, "MiniMax")
-    else:
-        base = os.path.join(home, "Library", "Application Support", "MiniMax")
+    base = os.path.join(ospaths.app_support_base(home), "MiniMax")
     candidates = []
     if region == "intl":
         candidates.append(os.path.join(base, "minimax-agent-intl-config.json"))
@@ -241,6 +234,11 @@ def read_local_accounts(force: bool = False) -> list[dict]:
                     if not name:
                         name = email or uid
                     aid = f"minimax_code_{hashlib.md5(uid.encode('utf-8')).hexdigest()}"
+                    try:
+                        generation = int(rec.get("generation") or 0)
+                    except (TypeError, ValueError):
+                        generation = 0
+                    login_epoch = str(rec.get("loginEpoch") or rec.get("login_epoch") or "")
                     acc = {
                         "id": aid,
                         "account_id": aid,
@@ -259,6 +257,9 @@ def read_local_accounts(force: bool = False) -> list[dict]:
                         "source": "local",
                         "source_file": path,
                         "storage_key": str(key),
+                        "generation": generation,
+                        "login_epoch": login_epoch,
+                        "source_mtime": float(st.st_mtime),
                     }
                     if acc["uid"] not in [x["uid"] for x in items]:
                         items.append(acc)
@@ -268,6 +269,36 @@ def read_local_accounts(force: bool = False) -> list[dict]:
                 seen.add(a["uid"])
                 out.append(a)
     return out
+
+
+def current_local_account(force: bool = False) -> dict | None:
+    """本机 MiniMax Code 客户端当前使用的账号（最多返回一个）。
+
+    `auth.json` 的 records 可能保留历史登录记录；按文件修改时间、`generation`、
+    token 到期时间取最新的一条，避免界面出现多个「当前使用」徽章。
+    """
+    rows = [a for a in read_local_accounts(force=force) if str(a.get("source") or "") == "local"]
+    if not rows:
+        return None
+
+    def _rank(a: dict) -> tuple:
+        try:
+            gen = int(a.get("generation") or 0)
+        except (TypeError, ValueError):
+            gen = 0
+        try:
+            exp = int(a.get("expires_at") or 0)
+        except (TypeError, ValueError):
+            exp = 0
+        mt = float(a.get("source_mtime") or 0)
+        try:
+            mt = max(mt, os.path.getmtime(a.get("source_file") or ""))
+        except OSError:
+            pass
+        return (mt, gen, exp)
+
+    best = max(rows, key=_rank)
+    return dict(best)
 
 
 def _imported(strict: bool = False) -> list[dict]:
@@ -566,45 +597,11 @@ def refresh_status(platform: str) -> dict:
 
 def persist_status(conn, items: dict, today: str | None = None) -> None:
     """把签到状态和明确的登录失效状态写入本工具库；网络错误不误标失效。"""
-    from . import store
-
-    day = today or date.today().isoformat()
-    existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(PLATFORM) or [])}
-    now_ts = int(time.time())
-    for aid, st in (items or {}).items():
-        aid = str(aid or "")
-        if not aid or not isinstance(st, dict):
-            continue
-        own = store.ro_checkin_state(conn).get(f"{PLATFORM}::{aid}") or {}
-        same_day_success = own.get("date") == day and own.get("status") == "success"
-        status = str(st.get("status") or "").strip().lower()
-        checked = bool(st.get("today_checked_in")) or status in ("success", "already_checked")
-        if st.get("ok") and checked:
-            # 当天已签到成功时保留 success，不被后续状态刷新覆盖成 already_checked。
-            if not same_day_success:
-                store.set_ro_checkin_state(conn, PLATFORM, aid, day, "already_checked",
-                                           st.get("today_credit") or st.get("credit"), "今日已签到")
-        elif st.get("ok") and (st.get("active") is False or status == "inactive"):
-            if not same_day_success:
-                store.set_ro_checkin_state(conn, PLATFORM, aid, day, "inactive", None, "当前不可签到")
-        elif st.get("ok") and st.get("today_checked_in") is False:
-            # 仅在状态接口明确给出“今日未签到”时清理陈旧状态，避免缺少字段的 checkin 结果误清。
-            if own.get("date") == day and own.get("status") != "success":
-                store.clear_ro_checkin_state(conn, PLATFORM, aid)
-
-        oldq = dict((existing.get(aid) or {}).get("quota") or {})
-        if st.get("ok"):
-            if oldq.get("status") == "invalid":
-                oldq["status"] = "available" if oldq.get("remaining") is not None else "ok"
-                oldq.pop("error", None)
-                oldq["checked_at"] = now_ts
-                store.update_account_quota(conn, PLATFORM, aid, oldq)
-        elif st.get("auth") or _is_auth_message(st.get("message"), st.get("code")):
-            oldq["status"] = "invalid"
-            oldq["error"] = str(st.get("message") or "登录已过期，请点击重新授权")[:300]
-            oldq["checked_at"] = now_ts
-            store.update_account_quota(conn, PLATFORM, aid, oldq)
-
+    from . import ro_common
+    ro_common.write_status(conn, PLATFORM, items, today,
+                           already_msg="今日已签到",
+                           auth_default_msg="登录已过期，请点击重新授权",
+                           auth_check=lambda st: _is_auth_message(st.get("message"), st.get("code")))
 
 def _ms_to_date(ms) -> str:
     try:
@@ -615,6 +612,16 @@ def _ms_to_date(ms) -> str:
 
 _PLAN_CACHE: dict[str, tuple[float, str]] = {}
 _PLAN_TTL = 1800.0
+
+
+def _plan_cache_set(key: str, now: float, plan: str) -> None:
+    """写入套餐缓存并清理过期/超量条目，避免 token 轮换后缓存无限增长。"""
+    for k in [k for k, v in _PLAN_CACHE.items() if now - v[0] >= _PLAN_TTL]:
+        _PLAN_CACHE.pop(k, None)
+    if len(_PLAN_CACHE) >= 256:
+        oldest = min(_PLAN_CACHE, key=lambda k: _PLAN_CACHE[k][0])
+        _PLAN_CACHE.pop(oldest, None)
+    _PLAN_CACHE[key] = (now, plan)
 
 
 def _normalize_minimax_tier(tier: str) -> str:
@@ -666,7 +673,7 @@ def _membership_plan(acc: dict, timeout: int = 15) -> str:
                     plan = "会员"
                 else:
                     plan = "免费版"
-                _PLAN_CACHE[key] = (now, plan)
+                _plan_cache_set(key, now, plan)
                 return plan
     except Exception:
         pass
@@ -688,7 +695,7 @@ def _membership_plan(acc: dict, timeout: int = 15) -> str:
             vexp //= 1000
         active = vtype > 0 and (not vexp or vexp > now)
         plan = "会员" if active else "免费版"
-        _PLAN_CACHE[key] = (now, plan)
+        _plan_cache_set(key, now, plan)
         return plan
     except Exception:
         return hit[1] if hit else ""

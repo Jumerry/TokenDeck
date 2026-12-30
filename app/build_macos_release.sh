@@ -6,7 +6,8 @@ VERSION="${1:-$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$ROOT/wooldash/version.
 VERSION="${VERSION:-0.0.0}"
 cd "$ROOT"
 
-bash app/build.sh
+# 发布包必须同时内置 arm64 / x86_64 后端，避免 Intel Mac 无可用后端
+REQUIRE_UNIVERSAL_BACKEND=1 bash app/build.sh
 
 REL="$ROOT/release"
 rm -rf "$REL/macos-stage"

@@ -16,7 +16,7 @@ let OV = null, ACC = null, TASKS = null, APPS = null;
 let IMPORT_STATE = null; // { platform, items, selected:Set }
 let JSON_IMPORT_STATE = null; // { platform }
 let EXPORT_STATE = null; // { platform, res, doc }
-let LOGIN = { id: null, url: null, timer: null, mode: "add", oauth: false, reauth: null };
+let LOGIN = { id: null, url: null, timer: null, closeTimer: null, gen: 0, mode: "add", oauth: false, reauth: null };
 const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 // 可直接读取官方客户端本地登录文件的平台；其它平台的“本机账号导入”走 Cockpit 备份数据。
 const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong"];
@@ -1147,11 +1147,13 @@ function renderAccounts() {
       ? `到期 ${esc(exp.slice(5, 10))}${dleft != null ? ` · ${dleft < 0 ? "已过期" : dleft === 0 ? "今天" : dleft + " 天后"}` : ""}`
       : (total != null ? "无固定到期时间" : "");
     const dispName = a.alias || a.name || "TRAE 账号";
-    return `<div class="q-card q-card-managed ${invalid ? "bad" : ""}" data-id="${a.id}">
+    const isCurrent = !!a.current;
+    const curBadge = isCurrent ? `<span class="cur-badge" title="本机客户端当前正在使用的账号">当前使用</span>` : "";
+    return `<div class="q-card q-card-managed ${invalid ? "bad" : ""}${isCurrent ? " q-card-current" : ""}" data-id="${a.id}">
       <div class="q-top">
         ${cardAvatarHtml(a.platform, meta, dispName)}
         <div class="q-id">
-          <div class="q-name-line"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${a.tag ? `<span class="acc-tag">${esc(a.tag)}</span>` : ""}${planBadge}<button class="q-name-edit" type="button" data-act="rename-account" data-kind="managed" data-pf="${esc(a.platform)}" data-acc="${esc(a.id)}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" title="重命名 / 设置标签">${PENCIL_SVG}</button></div>
+          <div class="q-name-line"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${curBadge}${a.tag ? `<span class="acc-tag">${esc(a.tag)}</span>` : ""}${planBadge}<button class="q-name-edit" type="button" data-act="rename-account" data-kind="managed" data-pf="${esc(a.platform)}" data-acc="${esc(a.id)}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" title="重命名 / 设置标签">${PENCIL_SVG}</button></div>
           <div class="q-sub" title="${esc(meta.label)} · ID ${esc(a.uid || "—")}">${esc(meta.label)} · ${esc(a.uid || "—")}</div>
         </div>
         ${pct != null ? `<span class="q-pct ${pctCls}">${pct}%</span>` : `<span class="status-pill ${statusCls}"><i></i>${statusTxt}</span>`}
@@ -1200,11 +1202,13 @@ function renderAccounts() {
     const site = PLATFORM_SITE[pid] || "";
     const dispName = a.alias || a.name || "—";
     const ckDone = ["success", "already_checked"].includes(a.checkin?.status);
-    return `<div class="q-card q-card-managed q-card-ro ${invalid || failed ? "bad" : ""}">
+    const isCurrent = !!a.current;
+    const curBadge = isCurrent ? `<span class="cur-badge" title="本机客户端当前正在使用的账号">当前使用</span>` : "";
+    return `<div class="q-card q-card-managed q-card-ro ${invalid || failed ? "bad" : ""}${isCurrent ? " q-card-current" : ""}">
       <div class="q-top">
         ${cardAvatarHtml(pid, meta, dispName)}
         <div class="q-id">
-          <div class="q-name-line"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${a.tag ? `<span class="acc-tag">${esc(a.tag)}</span>` : ""}${cleanPlanText(a.plan) ? `<span class="tier-badge ${isPaidPlanText(a.plan) ? "pro" : "free"}">${esc(cleanPlanText(a.plan))}</span>` : ""}<button class="q-name-edit" type="button" data-act="rename-account" data-kind="ro" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" title="重命名 / 设置标签">${PENCIL_SVG}</button></div>
+          <div class="q-name-line"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${curBadge}${a.tag ? `<span class="acc-tag">${esc(a.tag)}</span>` : ""}${cleanPlanText(a.plan) ? `<span class="tier-badge ${isPaidPlanText(a.plan) ? "pro" : "free"}">${esc(cleanPlanText(a.plan))}</span>` : ""}<button class="q-name-edit" type="button" data-act="rename-account" data-kind="ro" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" title="重命名 / 设置标签">${PENCIL_SVG}</button></div>
           <div class="q-sub">${esc(cg?.label || meta.label)}</div>
         </div>
         ${invalid ? `<span class="status-pill bad"><i></i>登录失效</span>` : failed ? `<span class="status-pill bad"><i></i>查询失败</span>` : pct != null ? `<span class="q-pct ${pctCls}">${pct}%</span>` : (!hasNum ? `<span class="status-pill gray"><i></i>无余额数据</span>` : "")}
@@ -1245,6 +1249,7 @@ function renderAccounts() {
     const sortItems = [
       ...mList.map((a) => ({
         kind: "m", a,
+        current: !!a.current,
         rem: a.credit_detail?.total != null ? a.credit_detail.total : null,
         exp: creditEarliestExpiry(a.credit_detail),
         done: !!a.passed,
@@ -1254,6 +1259,7 @@ function renderAccounts() {
         const bad = ["invalid", "error", "failed"].includes(a.status) || ["error", "invalid"].includes(a.quota_status);
         return {
           kind: "c", a,
+          current: !!a.current,
           rem: bad ? null : (a.remaining != null ? a.remaining : null),
           exp: bad ? null : (a.next_expiry || null),
           done: ["success", "already_checked", "inactive"].includes(a.checkin?.status),
@@ -1261,26 +1267,26 @@ function renderAccounts() {
         };
       }),
     ];
-    if (sortKey !== "default") {
-      const ts = (v) => { const d = parseDate(v); return d ? d.getTime() : null; };
-      const numCmp = (av, bv, desc) => {
-        if (av == null && bv == null) return 0;
-        if (av == null) return 1;
-        if (bv == null) return -1;
-        return desc ? bv - av : av - bv;
-      };
-      sortItems.sort((x, y) => {
-        let r = 0;
-        if (sortKey === "rem_desc") r = numCmp(x.rem, y.rem, true);
-        else if (sortKey === "rem_asc") r = numCmp(x.rem, y.rem, false);
-        else if (sortKey === "exp_asc") r = numCmp(ts(x.exp), ts(y.exp), false);
-        else if (sortKey === "exp_desc") r = numCmp(ts(x.exp), ts(y.exp), true);
-        else if (sortKey === "todo") r = x.done === y.done ? numCmp(x.rem, y.rem, true) : (x.done ? 1 : -1);
-        else if (sortKey === "name") r = String(x.name).localeCompare(String(y.name), "zh-Hans-CN", { numeric: true, sensitivity: "base" });
-        if (r !== 0) return r;
-        return x.kind === y.kind ? 0 : (x.kind === "m" ? -1 : 1);
-      });
-    }
+    const ts = (v) => { const d = parseDate(v); return d ? d.getTime() : null; };
+    const numCmp = (av, bv, desc) => {
+      if (av == null && bv == null) return 0;
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      return desc ? bv - av : av - bv;
+    };
+    sortItems.sort((x, y) => {
+      // 当前客户端正在使用的账号始终排在最前，其余再按所选规则排序
+      if (x.current !== y.current) return x.current ? -1 : 1;
+      let r = 0;
+      if (sortKey === "rem_desc") r = numCmp(x.rem, y.rem, true);
+      else if (sortKey === "rem_asc") r = numCmp(x.rem, y.rem, false);
+      else if (sortKey === "exp_asc") r = numCmp(ts(x.exp), ts(y.exp), false);
+      else if (sortKey === "exp_desc") r = numCmp(ts(x.exp), ts(y.exp), true);
+      else if (sortKey === "todo") r = x.done === y.done ? numCmp(x.rem, y.rem, true) : (x.done ? 1 : -1);
+      else if (sortKey === "name") r = String(x.name).localeCompare(String(y.name), "zh-Hans-CN", { numeric: true, sensitivity: "base" });
+      if (r !== 0) return r;
+      return x.kind === y.kind ? 0 : (x.kind === "m" ? -1 : 1);
+    });
     const cards = sortItems.map((it) => it.kind === "m" ? managedCardHtml(it.a) : readOnlyCardHtml(it.a, cg, meta, pid)).join("");
     const cOk = cAll.filter((a) => !["invalid", "error", "failed"].includes(a.status) && !["error", "invalid"].includes(a.quota_status));
     const cap = mAll.reduce((s, a) => s + (a.credit_detail?.total != null ? a.credit_detail.total : 0), 0)
@@ -2854,6 +2860,7 @@ function renderPlatformSettings() {
     const app = info?.app;
     const auto = info?.auto_app;
     const custom = !!info?.custom;
+    const isWin = info?.os === "windows";
     const appName = info?.app_name || "未检测到本机应用";
     const stateBadge = custom
       ? `<span class="ps-badge custom">使用自定义路径</span>`
@@ -2863,7 +2870,7 @@ function renderPlatformSettings() {
       ? `已使用你选择的应用路径（自动检测结果：${auto ? esc(auto) : "未检测到"}）。打开该平台时会启动这个应用。`
       : app
         ? `已在本机找到「${esc(appName)}」，打开该平台时会直接启动它。`
-        : `未在本机 Applications 目录找到 ${esc((info?.fallback_names || []).map((n) => n.replace(/\.app$/, "")).join(" / ") || "对应应用")}。可点「选择应用…」手动指定 .app，或点「打开」用默认浏览器访问官网。`;
+        : `未在本机${isWin ? "" : " Applications 目录"}找到 ${esc((info?.fallback_names || []).map((n) => n.replace(/\.app$/, "")).join(" / ") || "对应应用")}。可点「选择应用…」手动指定 ${isWin ? ".exe / 快捷方式" : ".app"}，或点「打开」用默认浏览器访问官网。`;
     return `<div class="ps-card">
       <div class="ps-card-head"><div class="ps-card-title">应用与路径</div>${stateBadge}</div>
       <div class="ps-appline ${app ? "" : "miss"}">
@@ -2872,7 +2879,7 @@ function renderPlatformSettings() {
       </div>
       <p class="ps-hint">${hint}</p>
       <div class="ps-input-row">
-        <input id="ps-path-input" type="text" spellcheck="false" autocomplete="off" placeholder="/Applications/xxx.app" value="${esc(info?.custom_raw || app || "")}">
+        <input id="ps-path-input" type="text" spellcheck="false" autocomplete="off" placeholder="${isWin ? "C:\\Users\\...\\App.exe" : "/Applications/xxx.app"}" value="${esc(info?.custom_raw || app || "")}">
         <button class="btn" type="button" data-ps-act="save-path" ${busy ? "disabled" : ""}>保存路径</button>
       </div>
       <div class="ps-btns">
@@ -4182,7 +4189,7 @@ function renderSessionGroups() {
     const meta = platformMetaOf(g.platform);
     const collapsed = !isFiltering && SESS_COLLAPSED.has(g.key);
     const rows = sessGroupSorted(g.rows);
-    const cwdName = g.cwd ? (g.cwd.split("/").filter(Boolean).pop() || g.cwd) : "未知目录";
+    const cwdName = g.cwd ? (g.cwd.split(/[\\/]/).filter(Boolean).pop() || g.cwd) : "未知目录";
     const canRebind = ["workbuddy", "workbuddy_ai", "codebuddy_cn"].includes(g.platform) && g.cwd;
     const isCloud = (r) => String(r.transport || "").toLowerCase() === "cloud";
     const canDelWorkspace = !!g.cwd && g.rows.some((r) => !r.legacy && !isCloud(r));
@@ -4366,7 +4373,7 @@ function openSessionDelete(opts) {
   if (o.mode === "workspace") {
     const rows = (SESS?.items || []).filter((it) => it.platform === plat && (it.cwd || "") === (o.cwd || ""));
     if (!rows.length) { toast("此目录下已没有可删除的会话", 2800); return; }
-    const cwdName = o.cwd ? (o.cwd.split("/").filter(Boolean).pop() || o.cwd) : "未知目录";
+    const cwdName = o.cwd ? (o.cwd.split(/[\\/]/).filter(Boolean).pop() || o.cwd) : "未知目录";
     SESS_DELETE = { mode: "workspace", platform: plat, cwd: o.cwd || "", count: rows.length, title: cwdName };
     $("#sdel-title").textContent = "删除整个目录的会话";
     $("#sdel-desc").textContent = "即将删除该工作目录下的全部本地会话记录与消息文件";
@@ -4647,6 +4654,7 @@ function setAddIcon(pid, meta) {
 
 function clearLoginTimer() {
   if (LOGIN.timer) { clearInterval(LOGIN.timer); LOGIN.timer = null; }
+  if (LOGIN.closeTimer) { clearTimeout(LOGIN.closeTimer); LOGIN.closeTimer = null; }
 }
 
 function resetLoginState() {
@@ -4654,6 +4662,19 @@ function resetLoginState() {
   LOGIN.startedAt = 0; LOGIN.checking = false; LOGIN.appPath = ""; LOGIN.appUrl = "";
   LOGIN.oauth = false; LOGIN.mode = "add"; LOGIN.reauth = null;
   LOGIN.provider = null; LOGIN.userCode = ""; LOGIN.timerMs = 0; LOGIN.pollBusy = false;
+  LOGIN.closeTimer = null;
+  // 每次打开/关闭登录弹窗递增会话代次，防止旧的自动关闭/轮询回调作用到新弹窗
+  LOGIN.gen = (LOGIN.gen || 0) + 1;
+}
+
+function scheduleCloseLogin(delay) {
+  const gen = LOGIN.gen;
+  if (LOGIN.closeTimer) { clearTimeout(LOGIN.closeTimer); LOGIN.closeTimer = null; }
+  LOGIN.closeTimer = setTimeout(() => {
+    LOGIN.closeTimer = null;
+    if (LOGIN.gen !== gen) return;
+    if (!$("#modal-login").hidden) closeLogin();
+  }, delay);
 }
 
 function setLoginCodeVisible(show, code) {
@@ -5151,6 +5172,7 @@ async function pollOAuth() {
   if (!LOGIN.id || !LOGIN.oauth) return;
   if (LOGIN.pollBusy) return;
   const lid = LOGIN.id;
+  const gen = LOGIN.gen;
   LOGIN.pollBusy = true;
   try {
     const pollPath = LOGIN.provider === "minimax"
@@ -5161,7 +5183,7 @@ async function pollOAuth() {
           ? `/api/accounts/huaweiyundao/login/poll?id=${encodeURIComponent(lid)}`
           : `/api/accounts/oauth/poll?id=${encodeURIComponent(lid)}`;
     const r = await api(pollPath);
-    if (LOGIN.id !== lid) return;
+    if (LOGIN.id !== lid || LOGIN.gen !== gen) return;
     if (r.status === "pending") {
       if (LOGIN.provider === "minimax" && Number(r.interval_seconds) > 0) {
         const ms = Math.max(2, Number(r.interval_seconds)) * 1000;
@@ -5175,6 +5197,7 @@ async function pollOAuth() {
     }
     if (r.status === "done") {
       clearLoginTimer();
+      LOGIN.oauth = false; // 已完成：关闭弹窗时不再发送取消请求，旧轮询也不会再发
       const isReauth = LOGIN.mode === "reauth";
       $("#login-steps").hidden = true;
       $("#login-done").hidden = false;
@@ -5187,11 +5210,12 @@ async function pollOAuth() {
         const [ov, acc, tasks] = await Promise.all([
           api("/api/overview"), api("/api/accounts"), api("/api/tasks").catch(() => null),
         ]);
+        if (LOGIN.gen !== gen) return;
         OV = ov; ACC = acc; if (tasks) TASKS = tasks;
         renderDash(); renderAccounts(); if (tasks) renderTasks(); renderPlatformNav();
         if (!$("#modal-credits").hidden) renderCreditModal();
       } catch (_) {}
-      setTimeout(closeLogin, r.warning ? 2200 : 1000);
+      if (LOGIN.gen === gen) scheduleCloseLogin(r.warning ? 2200 : 1000);
     } else if (r.status === "error" || r.status === "expired") {
       failLogin(r.error || "授权失败，请重试");
     }
@@ -5202,16 +5226,20 @@ async function pollOAuth() {
 async function pollLogin() {
   if (LOGIN.oauth) { return pollOAuth(); }
   if (!LOGIN.id) return;
+  const lid = LOGIN.id, gen = LOGIN.gen;
   try {
-    const r = await api(`/api/accounts/trae/login/poll?id=${encodeURIComponent(LOGIN.id)}`);
+    const r = await api(`/api/accounts/trae/login/poll?id=${encodeURIComponent(lid)}`);
+    if (LOGIN.id !== lid || LOGIN.gen !== gen) return;
     if (r.status === "done") {
       clearLoginTimer();
       $("#login-steps").hidden = true;
       $("#login-done").hidden = false;
       toast("账号已添加");
-      ACC = await api("/api/accounts");
+      const acc = await api("/api/accounts");
+      if (LOGIN.gen !== gen) return;
+      ACC = acc;
       renderAccounts();
-      setTimeout(closeLogin, 900);
+      scheduleCloseLogin(900);
       loadAll().catch(() => {});
     } else if (r.status === "error" || r.status === "expired") {
       failLogin(r.error || "登录失败，请重试");
@@ -5221,6 +5249,7 @@ async function pollLogin() {
 
 async function pollPlatformLogin(manual) {
   const pid = LOGIN.pid;
+  const gen = LOGIN.gen;
   if (!pid || LOGIN.checking) return;
   if (ADD_MODAL?.pid !== pid || $("#modal-login").hidden) return;
   const syncBtn = $("#btn-wait-sync");
@@ -5228,19 +5257,21 @@ async function pollPlatformLogin(manual) {
   if (manual && syncBtn) syncBtn.disabled = true;
   try {
     const r = await api("/api/platform-sync", { platform: pid });
-    if (LOGIN.pid !== pid || ADD_MODAL?.pid !== pid || $("#modal-login").hidden) return;
+    if (LOGIN.pid !== pid || LOGIN.gen !== gen || ADD_MODAL?.pid !== pid || $("#modal-login").hidden) return;
     const ids = Array.isArray(r.ids) ? r.ids : [];
     const base = new Set(LOGIN.baseline || []);
     const fresh = ids.filter((x) => !base.has(x));
     if (fresh.length) {
       await Promise.all(fresh.map((aid) => api("/api/ro/refresh", { platform: pid, account_id: aid }).catch(() => null)));
+      if (LOGIN.gen !== gen) return;
       clearLoginTimer();
       $("#login-steps").hidden = true;
       $("#login-done").hidden = false;
       toast(`账号已添加（${fresh.length} 个）`);
       await loadAll().catch(() => {});
+      if (LOGIN.gen !== gen) return;
       if (VIEW === "accounts") renderAccounts();
-      setTimeout(closeLogin, 900);
+      scheduleCloseLogin(900);
       return;
     }
     if (manual) toast("暂未检测到新登录的账号，请在客户端完成登录后再试");
@@ -5566,9 +5597,14 @@ document.addEventListener("click", async (e) => {
     }
     if (act === "delete") {
       if (!confirm("确定删除这个账号？本机保存的登录态会一并删除。")) return;
-      await api(`/api/accounts/${id}`, null, "DELETE");
-      toast("已删除");
-      ACC = await api("/api/accounts"); renderAccounts(); loadAll().catch(() => {});
+      try {
+        const r = await api(`/api/accounts/${id}`, null, "DELETE");
+        if (!r || r.ok === false) throw new Error((r && r.error) || "删除失败");
+        toast("已删除");
+        ACC = await api("/api/accounts"); renderAccounts(); loadAll().catch(() => {});
+      } catch (err) {
+        toast("删除失败：" + (err && err.message ? err.message : "未知错误"), 3200);
+      }
       return;
     }
     if (act === "open-app") { openPlatform(actBtn.dataset.pf, actBtn); return; }

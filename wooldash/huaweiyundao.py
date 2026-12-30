@@ -18,14 +18,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html as html_mod
 import json
 import os
 import re
 import secrets
 import shutil
-import ssl
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -37,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import codearts_crypto as crypto
+from . import codearts_crypto as crypto, ospaths, sslctx
 
 PLATFORM = "huaweiyundao"
 BASE_HOST = "snap-access.cn-north-4.myhuaweicloud.com"
@@ -47,15 +48,10 @@ TZ = "Asia/Shanghai"
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-if os.name == "nt":
-    _APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
-    DEFAULT_STATE_DB = os.path.join(
-        _APPDATA, "CodeArts Agent", "User", "globalStorage", "state.vscdb"
-    )
-else:
-    DEFAULT_STATE_DB = os.path.expanduser(
-        "~/Library/Application Support/CodeArts Agent/User/globalStorage/state.vscdb"
-    )
+# macOS: ~/Library/Application Support；Windows: %APPDATA%；Linux: ~/.config
+DEFAULT_STATE_DB = os.path.join(
+    ospaths.app_support_base(), "CodeArts Agent", "User", "globalStorage", "state.vscdb"
+)
 STATE_DB = os.environ.get("CODEARTS_STATE_DB") or DEFAULT_STATE_DB
 KEYCHAIN_SERVICE = "CodeArts Agent Safe Storage"
 KEYCHAIN_ACCOUNTS = ("CodeArts Agent", "CodeArts Agent Key")
@@ -74,7 +70,7 @@ ELIGIBLE_STATUSES = ("", "ELIGIBLE", "CLAIMABLE", "AVAILABLE", "PENDING")
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, list[dict]]] = {}
 _TTL = 15.0
-_SSL = None
+_ssl_ctx = sslctx.default_context
 _KEYCHAIN_PW: str | None = None
 _KEYCHAIN_TRIED = 0.0
 _SIG_LOCK = threading.Lock()
@@ -82,13 +78,6 @@ _REFRESH_LOCKS: dict[str, threading.Lock] = {}
 _REFRESH_LOCKS_GUARD = threading.Lock()
 _LAST_REFRESH: dict[str, float] = {}
 _KEYCHAIN_RETRY_SECONDS = 30.0
-
-
-def _ssl_ctx():
-    global _SSL
-    if _SSL is None:
-        _SSL = ssl.create_default_context()
-    return _SSL
 
 
 def _state_db_path() -> str:
@@ -104,7 +93,8 @@ def _read_state_rows() -> dict[str, str]:
     keys = (SESSION_SECRET_KEY, SNAP_STATE_KEY)
 
     def _query(db_path: str) -> dict[str, str]:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+        from . import ospaths
+        con = ospaths.sqlite_connect_ro(db_path, timeout=3)
         try:
             marks = ",".join("?" for _ in keys)
             rows = con.execute(f"SELECT key, value FROM ItemTable WHERE key IN ({marks})", keys).fetchall()
@@ -141,6 +131,8 @@ def _read_state_rows() -> dict[str, str]:
 
 def _keychain_password() -> str:
     global _KEYCHAIN_PW, _KEYCHAIN_TRIED
+    if sys.platform != "darwin":
+        return ""  # Windows/Linux 没有 macOS Keychain（Windows 走 DPAPI）
     with _SIG_LOCK:
         if _KEYCHAIN_PW:
             return _KEYCHAIN_PW
@@ -224,6 +216,20 @@ def _account_from_session(sess: dict, source: str = "local") -> dict | None:
     }
 
 
+def _windows_safe_storage_decrypt(blob: bytes) -> bytes:
+    """Windows Electron safeStorage：v10 前缀 + DPAPI（CryptUnprotectData）。"""
+    from . import winapi
+    if not blob:
+        raise ValueError("空密文")
+    payload = blob[3:] if blob[:3] in (b"v10", b"v11") else blob
+    plain = winapi.dpapi_unprotect(payload)
+    if plain is None and payload is not blob:
+        plain = winapi.dpapi_unprotect(blob)
+    if plain is None:
+        raise ValueError("DPAPI 解密失败")
+    return plain
+
+
 def read_local_account() -> dict | None:
     rows = _read_state_rows()
     if not rows:
@@ -233,9 +239,15 @@ def read_local_account() -> dict | None:
         try:
             obj = json.loads(raw)
             buf = bytes(obj.get("data") or []) if isinstance(obj, dict) else bytes(obj or [])
-            pw = _keychain_password()
-            if buf and pw:
-                plain = crypto.electron_safe_storage_decrypt(buf, [pw])
+            plain = b""
+            if buf:
+                if os.name == "nt":
+                    plain = _windows_safe_storage_decrypt(buf)
+                else:
+                    pw = _keychain_password()
+                    if pw:
+                        plain = crypto.electron_safe_storage_decrypt(buf, [pw])
+            if plain:
                 sess = json.loads(plain.decode("utf-8"))
                 acc = _account_from_session(sess, source="local")
                 if acc and (acc.get("access_key") or acc.get("security_token")):
@@ -408,6 +420,11 @@ def _merge_accounts(local: list[dict], imported: list[dict], now: float) -> list
 def clear_cache() -> None:
     with _LOCK:
         _CACHE.pop(PLATFORM, None)
+    try:
+        from . import ro_common
+        ro_common.invalidate_ro_cache(PLATFORM)
+    except Exception:
+        pass
 
 
 def read_accounts(force: bool = False, strict: bool = False) -> list[dict]:
@@ -622,7 +639,10 @@ def _refresh_token(acc: dict, force: bool = False) -> dict:
         _persist_account(acc)
         _update_cache(acc)
         with _REFRESH_LOCKS_GUARD:
-            _LAST_REFRESH[aid] = time.time()
+            now_ts = time.time()
+            for k in [k for k, ts in _LAST_REFRESH.items() if now_ts - float(ts or 0) > 3600]:
+                _LAST_REFRESH.pop(k, None)
+            _LAST_REFRESH[aid] = now_ts
         return {"ok": True, "refreshed": True}
 
 
@@ -1041,41 +1061,12 @@ def refresh_status(platform: str) -> dict:
 
 def persist_status(conn, items: dict, today: str | None = None) -> None:
     """把签到状态和明确的登录失效状态写入本工具库；网络错误不误标失效。"""
-    from . import store
-    day = today or date.today().isoformat()
-    existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(PLATFORM) or [])}
-    now_ts = int(time.time())
-    for aid, st in (items or {}).items():
-        aid = str(aid or "")
-        if not aid or not isinstance(st, dict):
-            continue
-        own = store.ro_checkin_state(conn).get(f"{PLATFORM}::{aid}") or {}
-        same_day_success = own.get("date") == day and own.get("status") == "success"
-        status = str(st.get("status") or "").strip().lower()
-        checked = bool(st.get("today_checked_in")) or status in ("success", "already_checked")
-        if st.get("ok") and checked:
-            if not same_day_success:
-                store.set_ro_checkin_state(conn, PLATFORM, aid, day, "already_checked",
-                                           st.get("today_credit") or st.get("credit"), "今日已领取")
-        elif st.get("ok") and (st.get("active") is False or status == "inactive"):
-            if not same_day_success:
-                store.set_ro_checkin_state(conn, PLATFORM, aid, day, "inactive", None, "当前暂无可领取福利")
-        elif st.get("ok") and st.get("today_checked_in") is False:
-            # 仅在状态接口明确给出“今日未领取”时才清理陈旧状态，避免 checkin 结果缺少字段时误清。
-            if own.get("date") == day and own.get("status") != "success":
-                store.clear_ro_checkin_state(conn, PLATFORM, aid)
-        oldq = dict((existing.get(aid) or {}).get("quota") or {})
-        if st.get("ok"):
-            if oldq.get("status") == "invalid":
-                oldq["status"] = "available" if oldq.get("remaining") is not None else "ok"
-                oldq.pop("error", None)
-                oldq["checked_at"] = now_ts
-                store.update_account_quota(conn, PLATFORM, aid, oldq)
-        elif st.get("auth") or _is_auth_message(st.get("message"), st.get("code")):
-            oldq["status"] = "invalid"
-            oldq["error"] = str(st.get("message") or "华为云码道登录已过期，请打开 CodeArts Agent 重新登录")[:300]
-            oldq["checked_at"] = now_ts
-            store.update_account_quota(conn, PLATFORM, aid, oldq)
+    from . import ro_common
+    ro_common.write_status(conn, PLATFORM, items, today,
+                           already_msg="今日已领取",
+                           inactive_msg="当前暂无可领取福利",
+                           auth_default_msg="华为云码道登录已过期，请打开 CodeArts Agent 重新登录",
+                           auth_check=lambda st: _is_auth_message(st.get("message"), st.get("code")))
 
 
 # ---------- 额度 / 积分 ----------
@@ -1267,19 +1258,30 @@ def _b64u(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
+def _close_login_server(sess: dict | None) -> None:
+    """关闭并释放登录回调 HTTP server；不要在持有 _WEB_LOGIN_LOCK 时调用（shutdown 会阻塞）。"""
+    srv = (sess or {}).pop("server", None)
+    if srv is None:
+        return
+    try:
+        srv.shutdown()
+    except Exception:
+        pass
+    try:
+        srv.server_close()
+    except Exception:
+        pass
+
+
 def _web_login_cleanup() -> None:
     now = time.time()
+    expired = []
     with _WEB_LOGIN_LOCK:
-        expired = [k for k, v in _WEB_LOGINS.items()
-                   if now - float(v.get("created") or 0) > WEB_LOGIN_TTL and v.get("status") != "exchanging"]
-        for k in expired:
-            sess = _WEB_LOGINS.pop(k, None)
-            srv = (sess or {}).get("server")
-            if srv is not None:
-                try:
-                    srv.shutdown()
-                except Exception:
-                    pass
+        for k, v in list(_WEB_LOGINS.items()):
+            if now - float(v.get("created") or 0) > WEB_LOGIN_TTL and v.get("status") != "exchanging":
+                expired.append(_WEB_LOGINS.pop(k, None))
+    for sess in expired:
+        _close_login_server(sess)
 
 
 def _web_user_profile(refresh_token: str) -> dict:
@@ -1394,12 +1396,13 @@ def _web_exchange_code(sess: dict, code: str) -> None:
 def _web_success_html(ok: bool, message: str) -> bytes:
     color = "#12924a" if ok else "#dc2626"
     title = "华为云码道授权成功" if ok else "华为云码道授权失败"
+    safe_msg = html_mod.escape(str(message or "")[:600])
     body = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title}</title>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;background:#f6f8fc;color:#1f2937;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
 <div style="background:#fff;border-radius:16px;padding:32px 36px;box-shadow:0 18px 50px -24px rgba(15,23,42,.35);max-width:420px;text-align:center">
 <div style="width:48px;height:48px;border-radius:50%;background:{color}1a;color:{color};display:flex;align-items:center;justify-content:center;font-size:26px;margin:0 auto 14px">{'✓' if ok else '!'}</div>
 <h2 style="margin:0 0 8px;font-size:18px">{title}</h2>
-<p style="margin:0;color:#6b7280;font-size:13px;line-height:1.6">{message}</p>
+<p style="margin:0;color:#6b7280;font-size:13px;line-height:1.6">{safe_msg}</p>
 </div></body></html>""".encode("utf-8")
     return body
 
@@ -1433,7 +1436,7 @@ def start_login(reauth_account_id: str | None = None) -> dict:
             qs = urllib.parse.parse_qs(parsed.query or "")
             code = (qs.get("code") or [""])[0].strip()
             if not code:
-                err = (qs.get("error_description") or qs.get("error") or ["未收到授权码，可能已取消授权"])[0]
+                err = str((qs.get("error_description") or qs.get("error") or ["未收到授权码，可能已取消授权"])[0])[:200]
                 with _WEB_LOGIN_LOCK:
                     if sess["status"] == "pending":
                         sess["status"] = "error"
@@ -1461,15 +1464,10 @@ def start_login(reauth_account_id: str | None = None) -> dict:
                     if sess["status"] == "pending":
                         sess["status"] = "exchanging"
                 threading.Thread(target=_web_exchange_code, args=(sess, code), daemon=True, name="huawei-web-login").start()
-                srv = sess.get("server")
 
                 def _shutdown():
                     time.sleep(0.3)
-                    try:
-                        if srv is not None:
-                            srv.shutdown()
-                    except Exception:
-                        pass
+                    _close_login_server(sess)
 
                 threading.Thread(target=_shutdown, daemon=True).start()
 
@@ -1505,13 +1503,12 @@ def poll_login(login_id: str) -> dict:
         if time.time() - float(sess.get("created") or 0) > WEB_LOGIN_TTL:
             sess["status"] = "error"
             sess["error"] = "授权超时，请重新发起登录"
-            srv = sess.get("server")
-            if srv is not None:
-                try:
-                    srv.shutdown()
-                except Exception:
-                    pass
-            return {"status": "expired", "error": "授权超时，请重新发起登录"}
+            expired_sess = sess
+        else:
+            expired_sess = None
+    if expired_sess is not None:
+        _close_login_server(expired_sess)
+        return {"status": "expired", "error": "授权超时，请重新发起登录"}
     return {"status": "pending", "interval_seconds": 1.5}
 
 
@@ -1520,10 +1517,5 @@ def cancel_login(login_id: str) -> dict:
         sess = _WEB_LOGINS.pop(str(login_id or ""), None)
     if not sess:
         return {"ok": True}
-    srv = sess.get("server")
-    if srv is not None:
-        try:
-            srv.shutdown()
-        except Exception:
-            pass
+    _close_login_server(sess)
     return {"ok": True}

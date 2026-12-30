@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+import threading
 import time
 
 from . import cockpit, huaweiyundao, mm, store, trae, wb, xiaohuanxiong
@@ -38,6 +39,59 @@ PLATFORM_LABEL = {
 
 def label(platform: str) -> str:
     return PLATFORM_LABEL.get(platform, platform)
+
+
+def _sync_ro_quota_platform(conn, plat: str, mod, label_text: str, info: dict,
+                            with_quota: bool, refresh_status: bool) -> dict:
+    """MiniMax / 华为云码道 / 小浣熊 共用同步逻辑（失败时保留旧额度明细）。"""
+    try:
+        ditems = mod.read_accounts(force=True, strict=True)
+    except Exception as exc:
+        info["ok"] = False
+        info["error"] = f"读取{label_text}账号失败：{exc}"
+        return info
+    if not ditems:
+        store.save_accounts(conn, plat, [], {})
+        return info
+    existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(plat) or [])}
+    items, quota_map = [], {}
+    refreshed_n = invalid_n = failed_n = 0
+    now_ts = int(time.time())
+    for dacc in ditems:
+        aid = dacc["id"]
+        old_row = existing.get(aid) or {}
+        oldq = old_row.get("quota") or {}
+        old_plan = (((oldq.get("raw") or {}).get("plan")
+                     if isinstance(oldq.get("raw"), dict) else "") or old_row.get("plan") or "")
+        plan = old_plan
+        if with_quota:
+            sq = cockpit.summarize_quota(plat, mod.quota(dacc))
+            kind = cockpit.quota_status_kind(sq)
+            if kind == "invalid":
+                invalid_n += 1
+            elif kind == "failed":
+                failed_n += 1
+            else:
+                refreshed_n += 1
+            quota_map[aid] = cockpit.merge_quota_result(oldq, sq, now_ts)
+            nxt_plan = (sq.get("raw") or {}).get("plan") if isinstance(sq.get("raw"), dict) else ""
+            plan = nxt_plan or plan
+        else:
+            quota_map[aid] = oldq
+        items.append({"id": aid, "name": dacc.get("name") or aid,
+                      "plan": plan or "免费版", "tags": []})
+    store.save_accounts(conn, plat, items, quota_map)
+    if refresh_status:
+        try:
+            sts = mod.refresh_status(plat)
+            mod.persist_status(conn, sts.get("items") or {}, date.today().isoformat())
+        except Exception:
+            pass
+    info["accounts"] = len(items)
+    info["ids"] = [i["id"] for i in items]
+    if with_quota:
+        info.update({"refreshed": refreshed_n, "invalid": invalid_n, "failed": failed_n})
+    return info
 
 
 def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool = False,
@@ -96,146 +150,11 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
             info.update({"refreshed": refreshed, "invalid": invalid_n, "failed": failed_n})
         return info
     if plat == mm.PLATFORM:
-        try:
-            ditems = mm.read_accounts(force=True, strict=True)
-        except Exception as exc:
-            info["ok"] = False
-            info["error"] = f"读取 MiniMax 账号失败：{exc}"
-            return info
-        if not ditems:
-            store.save_accounts(conn, plat, [], {})
-            return info
-        existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(plat) or [])}
-        items, quota_map = [], {}
-        refreshed_n = invalid_n = failed_n = 0
-        for dacc in ditems:
-            aid = dacc["id"]
-            old_row = existing.get(aid) or {}
-            oldq = old_row.get("quota") or {}
-            old_plan = ((oldq.get("raw") or {}).get("plan") if isinstance(oldq.get("raw"), dict) else "") or old_row.get("plan") or ""
-            plan_label = ""
-            if with_quota:
-                sq = cockpit.summarize_quota(plat, mm.quota(dacc))
-                st = str(sq.get("status") or "").lower()
-                if st in ("invalid", "reauth", "reauth_required"):
-                    invalid_n += 1
-                elif st in ("error", "failed") or sq.get("error"):
-                    failed_n += 1
-                else:
-                    refreshed_n += 1
-                quota_map[aid] = sq
-                plan_label = (sq.get("raw") or {}).get("plan") if isinstance(sq.get("raw"), dict) else ""
-            else:
-                quota_map[aid] = oldq
-            items.append({"id": aid, "name": dacc["name"], "plan": plan_label or old_plan or "免费版", "tags": []})
-        store.save_accounts(conn, plat, items, quota_map)
-        if refresh_status:
-            try:
-                sts = mm.refresh_status(plat)
-                mm.persist_status(conn, sts.get("items") or {}, date.today().isoformat())
-            except Exception:
-                pass
-        info["accounts"] = len(items)
-        info["ids"] = [i["id"] for i in items]
-        if with_quota:
-            info.update({"refreshed": refreshed_n, "invalid": invalid_n, "failed": failed_n})
-        return info
-
+        return _sync_ro_quota_platform(conn, plat, mm, " MiniMax ", info, with_quota, refresh_status)
     if plat == huaweiyundao.PLATFORM:
-        try:
-            ditems = huaweiyundao.read_accounts(force=True, strict=True)
-        except Exception as exc:
-            info["ok"] = False
-            info["error"] = f"读取华为云码道账号失败：{exc}"
-            return info
-        if not ditems:
-            store.save_accounts(conn, plat, [], {})
-            return info
-        existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(plat) or [])}
-        items, quota_map = [], {}
-        refreshed_n = invalid_n = failed_n = 0
-        for dacc in ditems:
-            aid = dacc["id"]
-            oldq = (existing.get(aid) or {}).get("quota") or {}
-            plan = None
-            if with_quota:
-                raw = huaweiyundao.quota(dacc)
-                sq = cockpit.summarize_quota(plat, raw)
-                st = str(sq.get("status") or "").lower()
-                if st in ("invalid", "reauth", "reauth_required"):
-                    invalid_n += 1
-                elif st in ("error", "failed") or sq.get("error"):
-                    failed_n += 1
-                else:
-                    refreshed_n += 1
-                quota_map[aid] = sq
-                plan = (sq.get("raw") or {}).get("plan") if isinstance(sq.get("raw"), dict) else None
-            else:
-                quota_map[aid] = oldq
-                plan = (oldq.get("raw") or {}).get("plan") if isinstance(oldq.get("raw"), dict) else None
-            if not plan:
-                plan = (existing.get(aid) or {}).get("plan") or "免费版"
-            items.append({"id": aid, "name": dacc.get("name") or aid, "plan": plan, "tags": []})
-        store.save_accounts(conn, plat, items, quota_map)
-        if refresh_status:
-            try:
-                sts = huaweiyundao.refresh_status(plat)
-                huaweiyundao.persist_status(conn, sts.get("items") or {}, date.today().isoformat())
-            except Exception:
-                pass
-        info["accounts"] = len(items)
-        info["ids"] = [i["id"] for i in items]
-        if with_quota:
-            info.update({"refreshed": refreshed_n, "invalid": invalid_n, "failed": failed_n})
-        return info
-
+        return _sync_ro_quota_platform(conn, plat, huaweiyundao, "华为云码道", info, with_quota, refresh_status)
     if plat == xiaohuanxiong.PLATFORM:
-        try:
-            ditems = xiaohuanxiong.read_accounts(force=True, strict=True)
-        except Exception as exc:
-            info["ok"] = False
-            info["error"] = f"读取商汤小浣熊账号失败：{exc}"
-            return info
-        if not ditems:
-            store.save_accounts(conn, plat, [], {})
-            return info
-        existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(plat) or [])}
-        items, quota_map = [], {}
-        refreshed_n = invalid_n = failed_n = 0
-        for dacc in ditems:
-            aid = dacc["id"]
-            oldq = (existing.get(aid) or {}).get("quota") or {}
-            plan = None
-            if with_quota:
-                raw = xiaohuanxiong.quota(dacc)
-                sq = cockpit.summarize_quota(plat, raw)
-                st = str(sq.get("status") or "").lower()
-                if st in ("invalid", "reauth", "reauth_required"):
-                    invalid_n += 1
-                elif st in ("error", "failed") or sq.get("error"):
-                    failed_n += 1
-                else:
-                    refreshed_n += 1
-                quota_map[aid] = sq
-                plan = (sq.get("raw") or {}).get("plan") if isinstance(sq.get("raw"), dict) else None
-            else:
-                quota_map[aid] = oldq
-                plan = (oldq.get("raw") or {}).get("plan") if isinstance(oldq.get("raw"), dict) else None
-            if not plan:
-                plan = (existing.get(aid) or {}).get("plan") or "免费版"
-            items.append({"id": aid, "name": dacc.get("name") or aid, "plan": plan, "tags": []})
-        store.save_accounts(conn, plat, items, quota_map)
-        if refresh_status:
-            try:
-                sts = xiaohuanxiong.refresh_status(plat)
-                xiaohuanxiong.persist_status(conn, sts.get("items") or {}, date.today().isoformat())
-            except Exception:
-                pass
-        info["accounts"] = len(items)
-        info["ids"] = [i["id"] for i in items]
-        if with_quota:
-            info.update({"refreshed": refreshed_n, "invalid": invalid_n, "failed": failed_n})
-        return info
+        return _sync_ro_quota_platform(conn, plat, xiaohuanxiong, "商汤小浣熊", info, with_quota, refresh_status)
 
     if plat in cockpit.WB_RESOURCE_PLATFORMS:
         # WorkBuddy 系列完全脱离 Cockpit：账号只来自官方客户端本地共享登录（只读）
@@ -273,30 +192,28 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
             plan_label = new_plan or old_plan or "免费版"
             if aid in item_by_id:
                 item_by_id[aid]["plan"] = plan_label
-            if nq and nq.get("status") not in ("invalid", "error", "failed"):
+            if nq and cockpit.quota_status_kind(nq) == "ok":
                 quota_map[aid] = nq
                 if with_quota:
                     refreshed_n += 1
                 continue
-            merged = dict(oldq)
             if nq:
                 # 本次额度刷新失败：保留上次余额明细，但必须把失效状态显示出来
-                merged["status"] = nq.get("status") or "error"
-                merged["error"] = nq.get("error") or "额度查询失败"
-                merged["checked_at"] = nq.get("checked_at") or now_ts
+                merged = cockpit.merge_quota_result(oldq, nq, now_ts)
                 if with_quota:
-                    if str(merged["status"]).lower() in ("invalid", "reauth", "reauth_required"):
+                    if cockpit.quota_status_kind(nq) == "invalid":
                         invalid_n += 1
                     else:
                         failed_n += 1
             else:
+                merged = dict(oldq)
                 if with_quota:
                     failed_n += 1
                 # 仅同步账号列表（未拉额度）时：只有明确的重新授权/失效状态或鉴权错误才标失效；
                 # 本地 access 到期时间不直接判死，等待实际请求或客户端刷新后再确认。
                 st = str(a.get("cockpit_status") or "").lower()
                 err = str(a.get("quota_error") or "")
-                if st in ("invalid", "reauth", "reauth_required") or cockpit.is_auth_error(err):
+                if st in cockpit.QUOTA_INVALID_STATUSES or cockpit.is_auth_error(err):
                     merged["status"] = "invalid"
                     merged["error"] = err or "登录已失效，请重新登录"
                     merged["checked_at"] = now_ts
@@ -382,21 +299,7 @@ def _account_quota(acc: dict) -> dict:
 
 def _wb_account_uid_map() -> dict[tuple[str, str], str]:
     """构建 (platform, account_id) -> uid，用于跨 WorkBuddy 系列平台按 UID 去重。"""
-    out: dict[tuple[str, str], str] = {}
-    try:
-        for plat in wb.SUPPORTED:
-            try:
-                rows = wb.read_accounts(plat)
-            except Exception:
-                continue
-            for a in rows:
-                aid = str(a.get("id") or a.get("account_id") or "")
-                uid = str(a.get("uid") or "")
-                if aid and uid:
-                    out[(plat, aid)] = uid
-    except Exception:
-        pass
-    return out
+    return wb.uid_map()
 
 
 def _compute_checkin_stats(managed: list[dict], accounts: dict[str, list[dict]], ro_state: dict) -> dict:
@@ -533,7 +436,7 @@ def _linked_family_summaries(accounts: dict[str, list[dict]], managed: list[dict
                 failed += 1
             elif any(s == "inactive" for s in sts):
                 inactive += 1
-            if any(s in ("invalid", "reauth", "reauth_required") for s in g["statuses"]):
+            if any(s in cockpit.QUOTA_INVALID_STATUSES for s in g["statuses"]):
                 invalid += 1
             if g["remaining"] is not None:
                 remaining_vals.append(g["remaining"])
@@ -574,7 +477,104 @@ def checkin_stats(conn) -> dict:
     return _compute_checkin_stats(managed, accounts, store.ro_checkin_state(conn))
 
 
-def _ro_account_view(r: dict, scope, direct: bool, _ck, plat: str = "", acct_meta: dict | None = None) -> dict:
+_CURRENT_TTL = 5.0
+_CURRENT_LOCK = threading.RLock()
+_CURRENT_CACHE: dict = {"ts": 0.0, "value": None}
+
+
+def clear_current_accounts_cache() -> None:
+    """清空「当前使用账号」检测缓存（测试或本机客户端切换后可主动调用）。"""
+    with _CURRENT_LOCK:
+        _CURRENT_CACHE["ts"] = 0.0
+        _CURRENT_CACHE["value"] = None
+
+
+def current_account_uids(force: bool = False) -> dict[str, set[str]]:
+    """各平台当前正在使用的账号标识（只读本机官方客户端登录态，失败时降级为空）。
+
+    结果带 5 秒内存缓存，避免 `/api/overview` 等高频接口反复读取客户端的
+    `state.vscdb` / `auth.json` / DPAPI；每个平台最多标记一个当前账号。
+    """
+    now = time.monotonic()
+    with _CURRENT_LOCK:
+        cached = _CURRENT_CACHE.get("value")
+        if not force and cached is not None and (now - float(_CURRENT_CACHE.get("ts") or 0.0)) < _CURRENT_TTL:
+            return {k: set(v) for k, v in cached.items()}
+
+    out: dict[str, set[str]] = {}
+
+    def _add(plat: str, val) -> None:
+        v = str(val or "").strip()
+        if v:
+            out.setdefault(plat, set()).add(v)
+
+    try:
+        from . import wb_session_sync
+        for plat in wb.SUPPORTED:
+            _add(plat, wb_session_sync.current_account_uid(plat))
+    except Exception:
+        pass
+    try:
+        for uid in trae.current_local_uids():
+            _add("trae_cn", uid)
+    except Exception:
+        pass
+    try:
+        a = mm.current_local_account()
+        if isinstance(a, dict):
+            _add(mm.PLATFORM, a.get("uid"))
+            _add(mm.PLATFORM, a.get("id"))
+    except Exception:
+        pass
+    try:
+        a = huaweiyundao.read_local_account()
+        if isinstance(a, dict):
+            _add(huaweiyundao.PLATFORM, a.get("uid"))
+            _add(huaweiyundao.PLATFORM, a.get("id"))
+    except Exception:
+        pass
+    try:
+        a = xiaohuanxiong.current_local_account()
+        if isinstance(a, dict):
+            _add(xiaohuanxiong.PLATFORM, a.get("uid"))
+            _add(xiaohuanxiong.PLATFORM, a.get("id"))
+    except Exception:
+        pass
+    with _CURRENT_LOCK:
+        _CURRENT_CACHE["value"] = {k: set(v) for k, v in out.items()}
+        _CURRENT_CACHE["ts"] = time.monotonic()
+    return out
+
+
+def _account_uid_lookup(managed: list[dict]) -> dict[tuple[str, str], str]:
+    """构建 (platform, account_id) -> uid，用于把本机当前登录 UID 匹配到账号记录。"""
+    out: dict[tuple[str, str], str] = {}
+    for m in managed or []:
+        aid = str(m.get("id") or "")
+        uid = str(m.get("uid") or "")
+        if aid and uid:
+            out[(str(m.get("platform") or ""), aid)] = uid
+    for key, uid in wb.uid_map().items():
+        out.setdefault(key, uid)
+    return out
+
+
+def account_is_current(platform: str, account_id, uid, current_uids: dict[str, set[str]]) -> bool:
+    """判断账号是否为本机客户端当前正在使用的账号。"""
+    ids = current_uids.get(platform) or set()
+    if not ids:
+        return False
+    aid = str(account_id or "").strip()
+    auid = str(uid or "").strip()
+    if aid and aid in ids:
+        return True
+    if auid and auid in ids:
+        return True
+    return bool(aid and any(aid.endswith("_" + v) or aid == f"{platform}_local_{v}" for v in ids))
+
+
+def _ro_account_view(r: dict, scope, direct: bool, _ck, plat: str = "", acct_meta: dict | None = None,
+                     is_current: bool = False) -> dict:
     q = _account_quota(r)
     raw = q.get("raw")
     if not isinstance(raw, dict):
@@ -591,6 +591,7 @@ def _ro_account_view(r: dict, scope, direct: bool, _ck, plat: str = "", acct_met
     if status != "invalid" and isinstance(ck, dict) and ck.get("status") == "invalid":
         status = "invalid"
     return {"id": r["account_id"], "name": r["name"], "plan": r["plan"],
+            "current": bool(is_current),
             "alias": m.get("alias") or "", "tag": m.get("tag") or "",
             "remaining": rem,
             "total": q.get("total"),
@@ -630,6 +631,8 @@ def build_overview(conn) -> dict:
         d = dict(r)
         today_logs[(d.get("platform"), d.get("account_id"))] = d
     linked_platforms = _linked_family_summaries(accounts, managed, ro_state, today)
+    current_uids = current_account_uids()
+    uid_lookup = _account_uid_lookup(managed)
 
     acct_view = []
     acct_meta = store.account_meta(conn)
@@ -682,7 +685,16 @@ def build_overview(conn) -> dict:
             "platform": plat, "label": label(plat), "count": len(rows),
             "checkin_supported": bool(scope) or direct,
             "direct_checkin": direct,
-            "accounts": [_ro_account_view(r, scope, direct, _ck, plat, acct_meta) for r in rows],
+            "accounts": [
+                _ro_account_view(
+                    r, scope, direct, _ck, plat, acct_meta,
+                    is_current=account_is_current(
+                        plat, r.get("account_id"), uid_lookup.get((plat, str(r.get("account_id") or ""))),
+                        current_uids,
+                    ),
+                )
+                for r in rows
+            ],
         })
     acct_view.sort(key=lambda x: -x["count"])
 

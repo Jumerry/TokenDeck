@@ -1,0 +1,205 @@
+"""端到端 API 与跨平台 JSON 导入/导出集成测试（5 个平台家族 / 8 个平台端）。"""
+from __future__ import annotations
+
+import http.client
+import json
+import threading
+import time
+import unittest
+from unittest import mock
+
+try:
+    from . import _support
+except ImportError:
+    import _support
+
+from wooldash import accounts, server, store, transfer
+
+PLATFORMS = (
+    "trae_cn", "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
+    "minimaxcode", "huaweiyundao", "xiaohuanxiong",
+)
+
+
+class ImportExportTests(_support.IsolatedCase):
+    def _fake_refresh_direct(self, conn, platform):
+        rows = store.imported_accounts(conn, platform)
+        store.save_accounts(
+            conn, platform,
+            [{"id": r["account_id"], "name": r["name"], "plan": "免费版", "tags": []} for r in rows],
+            {r["account_id"]: {"status": "available", "remaining": 10, "total": 20} for r in rows},
+        )
+        return {"refreshed": False, "accounts": len(rows)}
+
+    def test_json_import_export_for_all_eight_platforms(self) -> None:
+        future = int(time.time()) + 30 * 86400
+        xhx_tok = _support.fake_jwt({"sub": "xhx-json-1", "name": "XHX JSON", "exp": future})
+        payloads = {
+            "trae_cn": {"accounts": [{
+                "uid": "trae-json-1", "name": "Trae JSON", "email": "trae@example.com",
+                "access_token": "at-trae-json", "refresh_token": "rt-trae-json",
+            }]},
+        }
+        for plat in ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"):
+            payloads[plat] = {"accounts": [{
+                "id": f"{plat}-json", "uid": f"{plat}-json", "name": f"{plat} JSON",
+                "access_token": f"at-{plat}", "refresh_token": f"rt-{plat}",
+                "expires_at": future, "refresh_expires_at": future,
+            }]}
+        payloads["minimaxcode"] = {"accounts": [{
+            "id": "mm-json-1", "uid": "mm-json-1", "name": "MM JSON",
+            "access_token": "at-mm", "refresh_token": "rt-mm",
+            "expires_at": future, "region": "cn",
+        }]}
+        payloads["huaweiyundao"] = {"accounts": [{
+            "id": "hw-json-1", "uid": "hw-json-1", "name": "HW JSON",
+            "access_key": "ak-json", "secret_key": "sk-json", "security_token": "st-json",
+            "refresh_token": "rt-json", "login_context": {},
+            "expires_at": future, "refresh_expires_at": future,
+        }]}
+        payloads["xiaohuanxiong"] = {"accounts": [{
+            "id": "xhx-json-1", "uid": "xhx-json-1", "name": "XHX JSON",
+            "access_token": xhx_tok, "refresh_token": "rt-xhx",
+        }]}
+
+        conn = store.connect()
+        try:
+            with mock.patch.object(transfer, "_refresh_after_import", return_value={}), \
+                    mock.patch.object(transfer, "_refresh_direct_after_import",
+                                      side_effect=self._fake_refresh_direct):
+                for plat in PLATFORMS:
+                    res = transfer.import_payload(conn, plat, payloads[plat])
+                    self.assertTrue(res.get("ok"), f"{plat} 导入失败: {res}")
+                    self.assertEqual(res.get("imported"), 1, f"{plat} 应导入 1 个账号: {res}")
+
+                for plat in PLATFORMS:
+                    exp = transfer.export_accounts(conn, plat)
+                    self.assertEqual(exp.get("platform"), plat)
+                    self.assertGreaterEqual(exp.get("count", 0), 1, f"{plat} 导出账号数为 0")
+                    self.assertTrue(exp.get("sensitive"), f"{plat} 应标记含凭据")
+                    doc = json.loads(exp["json"])
+                    self.assertEqual(doc["format"], "tokenwool-accounts-v1")
+                    self.assertTrue(doc.get("accounts"), plat)
+
+                # 导出脱敏：保存文件时隐藏登录凭据
+                saved_raw = transfer.save_export(conn, "trae_cn", masked=False)
+                self.assertTrue(saved_raw.get("ok"), saved_raw)
+                with open(saved_raw["path"], "r", encoding="utf-8") as fh:
+                    self.assertIn("at-trae-json", fh.read())
+                saved_mask = transfer.save_export(conn, "trae_cn", masked=True)
+                self.assertTrue(saved_mask.get("ok"), saved_mask)
+                with open(saved_mask["path"], "r", encoding="utf-8") as fh:
+                    masked_text = fh.read()
+                self.assertNotIn("at-trae-json", masked_text)
+                self.assertNotIn("rt-trae-json", masked_text)
+        finally:
+            conn.close()
+
+
+class HttpApiIntegrationTests(_support.IsolatedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        server.rotate_session_token()
+        self.token = server.session_token()
+        self.httpd = server._LocalHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.host = f"127.0.0.1:{self.port}"
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+        super().tearDown()
+
+    def _req(self, method: str, path: str, body: dict | None = None, auth: bool = True):
+        headers = {"Host": self.host}
+        if auth:
+            headers["X-Token"] = self.token
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Origin"] = f"http://{self.host}"
+            headers["Sec-Fetch-Site"] = "same-origin"
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, raw
+        finally:
+            conn.close()
+
+    def test_overview_accounts_refresh_config_and_history(self) -> None:
+        conn = store.connect()
+        try:
+            for plat in PLATFORMS:
+                aid = f"{plat}_acc"
+                store.save_accounts(conn, plat, [{
+                    "id": aid, "name": f"{plat} 账号", "plan": "免费版", "tags": []}],
+                    {aid: {"status": "available", "remaining": 10, "total": 20}})
+            accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "u-managed", "name": "Managed TRAE",
+                "access_token": "tok-m", "refresh_token": "ref-m",
+            })
+        finally:
+            conn.close()
+        with mock.patch.object(server.report, "current_account_uids",
+                               return_value={"trae_cn": {"u-managed"}}):
+            code, raw = self._req("GET", "/api/overview")
+            self.assertEqual(code, 200)
+            ov = json.loads(raw)
+            self.assertEqual(len(ov["accounts"]), 8)
+            self.assertEqual({x["platform"] for x in ov["accounts"]}, set(PLATFORMS))
+            for grp in ov["accounts"]:
+                self.assertEqual(len(grp["accounts"]), 1)
+                self.assertIn("current", grp["accounts"][0])
+
+            code, raw = self._req("GET", "/api/accounts")
+            self.assertEqual(code, 200)
+            accs = json.loads(raw)
+            self.assertEqual(len(accs.get("managed") or []), 1)
+            self.assertTrue(accs["managed"][0].get("current"))
+            self.assertEqual({g["platform"] for g in accs.get("cockpit") or []}, set(PLATFORMS))
+            # 未携带令牌或伪造来源时被拒绝
+            self.assertEqual(self._req("GET", "/api/overview", auth=False)[0], 403)
+
+        code, raw = self._req("GET", "/api/platform-refresh/config")
+        self.assertEqual(code, 200)
+        cfg = json.loads(raw)
+        self.assertEqual(set(cfg["platforms"]), set(PLATFORMS))
+        code, raw = self._req("GET", "/api/checkin/history")
+        self.assertEqual(code, 200)
+        self.assertIsInstance(json.loads(raw), dict)
+        code, raw = self._req("GET", "/api/checkin/history?platform=workbuddy&account_id=acc")
+        self.assertEqual(code, 200)
+        self.assertEqual(self._req("GET", "/api/not-exists")[0], 404)
+
+    def test_import_export_via_http(self) -> None:
+        with mock.patch.object(transfer, "_refresh_after_import", return_value={}):
+            payload = {
+                "platform": "trae_cn",
+                "text": json.dumps({"accounts": [{
+                    "uid": "trae-http-1", "name": "Trae HTTP",
+                    "access_token": "at-http", "refresh_token": "rt-http"}]}),
+            }
+            code, raw = self._req("POST", "/api/import/json", payload)
+            self.assertEqual(code, 200, raw.decode("utf-8", errors="replace"))
+            res = json.loads(raw)
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(res.get("imported"), 1)
+        code, raw = self._req("GET", "/api/export/accounts?platform=trae_cn")
+        self.assertEqual(code, 200)
+        exp = json.loads(raw)
+        self.assertTrue(exp.get("sensitive"))
+        doc = json.loads(exp["json"])
+        self.assertTrue(any(a.get("uid") == "trae-http-1" for a in doc["accounts"]))
+        # 无令牌的导入请求被拒绝
+        code, _ = self._req("POST", "/api/import/json", payload, auth=False)
+        self.assertEqual(code, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()
