@@ -68,7 +68,7 @@ def _normalize_ms(value) -> int:
     """统一成秒级时间戳（cockpit 里有的字段是毫秒）。"""
     try:
         v = int(value or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     if v > 10 ** 12:
         return v // 1000
@@ -410,7 +410,7 @@ def _refresh_after_import(conn: sqlite3.Connection, ids: list[str]) -> dict:
     today = datetime.now().date().isoformat()
     for acc_id in ids:
         acc = accounts.get_account(conn, acc_id)
-        if not acc or not acc.get("access_token"):
+        if not acc or not (acc.get("access_token") or acc.get("refresh_token")):
             continue
         try:
             detail = trae.refresh_account_credits(conn, acc_id, acc)
@@ -979,21 +979,27 @@ def import_payload(conn: sqlite3.Connection, platform: str, obj) -> dict:
     for it in items:
         if not isinstance(it, dict):
             continue
-        access = _cred_text(it.get("access_token") or (it.get("trae_auth_raw") or {}).get("accessToken"))
-        refresh = _cred_text(it.get("refresh_token") or (it.get("trae_auth_raw") or {}).get("refreshToken"))
-        uid = str(it.get("uid") or it.get("user_id") or _jwt_claims(access).get("data", {}).get("id") or "")
+        raw = it.get("trae_auth_raw")
+        auth = raw if isinstance(raw, dict) else {}
+        access = _cred_text(it.get("access_token") or auth.get("accessToken"))
+        refresh = _cred_text(it.get("refresh_token") or auth.get("refreshToken"))
+        claims = _jwt_claims(access).get("data")
+        token_uid = claims.get("id") if isinstance(claims, dict) else None
+        uid = str(it.get("uid") or it.get("user_id") or token_uid or "")
         if not uid or (not access and not refresh):
             continue
         pl = str(it.get("plan") or it.get("plan_type") or "")
-        exp = int(it.get("expires_at") or 0) or _jwt_exp(access)
+        expires = it.get("expires_at")
+        refresh_expires = it.get("refresh_expires_at")
+        exp = _normalize_ms(expires) or trae._parse_iso_ts(expires) or _jwt_exp(access)
         cands.append({
             "cockpit_id": it.get("cockpit_id") or it.get("id"), "uid": uid,
             "name": str(it.get("name") or it.get("nickname") or uid), "email": str(it.get("email") or ""),
             "plan": pl, "access_token": access, "refresh_token": refresh or None,
             "device_id": str(it.get("device_id") or ""), "machine_id": str(it.get("machine_id") or ""),
             "device_key": str(it.get("device_key") or ""), "expires_at": exp,
-            "refresh_expires_at": int(it.get("refresh_expires_at") or 0),
-            "last_used": int(it.get("last_used") or 0),
+            "refresh_expires_at": (_normalize_ms(refresh_expires) or trae._parse_iso_ts(refresh_expires)),
+            "last_used": _normalize_ms(it.get("last_used")),
         })
     if not cands:
         return {"ok": False, "error": "没有解析到有效的 TRAE 账号（需要包含 uid 和 access_token/refresh_token）"}

@@ -43,13 +43,7 @@ BACKEND_BUILT=0
 backend_arch_ok() {  # $1=目录 $2=arm64|x86_64
   local bin="$1/TokenDeckBackend"
   [ -f "$bin" ] && [ -x "$bin" ] || return 1
-  local info
-  info="$(file "$bin" 2>/dev/null || true)"
-  case "$2" in
-    arm64) echo "$info" | grep -q "arm64" ;;
-    x86_64) echo "$info" | grep -q "x86_64" ;;
-    *) return 1 ;;
-  esac
+  lipo -verify_arch "$2" "$bin" >/dev/null 2>&1
 }
 
 prune_backend() {  # 精简未使用的 Python 扩展（保留 UTF-8/中文/SSL/SQLite/XML 等所需模块）
@@ -109,7 +103,11 @@ use_prebuilt() {  # $1=arch
   local src="$ROOT/build/prebuilt-backends/macos-$arch"
   if prebuilt_fresh "$arch" && backend_arch_ok "$src" "$arch"; then
     mkdir -p "$BACKEND_ROOT/macos-$arch"
-    cp -R "$src/." "$BACKEND_ROOT/macos-$arch/"
+    local dst="$BACKEND_ROOT/macos-$arch"
+    cp -R "$src/." "$dst/"
+    # 预构建缓存复用 Python 后端，静态资源始终取本次构建的源码。
+    rm -rf "$dst/_internal/web"
+    cp -R "$ROOT/web" "$dst/_internal/web"
     echo "bundled backend ($arch, prebuilt): $(du -sh "$BACKEND_ROOT/macos-$arch" | cut -f1)"
     return 0
   fi

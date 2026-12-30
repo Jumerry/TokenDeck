@@ -234,7 +234,11 @@ def run_selftest(out_path: str | None = None) -> int:
                 result["edgechromium_import"] = "ok"
             except Exception as exc:
                 result["edgechromium_import"] = f"{type(exc).__name__}: {exc}"
-        result["ok"] = all(c["ok"] for c in checks.values()) and result["webview_import"] == "ok"
+        desktop_ok = result["webview_import"] == "ok"
+        if os.name == "nt":
+            desktop_ok = (desktop_ok and result["edgechromium_import"] == "ok"
+                          and result["webview2_runtime"] == "ok")
+        result["ok"] = all(c["ok"] for c in checks.values()) and desktop_ok
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
         result["traceback"] = traceback.format_exc()[-2000:]

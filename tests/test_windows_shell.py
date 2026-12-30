@@ -1,10 +1,14 @@
 """Windows / macOS 桌面壳纯 Python 逻辑测试（app/windows_app.py）。"""
 from __future__ import annotations
 
+import importlib
+import io
 import os
 import socket
 import sys
 import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,6 +60,28 @@ class WindowsShellTests(unittest.TestCase):
         port = sock.getsockname()[1]
         sock.close()
         self.assertIsInstance(windows_app.server_alive(port), bool)
+
+
+    def test_selftest_requires_edgechromium_and_webview2_on_windows(self) -> None:
+        for edge_imports, webview2, expected in ((False, True, 1), (True, False, 1), (True, True, 0)):
+            with self.subTest(edge_imports=edge_imports, webview2=webview2):
+                real_import = importlib.import_module
+
+                def import_module(name, *args, **kwargs):
+                    if name == "webview.platforms.edgechromium" and not edge_imports:
+                        raise ImportError("missing EdgeChromium")
+                    if name in ("webview", "webview.platforms.edgechromium"):
+                        return SimpleNamespace()
+                    return real_import(name, *args, **kwargs)
+
+                with mock.patch.object(windows_app, "os", SimpleNamespace(name="nt")), \
+                        mock.patch.object(windows_app, "prepare_runtime", return_value=("", "", "")), \
+                        mock.patch.object(windows_app, "server_alive", return_value=True), \
+                        mock.patch.object(windows_app, "http_probe", return_value=(True, "OK")), \
+                        mock.patch.object(windows_app, "webview2_runtime_present", return_value=webview2), \
+                        mock.patch.object(importlib, "import_module", side_effect=import_module), \
+                        redirect_stdout(io.StringIO()):
+                    self.assertEqual(windows_app.run_selftest(), expected)
 
 
 if __name__ == "__main__":

@@ -522,7 +522,10 @@ def _parse_iso_ts(value) -> int:
         return 0
     if isinstance(value, (int, float)):
         v = float(value)
-        return int(v / 1000 if v > 1e12 else v)
+        try:
+            return int(v / 1000 if v > 1e12 else v)
+        except (ValueError, OverflowError):
+            return 0
     s = str(value).strip().replace("Z", "+00:00")
     try:
         dt = datetime.fromisoformat(s)
@@ -922,6 +925,10 @@ def _refresh_token(acc: dict) -> bool:
 
 
 def _call_checkin(acc: dict, url: str, retry: bool = True) -> dict:
+    if not acc.get("access_token"):
+        if not retry or not _refresh_token(acc):
+            return {"http": 401, "data": {}}
+        retry = False
     status, data = _http_json(url, {"req_source": 1}, _checkin_headers(acc), timeout=30)
     if status == 401 or data.get("code") == 1001 or data.get("code") == 4014:
         if retry and _refresh_token(acc):
@@ -1052,6 +1059,10 @@ def _v2_pay(acc: dict, url: str, body: dict, retry: bool = True) -> dict:
     失败时返回带 __error__ 的内部结果，方便上层把账号标记为登录失效，
     避免把空响应误当成「0 积分」写回额度缓存。
     """
+    if not acc.get("access_token"):
+        if not retry or not _refresh_token(acc):
+            return {"__error__": "auth", "__message__": "登录已失效，请重新登录"}
+        retry = False
     status, data = _http_json(url, body, _checkin_headers(acc), timeout=25)
     if not isinstance(data, dict):
         data = {}

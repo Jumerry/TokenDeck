@@ -1018,12 +1018,12 @@ def checkin_account(platform: str, acc: dict) -> dict:
         msg = ok_new[0].get("message") or "领取成功"
         if len(ok_new) > 1:
             msg = f"已领取 {len(ok_new)} 项福利"
-        out = {"ok": True, "status": "success", "active": True, "today_checked_in": True,
-               "credit": credit, "today_credit": credit, "message": msg}
         if failed:
-            out["partial"] = True
-            out["message"] = f"{msg}；另有 {len(failed)} 项领取失败：{failed[0].get('message') or '未知错误'}"
-        return out
+            return {"ok": False, "status": "failed", "partial": True, "active": True,
+                    "today_checked_in": False, "credit": credit,
+                    "message": f"{msg}；另有 {len(failed)} 项领取失败：{failed[0].get('message') or '未知错误'}"}
+        return {"ok": True, "status": "success", "active": True, "today_checked_in": True,
+                "credit": credit, "today_credit": credit, "message": msg}
     if failed:
         # 不能把「部分已领 + 部分失败」折叠成 already_checked 而掩盖失败项。
         first = failed[0]

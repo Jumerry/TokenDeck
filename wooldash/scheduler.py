@@ -9,6 +9,7 @@ from . import accounts, huaweiyundao, mm, ro_common, store, trae, wb, xiaohuanxi
 
 ADAPTERS = {trae.PLATFORM: trae}
 RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)
+_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, huaweiyundao.PLATFORM}
 
 _state_lock = threading.Lock()
 _retry_state: dict[str, dict] = {}  # key -> {"date": iso, "attempts": n, "next": ts}
@@ -80,13 +81,12 @@ def _ro_today_state(conn, platform: str, account_id: str) -> dict:
 def _ro_done_status(conn, platform: str, account_id: str) -> str:
     """今日已完成时返回对应状态，否则返回空串。
 
-    WorkBuddy 的 inactive 只表示当前活动窗口未开放，不能作为今日终态；
-    MiniMax 的 inactive 保持原终态语义，避免无意义重复请求。
+    WorkBuddy 和华为云码道的活动可能稍后才开放。
     """
     status = _ro_today_state(conn, platform, account_id).get("status")
     if status in ("success", "already_checked"):
         return status
-    if status == "inactive" and platform not in wb.SUPPORTED:
+    if status == "inactive" and platform not in _RETRY_INACTIVE_PLATFORMS:
         return "inactive"
     return ""
 
@@ -161,12 +161,14 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
     else:
         bad = bool(res.get("auth")) or status == "invalid"
         final_status = "invalid" if bad else "failed"
+        credit = res.get("credit") if res.get("partial") else None
         store.set_ro_checkin_state(conn, platform, account_id, today,
-                                   final_status, None, res.get("message") or "")
+                                   final_status, credit, res.get("message") or "")
         store.log_checkin(conn, platform, account_id, name or account_id,
-                          final_status, res.get("message") or "", None, action=action)
+                          final_status, res.get("message") or "", credit, action=action)
     ro_common.persist_status(conn, platform, {account_id: res}, today)
-    if refresh_quota and res.get("ok") and status in ("success", "already_checked"):
+    obtained_credit = res.get("partial") and res.get("credit") is not None
+    if refresh_quota and (obtained_credit or (res.get("ok") and status in ("success", "already_checked"))):
         _refresh_ro_quota(conn, platform, account_id)
 
 
@@ -441,7 +443,7 @@ def _tick(conn):
             if minute is None or cur_min < minute:
                 continue
             key = _ro_key(plat, aid)
-            if plat in wb.SUPPORTED and cur_min > int(cfg.get("window_end") or 1440):
+            if plat in _RETRY_INACTIVE_PLATFORMS and cur_min >= int(cfg.get("window_end") or 1440):
                 prev = store.ro_checkin_state(conn).get(f"{plat}::{aid}") or {}
                 if prev.get("date") == today and prev.get("status") == "inactive":
                     # 已确认今天不可签到且窗口已结束：不再发起多余请求。
@@ -455,9 +457,9 @@ def _tick(conn):
             _ro_persist(conn, plat, aid, acc.get("name") or aid, res, "auto")
             if res.get("ok") and res.get("status") != "inactive":
                 _retry_pop(key)
-            elif res.get("status") == "inactive" and plat in wb.SUPPORTED:
+            elif res.get("status") == "inactive" and plat in _RETRY_INACTIVE_PLATFORMS:
                 # 活动可能稍后才开放：窗口内继续按间隔重试，不写入今日终态。
-                if cur_min > int(cfg.get("window_end") or 1440):
+                if cur_min >= int(cfg.get("window_end") or 1440):
                     _retry_stop(key, today, max_retries)
                 else:
                     _retry_defer(key, today, interval)

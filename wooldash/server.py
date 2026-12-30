@@ -200,7 +200,8 @@ class Handler(BaseHTTPRequestHandler):
     def _guard_api_token(self) -> bool:
         if self._has_session_token():
             return True
-        self._json({"ok": False, "error": "forbidden: missing or invalid session token"}, 403)
+        self._json({"ok": False, "code": "session_required",
+                    "error": "forbidden: missing or invalid session token"}, 403)
         return False
 
     # ---------- GET ----------
@@ -1277,7 +1278,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/update/download":
-            res = updater.start_download(str(payload.get("asset") or "").strip() or None)
+            res = updater.start_download(str(payload.get("asset") or "").strip() or None,
+                                         force=payload.get("force") is True)
             if res.get("ok"):
                 _rt_log(f"[更新] 开始下载：{(res.get('asset') or {}).get('name') or '安装包'}")
             self._json(res, 200 if res.get("ok") else 400)

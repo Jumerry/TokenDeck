@@ -106,10 +106,10 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
         if with_quota:
             today = date.today().isoformat()
             for m in accounts_mod.list_accounts(conn):
-                if m.get("platform") != plat or not m.get("has_token"):
+                if m.get("platform") != plat:
                     continue
                 full = accounts_mod.get_account(conn, m["id"])
-                if not full:
+                if not full or not (full.get("access_token") or full.get("refresh_token")):
                     continue
                 try:
                     detail = trae_mod.refresh_account_credits(conn, m["id"], full)

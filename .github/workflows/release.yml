@@ -37,12 +37,12 @@ jobs:
       - name: Build x86_64 backend
         run: |
           python -m PyInstaller --noconfirm --clean --distpath build/x86-dist --workpath build/x86-work app/TokenDeckBackend.spec
-          file build/x86-dist/TokenDeckBackend/TokenDeckBackend
-          file build/x86-dist/TokenDeckBackend/TokenDeckBackend | grep -q "x86_64"
+          lipo -verify_arch x86_64 build/x86-dist/TokenDeckBackend/TokenDeckBackend
+          tar -C build/x86-dist/TokenDeckBackend -czf build/macos-backend-x86_64.tar.gz .
       - uses: actions/upload-artifact@v4
         with:
           name: macos-backend-x86_64
-          path: build/x86-dist/TokenDeckBackend
+          path: build/macos-backend-x86_64.tar.gz
           if-no-files-found: error
 
   macos:
@@ -72,7 +72,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: macos-backend-x86_64
-          path: build/prebuilt-backends/macos-x86_64
+          path: build/backend-artifacts
+      - name: Unpack Intel backend preserving executable permissions and symlinks
+        run: |
+          mkdir -p build/prebuilt-backends/macos-x86_64
+          tar -m -xzf build/backend-artifacts/macos-backend-x86_64.tar.gz -C build/prebuilt-backends/macos-x86_64
       - name: Build macOS app, DMG and ZIP
         env:
           VERSION: ${{ github.event.inputs.version || github.ref_name }}
@@ -81,13 +85,12 @@ jobs:
           REQUIRE_UNIVERSAL_BACKEND=1 bash app/build_macos_release.sh "$V"
       - name: Verify universal app bundle (arm64 + x86_64)
         run: |
-          lipo -archs dist/TokenDeck.app/Contents/MacOS/TokenDeck | tee /tmp/lipo.txt
-          grep -q arm64 /tmp/lipo.txt
-          grep -q x86_64 /tmp/lipo.txt
-          test -x dist/TokenDeck.app/Contents/Resources/wool/backend/macos-arm64/TokenDeckBackend
-          test -x dist/TokenDeck.app/Contents/Resources/wool/backend/macos-x86_64/TokenDeckBackend
-          file dist/TokenDeck.app/Contents/Resources/wool/backend/macos-arm64/TokenDeckBackend | grep -q arm64
-          file dist/TokenDeck.app/Contents/Resources/wool/backend/macos-x86_64/TokenDeckBackend | grep -q x86_64
+          lipo -verify_arch arm64 x86_64 dist/TokenDeck.app/Contents/MacOS/TokenDeck
+          for arch in arm64 x86_64; do
+            backend="dist/TokenDeck.app/Contents/Resources/wool/backend/macos-$arch/TokenDeckBackend"
+            test -x "$backend"
+            lipo -verify_arch "$arch" "$backend"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: macos-release

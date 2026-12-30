@@ -41,7 +41,21 @@ function toast(msg, ms = 2400) {
   el._t = setTimeout(() => el.classList.remove("show"), ms);
 }
 
+let sessionRefresh = null;
+let sessionRevision = 0;
+
+function refreshLocalSession() {
+  if (!sessionRefresh) {
+    sessionRefresh = fetch("/", { cache: "no-store" }).then((response) => {
+      if (!response.ok) throw new Error("本地服务暂未就绪，请稍后重试");
+      sessionRevision += 1;
+    }).finally(() => { sessionRefresh = null; });
+  }
+  return sessionRefresh;
+}
+
 async function api(path, body, method) {
+  const revision = sessionRevision;
   const opt = { method: method || (body ? "POST" : "GET") };
   if (body) { opt.headers = { "Content-Type": "application/json" }; opt.body = JSON.stringify(body); }
   let r;
@@ -53,7 +67,13 @@ async function api(path, body, method) {
     try { r = await fetch(path, opt); }
     catch (_) { throw new Error("本地服务暂未就绪，请稍后重试"); }
   }
-  const j = await r.json().catch(() => ({}));
+  let j = await r.json().catch(() => ({}));
+  if (r.status === 403 && j.code === "session_required") {
+    // 后端在执行操作前拒绝了旧会话，取得新 Cookie 后可安全重试一次。
+    if (revision === sessionRevision) await refreshLocalSession();
+    r = await fetch(path, opt);
+    j = await r.json().catch(() => ({}));
+  }
   if (!r.ok) throw new Error(j.error || `请求失败 (${r.status})`);
   return j;
 }
@@ -697,7 +717,7 @@ function roCheckinAction(pid, a) {
   const ck = a.checkin || {};
   if (ck.status === "success" || ck.status === "already_checked") return { act: "checkin-history", cls: "done", disabled: false, title: "今日已签到 · 查看签到记录" };
   if (!a.checkin_supported) return { act: "checkin-history", cls: "muted", disabled: false, title: "查看签到记录（该平台暂无签到）" };
-  if (ck.status === "inactive") return { act: "checkin-history", cls: "muted", disabled: false, title: "今日不可签到 · 查看签到记录" };
+  if (ck.status === "inactive" && pid !== "huaweiyundao") return { act: "checkin-history", cls: "muted", disabled: false, title: "今日不可签到 · 查看签到记录" };
   return { act: "checkin-history", cls: "", disabled: false, title: "查看签到记录 / 立即签到" };
 }
 
@@ -2136,6 +2156,7 @@ function ckAccountsFor(pid) {
     const canDirect = WB_CHECKIN_PLATFORMS.includes(pid) || pid === "trae_cn" || pid === "minimaxcode" || pid === "huaweiyundao" || pid === "xiaohuanxiong";
     const total = a.credit_detail?.total != null ? a.credit_detail.total : (a.remaining != null ? a.remaining : null);
     const inactive = ck.status === "inactive";
+    const canRetry = inactive && pid === "huaweiyundao";
     let cls, statusTxt, statusIco;
     if (invalid) { cls = "bad"; statusTxt = "登录失效"; statusIco = IC.ban; }
     else if (ckOk) { cls = "ok"; statusTxt = "已签到"; statusIco = IC.check; }
@@ -2146,17 +2167,17 @@ function ckAccountsFor(pid) {
     if (invalid && isReauthPlatform(pid)) actionHtml = `<button class="btn primary small" type="button" data-act="reauth" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.alias || a.name || "")}">重新授权</button>`;
     else if (invalid) actionHtml = `<button class="btn small warn" type="button" disabled>${pid === "huaweiyundao" ? "请打开 CodeArts Agent 重新登录" : "请重新登录"}</button>`;
     else if (ckOk) actionHtml = `<button class="btn small ck-claimed" type="button" disabled>${IC.check} 已领取</button>`;
-    else if (inactive) actionHtml = (pid === "xiaohuanxiong" && /手动/.test(ck.message || ""))
+    else if (inactive && !canRetry) actionHtml = (pid === "xiaohuanxiong" && /手动/.test(ck.message || ""))
       ? `<button class="btn primary small" type="button" data-act="xhx-claim" data-pf="xiaohuanxiong" data-acc="${esc(a.id || "")}" data-name="${esc(a.alias || a.name || "")}">${IC.gift} 领取每日积分</button>`
       : `<button class="btn small" type="button" disabled>${IC.ban} ${/手动/.test(ck.message || "") ? "需手动领取" : "今日不可签到"}</button>`;
-    else if (canDirect && supported) actionHtml = `<button class="btn primary small" type="button" data-mck-act="row-checkin" data-kind="ro" data-acc="${esc(a.id || "")}">${IC.gift} 签到</button>`;
+    else if (canDirect && supported) actionHtml = `<button class="btn primary small" type="button" data-mck-act="row-checkin" data-kind="ro" data-acc="${esc(a.id || "")}">${IC.gift} ${canRetry ? "重试签到" : "签到"}</button>`;
     else actionHtml = `<button class="btn small" type="button" disabled>暂不支持签到</button>`;
     const subParts = [label];
     const sch = TASKS?.schedules?.[`${pid}::${a.id}`];
     if (sch && sch.minute != null) subParts.push(`计划 ${fmtMinute(sch.minute)}`);
     if (ck.at && ckOk) subParts.push(`签到于 ${String(ck.at).slice(0, 5)}`);
     rows.push({
-      id: a.id, name: a.alias || a.name || "—", kind: "ro", ok: ckOk && !invalid, invalid, canCheckin: canDirect && supported && !invalid && !inactive,
+      id: a.id, name: a.alias || a.name || "—", kind: "ro", ok: ckOk && !invalid, invalid, canCheckin: canDirect && supported && !invalid && (!inactive || canRetry),
       cls, statusTxt, statusIco, total, message: invalid ? (isReauthPlatform(pid) ? "账号登录已失效，请点击重新授权" : (pid === "huaweiyundao" ? "账号登录已失效，请打开 CodeArts Agent 重新登录后刷新" : "账号登录已失效，请重新登录对应客户端")) : (ck.message || ""), sub: subParts.join(" · "), actionHtml,
     });
   });
@@ -2406,7 +2427,7 @@ function ckhAccountInfo() {
   const failed = !invalid && ["failed", "error"].includes(ck.status);
   const inactive = !invalid && ck.status === "inactive";
   const supported = !!a.checkin_supported;
-  const canDirect = (WB_CHECKIN_PLATFORMS.includes(pid) || pid === "trae_cn" || pid === "minimaxcode" || pid === "huaweiyundao" || pid === "xiaohuanxiong") && supported && !invalid && !inactive;
+  const canDirect = (WB_CHECKIN_PLATFORMS.includes(pid) || pid === "trae_cn" || pid === "minimaxcode" || pid === "huaweiyundao" || pid === "xiaohuanxiong") && supported && !invalid && (!inactive || pid === "huaweiyundao");
   return {
     name: a.alias || a.name || CKH_MODAL.name || "—", sub: `${label}${cleanPlanText(a.plan) ? ` · ${cleanPlanText(a.plan)}` : ""}${a.alias && a.name ? ` · 原名称 ${a.name}` : ""}`,
     meta, ckOk: ckOk && !invalid, invalid, failed, inactive, supported, canDirect,
@@ -2449,12 +2470,12 @@ function renderAccountCheckinModal() {
 
   let btnHtml;
   if (info.invalid) btnHtml = `<button class="btn primary small" type="button" data-ckh-act="relogin">${isReauthPlatform(pid) ? "重新授权" : "重新登录"}</button>`;
-  else if (info.inactive) btnHtml = (pid === "xiaohuanxiong" && /手动/.test(info.message || ""))
+  else if (info.inactive && pid !== "huaweiyundao") btnHtml = (pid === "xiaohuanxiong" && /手动/.test(info.message || ""))
     ? `<button class="btn primary small" type="button" data-ckh-act="xhx-claim">${IC.gift} 领取每日积分</button>`
     : `<button class="btn small" type="button" disabled>${IC.ban} 今日不可签到</button>`;
   else if (!info.canDirect) btnHtml = `<button class="btn small" type="button" disabled>暂不支持签到</button>`;
   else if (okToday) btnHtml = `<button class="btn small ck-claimed" type="button" disabled>${IC.check} 今日已签到</button>`;
-  else btnHtml = `<button class="btn primary small" type="button" data-ckh-act="checkin">${IC.gift} 立即签到</button>`;
+  else btnHtml = `<button class="btn primary small" type="button" data-ckh-act="checkin">${IC.gift} ${info.inactive ? "重试签到" : "立即签到"}</button>`;
 
   $("#ckh-today").innerHTML = `
     <div class="ckh-today-l">
@@ -2510,9 +2531,11 @@ async function ckhCheckin(btn) {
       msg = r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`;
     }
     toast(msg, 3400);
-    await reloadAllData();
-    await refreshAccountCheckinHistory();
-  } catch (err) { toast("签到失败：" + err.message, 3600); }
+  } catch (err) {
+    toast("签到失败：" + err.message, 3600);
+  } finally {
+    try { await reloadAllData(); await refreshAccountCheckinHistory(); } catch (_) {}
+  }
   if (btn && document.body.contains(btn)) { btn.disabled = false; btn.classList.remove("is-loading"); }
 }
 
@@ -3559,7 +3582,10 @@ function updateNavBadge() {
 }
 function updateDownloadedAsset() {
   const st = UPDATE_STATE.status;
-  if (st && st.status === "done" && st.asset) return { name: st.asset, size: Number(st.received || st.total || 0) };
+  const recommended = UPDATE_STATE.info?.recommended_asset?.name;
+  if (st && st.status === "done" && st.asset === recommended) {
+    return { name: st.asset, size: Number(st.received || st.total || 0) };
+  }
   const dl = UPDATE_STATE.info && UPDATE_STATE.info.downloaded;
   if (dl && dl.name) return { name: dl.name, size: Number(dl.size || 0) };
   return null;
@@ -3605,7 +3631,7 @@ function updateCardHtml() {
   const btns = [];
   btns.push(`<button class="btn" type="button" data-set-act="update-check" ${(loading || downloading || v.installing) ? "disabled" : ""}>${loading ? "检查中…" : "检查更新"}</button>`);
   if (hasUpdate) {
-    if (dl) btns.push(`<button class="btn primary" type="button" data-set-act="update-install" data-asset="${esc(dl.name)}" ${v.installing ? "disabled" : ""}>${v.installing ? "正在打开…" : "打开安装包"}</button>`);
+    if (dl && !downloading) btns.push(`<button class="btn primary" type="button" data-set-act="update-install" data-asset="${esc(dl.name)}" ${v.installing ? "disabled" : ""}>${v.installing ? "正在打开…" : "打开安装包"}</button>`);
     if (!dl && !downloading) btns.push(`<button class="btn primary" type="button" data-set-act="update-download" ${(!info.recommended_asset) ? "disabled" : ""}>下载更新</button>`);
     if (dl && !downloading) btns.push(`<button class="btn" type="button" data-set-act="update-download">重新下载</button>`);
   }
@@ -3634,6 +3660,8 @@ async function loadUpdateInfo(force = false) {
     UPDATE_STATE.error = info && info.ok === false ? (info.error || "检查更新失败") : "";
     if (info && info.downloaded) {
       UPDATE_STATE.status = { status: "done", asset: info.downloaded.name, received: Number(info.downloaded.size || 0), total: Number(info.downloaded.size || 0), progress: 100, error: "" };
+    } else if (info?.ok && UPDATE_STATE.status?.status === "done") {
+      UPDATE_STATE.status = null;
     }
     UPDATE_STATE.loaded = true;
   } catch (e) {
@@ -3688,7 +3716,7 @@ async function updateDownloadAction() {
   const info = UPDATE_STATE.info;
   const asset = info && info.recommended_asset ? info.recommended_asset.name : "";
   try {
-    const r = await api("/api/update/download", { asset });
+    const r = await api("/api/update/download", { asset, force: !!updateDownloadedAsset() });
     if (!r.ok) { toast(r.error || "开始下载失败", 3600); return; }
     const a = r.asset || {};
     if (r.already) {

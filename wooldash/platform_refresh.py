@@ -265,10 +265,10 @@ def _do_account(conn, pid: str) -> str:
         from . import trae
         refreshed = invalid_n = failed_n = 0
         for acc in accounts_mod.list_accounts(conn):
-            if acc.get("platform") != pid or not acc.get("has_token"):
+            if acc.get("platform") != pid:
                 continue
             full = accounts_mod.get_account(conn, acc["id"])
-            if not full:
+            if not full or not (full.get("access_token") or full.get("refresh_token")):
                 continue
             try:
                 st = trae.get_status(full)
@@ -306,7 +306,8 @@ def _do_account(conn, pid: str) -> str:
     return f"已同步 {accounts_n} 个账号状态"
 
 
-def run_refresh(conn, plat: str, kind: str, reason: str = "manual") -> dict:
+def run_refresh(conn, plat: str, kind: str, reason: str = "manual", *,
+                scheduled_at: int | None = None) -> dict:
     """立即执行一次配额刷新或账号刷新，并记录状态、重算下次时间。
 
     执行网络请求时不持有全局锁，避免阻塞设置保存；同一平台同一类型的任务不会重复并发。
@@ -319,6 +320,11 @@ def run_refresh(conn, plat: str, kind: str, reason: str = "manual") -> dict:
         return {"ok": False, "error": "未知的刷新类型"}
     key = (pid, kind)
     with _LOCK:
+        if scheduled_at is not None:
+            cfg = _all_configs(conn)[pid]
+            next_ms = _all_status(conn)[pid][f"{kind}_next_ms"]
+            if not cfg[KIND_FIELDS[kind]["minutes"]] or next_ms != scheduled_at:
+                return {"ok": True, "platform": pid, "kind": kind, "skipped": True, "next_ms": next_ms}
         if key in _INFLIGHT:
             return {"ok": False, "error": "该刷新任务正在执行中"}
         _INFLIGHT.add(key)
@@ -374,8 +380,8 @@ def _tick(conn, now_ms: int | None = None) -> list[dict]:
                 due.append((nxt, pid, kind))
     due.sort()
     results = []
-    for _nxt, pid, kind in due:
-        results.append(run_refresh(conn, pid, kind, reason="auto"))
+    for nxt, pid, kind in due:
+        results.append(run_refresh(conn, pid, kind, reason="auto", scheduled_at=nxt))
     if dirty_status and not results:
         return results
     return results

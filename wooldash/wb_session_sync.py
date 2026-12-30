@@ -1787,10 +1787,11 @@ def _maybe_sync_platform(platform: str, meta: dict | None = None) -> dict:
                     "skipped": "catalog_owner_other", "catalog_owner": owner, "active": False}
         # 共享 Catalog 只在“检测到切号”时自动迁移，避免旧客户端残留账号在每次
         # 打开会话页时反复改写归属；首次使用或修复场景由手动同步/修复逻辑处理。
-        if not switched:
+        if not switched and prev:
             return {**_sync_status_from_meta(platform, meta, cur, enabled=True),
                     "catalog_owner": owner, "active": True}
-    sources = _candidate_source_uids(platform, cur, prev, home)
+    # 首次观察到 CodeBuddy 账号时只记住 UID，后续切号才迁移共享会话。
+    sources = [] if shared_cb and not switched else _candidate_source_uids(platform, cur, prev, home)
     if sources or switched:
         reason = "account_switch" if switched else "sync_pending"
         res = _sync_family_platform(platform, target_uid=cur, reason=reason, force=False)
@@ -1809,7 +1810,7 @@ def _maybe_sync_platform(platform: str, meta: dict | None = None) -> dict:
         with _SYNC_LOCK:
             meta2 = _sync_meta_load()
             p2 = meta2["platforms"].setdefault(platform, {})
-            if _valid_uid(p2.get("last_uid")) != cur:
+            if _valid_uid(p2.get("last_uid")) == prev and meta2.get("enabled", True):
                 p2["last_uid"] = cur
                 _sync_meta_save(meta2)
         meta = _sync_meta_load()

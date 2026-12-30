@@ -234,15 +234,23 @@ def _safe_name(name: str) -> str:
     return base[:160]
 
 
-def _downloaded_info(asset_name: str) -> dict | None:
+def _download_size_path(path: Path) -> Path:
+    return path.with_name(path.name + ".size")
+
+
+def _downloaded_info(asset_name: str, expected: int = 0) -> dict | None:
     safe = _safe_name(asset_name)
     if not safe:
         return None
-    p = _updates_dir() / safe
+    path = _updates_dir() / safe
     try:
-        if p.is_file() and p.stat().st_size > 0:
-            return {"name": p.name, "size": p.stat().st_size, "downloaded": True}
-    except OSError:
+        if not path.is_file():
+            return None
+        # Atom 回退源不提供大小，只认本工具成功下载后记录的大小。
+        expected = expected or int(_download_size_path(path).read_text(encoding="ascii"))
+        if expected > 0 and path.stat().st_size == expected:
+            return {"name": asset_name, "size": expected, "downloaded": True}
+    except (OSError, ValueError):
         pass
     return None
 
@@ -269,19 +277,16 @@ def check(force: bool = False) -> dict:
         "release_url": rel.get("release_url") or RELEASES_URL,
         "assets": [{"name": a["name"], "size": a["size"]} for a in rel.get("assets") or []],
         "recommended_asset": {"name": rec["name"], "size": rec["size"]} if rec else None,
-        "downloaded": _downloaded_info(rec["name"]) if rec else None,
+        "downloaded": _downloaded_info(rec["name"], rec["size"]) if rec else None,
     }
 
 
 def download_status() -> dict:
     with _lock:
+        if (_state.get("status") == "done" and _state.get("asset")
+                and not _downloaded_info(_state["asset"], int(_state.get("total") or 0))):
+            _state.update(status="idle", received=0, total=0, asset="")
         st = dict(_state)
-    if st.get("status") == "done" and st.get("asset"):
-        p = _updates_dir() / _safe_name(st["asset"])
-        if not p.is_file():
-            with _lock:
-                _state.update(status="idle", received=0, total=0, asset="")
-            st = dict(_state)
     received = int(st.get("received") or 0)
     total = int(st.get("total") or 0)
     if st.get("status") == "done":
@@ -294,7 +299,7 @@ def download_status() -> dict:
     return {"ok": True, "state": st}
 
 
-def start_download(asset_name: str | None = None) -> dict:
+def start_download(asset_name: str | None = None, *, force: bool = False) -> dict:
     global _download_thread
     with _lock:
         if _state.get("status") == "downloading":
@@ -317,34 +322,41 @@ def start_download(asset_name: str | None = None) -> dict:
     safe = _safe_name(asset["name"])
     dest = _updates_dir() / safe
     expected = int(asset.get("size") or 0)
-    try:
-        if dest.is_file() and dest.stat().st_size > 0 and (not expected or dest.stat().st_size == expected):
-            with _lock:
-                _state.update(status="done", asset=asset["name"], received=dest.stat().st_size,
-                              total=dest.stat().st_size, error="", finished_at=time.time())
-            return {"ok": True, "already": True, "asset": {"name": asset["name"], "size": expected}}
-    except OSError:
-        pass
     with _lock:
+        if _state.get("status") == "downloading":
+            return {"ok": False, "error": "更新包正在下载中，请稍候"}
+        downloaded = None if force else _downloaded_info(asset["name"], expected)
+        if downloaded:
+            size = downloaded["size"]
+            _state.update(status="done", asset=asset["name"], received=size, total=size,
+                          error="", finished_at=time.time())
+            return {"ok": True, "already": True, "asset": {"name": asset["name"], "size": size}}
         _state.update(status="downloading", asset=asset["name"], received=0, total=expected,
                       error="", started_at=time.time(), finished_at=0.0)
-    _download_thread = threading.Thread(target=_download_worker, args=(asset, dest),
-                                        daemon=True, name="TokenDeckUpdateDownload")
-    _download_thread.start()
+        _download_thread = threading.Thread(target=_download_worker, args=(asset, dest),
+                                            daemon=True, name="TokenDeckUpdateDownload")
+        _download_thread.start()
     return {"ok": True, "started": True, "asset": {"name": asset["name"], "size": expected}}
 
 
 def _download_worker(asset: dict, dest: Path) -> None:
     part = dest.with_name(dest.name + ".part")
+    size_path = _download_size_path(dest)
+    size_part = size_path.with_name(size_path.name + ".part")
     received = 0
-    total = int(asset.get("size") or 0)
+    expected = int(asset.get("size") or 0)
     try:
         req = urllib.request.Request(asset["download_url"], headers={
             "User-Agent": _UA,
             "Accept": "application/octet-stream",
         })
         with urllib.request.urlopen(req, timeout=30, context=_ssl_ctx()) as r, open(part, "wb") as f:
-            total = int(r.headers.get("Content-Length") or total or 0)
+            content_length = int(r.headers.get("Content-Length") or 0)
+            if expected and content_length and expected != content_length:
+                raise ValueError("安装包大小与发布记录不一致")
+            total = expected or content_length
+            if not total and not r.chunked:
+                raise ValueError("服务器未提供可校验的安装包大小")
             with _lock:
                 _state["total"] = total
             while True:
@@ -355,16 +367,20 @@ def _download_worker(asset: dict, dest: Path) -> None:
                 received += len(chunk)
                 with _lock:
                     _state["received"] = received
+        if not received or (total and received != total):
+            raise ValueError(f"安装包下载不完整（已收 {received} 字节，预期 {total} 字节）")
+        size_part.write_text(str(received), encoding="ascii")
         os.replace(part, dest)
-        size = dest.stat().st_size
+        os.replace(size_part, size_path)
         with _lock:
-            _state.update(status="done", received=size, total=size or total,
+            _state.update(status="done", received=received, total=received,
                           error="", finished_at=time.time())
     except Exception as exc:
-        try:
-            part.unlink()
-        except OSError:
-            pass
+        for temp in (part, size_part):
+            try:
+                temp.unlink()
+            except OSError:
+                pass
         with _lock:
             _state.update(status="error", error=f"下载更新失败：{exc}", finished_at=time.time())
 
@@ -372,16 +388,21 @@ def _download_worker(asset: dict, dest: Path) -> None:
 def install_downloaded(asset_name: str | None = None) -> dict:
     with _lock:
         st = dict(_state)
-    name = _safe_name(asset_name or st.get("asset") or "")
-    if not name:
-        rel, _ = _fetch_release(False)
-        rec = pick_asset((rel or {}).get("assets") or [])
-        name = _safe_name((rec or {}).get("name") or "")
-    if not name:
+        release = _cache["release"]
+    asset_name = asset_name or st.get("asset")
+    if not asset_name:
+        release, _ = _fetch_release(False)
+        rec = pick_asset((release or {}).get("assets") or [])
+        asset_name = (rec or {}).get("name")
+    if not asset_name:
         return {"ok": False, "error": "尚未下载更新包"}
+    if st.get("status") == "downloading" and st.get("asset") == asset_name:
+        return {"ok": False, "error": "更新包正在下载中，请稍候"}
+    asset = next((a for a in (release or {}).get("assets", []) if a["name"] == asset_name), {})
+    if not _downloaded_info(asset_name, int(asset.get("size") or 0)):
+        return {"ok": False, "error": "更新包尚未下载完成或大小不符，请重新下载"}
+    name = _safe_name(asset_name)
     path = _updates_dir() / name
-    if not path.is_file():
-        return {"ok": False, "error": "更新包尚未下载完成"}
     low = name.lower()
     try:
         if os.name == "nt":

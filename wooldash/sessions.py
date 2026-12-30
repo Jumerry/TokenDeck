@@ -1770,10 +1770,11 @@ def _delete_sqlite_rows(cfg: dict, plat: str, sids: set[str]) -> tuple[int, set[
         con.close()
 
 
-def _vsc_delete_in_conn(con: sqlite3.Connection, sids: set[str]) -> tuple[int, set[str]]:
+def _vsc_delete_in_conn(con: sqlite3.Connection, sids: set[str], *, attached: bool = False) -> tuple[int, set[str]]:
     n = 0
     matched_ids: set[str] = set()
-    rows = con.execute("SELECT key, value FROM ItemTable WHERE key LIKE 'session:%'").fetchall()
+    table = "legacy.ItemTable" if attached else "main.ItemTable"
+    rows = con.execute(f"SELECT key, value FROM {table} WHERE key LIKE 'session:%'").fetchall()
     for k, v in rows:
         key = str(k or "")
         sid = key[8:] if key.startswith("session:") else ""
@@ -1786,7 +1787,7 @@ def _vsc_delete_in_conn(con: sqlite3.Connection, sids: set[str]) -> tuple[int, s
             except Exception:
                 hit = ""
         if hit:
-            cur = con.execute("DELETE FROM ItemTable WHERE key=?", (k,))
+            cur = con.execute(f"DELETE FROM {table} WHERE key=?", (k,))
             n += max(cur.rowcount or 0, 0)
             if cur.rowcount:
                 matched_ids.add(hit)
@@ -1892,56 +1893,65 @@ def _delete_sessions_impl(plat: str, sids: set[str]) -> dict:
                     backups.append(b)
         except Exception as exc:
             return {"ok": False, "error": f"备份失败：{exc}"}
-        con_db = None
-        con_vsc = None
-        db_deleted = 0
+        table = cfg.get("table")
+        has_main = bool(db and table and os.path.isfile(db))
+        has_legacy = bool(vscdb and os.path.isfile(vscdb))
+        both = has_main and has_legacy
+        no_match = "未能在本地数据库中找到该会话记录，已取消删除"
+        if not (has_main or has_legacy):
+            return {"ok": False, "error": no_match, "backups": backups}
+        conn = None
+        restore_wal = []
+        warnings = []
+        db_deleted = vsc_deleted = 0
         db_ids: set[str] = set()
-        vsc_deleted = 0
         vsc_ids: set[str] = set()
         try:
-            table = cfg.get("table")
-            if db and os.path.islink(db):
-                raise RuntimeError(f"数据库不能是符号链接：{db}")
-            if vscdb and os.path.islink(vscdb):
-                raise RuntimeError(f"旧版索引不能是符号链接：{vscdb}")
-            if db and table and os.path.isfile(db):
-                con_db = sqlite3.connect(db, timeout=8)
-                con_db.isolation_level = None
-                con_db.execute("BEGIN IMMEDIATE")
-                db_deleted, db_ids = _delete_rows_in_conn(con_db, table, sids)
-            if vscdb and os.path.isfile(vscdb):
-                con_vsc = sqlite3.connect(vscdb, timeout=8)
-                con_vsc.isolation_level = None
-                con_vsc.execute("BEGIN IMMEDIATE")
-                vsc_deleted, vsc_ids = _vsc_delete_in_conn(con_vsc, sids)
+            _reject_symlink(db, "数据库")
+            _reject_symlink(vscdb, "旧版索引")
+            conn = sqlite3.connect(_sqlite_uri(db if has_main else vscdb, "rw"), uri=True, timeout=8)
+            conn.isolation_level = None
+            if both:
+                conn.execute("ATTACH DATABASE ? AS legacy", (_sqlite_uri(vscdb, "rw"),))
+                # SQLite 只有在两个文件都用持久回滚日志时才保证跨库原子提交。
+                for schema in ("main", "legacy"):
+                    original = conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0]
+                    mode = conn.execute(f"PRAGMA {schema}.journal_mode = DELETE").fetchone()[0]
+                    if mode != "delete":
+                        raise RuntimeError("无法取得两处数据库的写入权限，请退出对应客户端后重试")
+                    if original == "wal":
+                        restore_wal.append(schema)
+                    conn.execute(f"PRAGMA {schema}.synchronous = FULL")
+            conn.execute("BEGIN IMMEDIATE")
+            if both and any(conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete"
+                            for schema in ("main", "legacy")):
+                raise RuntimeError("会话数据库日志模式已变化，请退出对应客户端后重试")
+            if has_main:
+                db_deleted, db_ids = _delete_rows_in_conn(conn, table, sids)
+            if has_legacy:
+                vsc_deleted, vsc_ids = _vsc_delete_in_conn(conn, sids, attached=both)
             removed_ids = db_ids | vsc_ids
             if not removed_ids:
-                if con_vsc is not None:
-                    con_vsc.rollback()
-                if con_db is not None:
-                    con_db.rollback()
-                return {"ok": False, "error": "未能在本地数据库中找到该会话记录，已取消删除", "backups": backups}
-            # 两个库的删除都已执行完毕后再提交；任一删除失败都在此之前抛出并回滚
-            if con_vsc is not None:
-                con_vsc.commit()
-            if con_db is not None:
-                con_db.commit()
+                conn.rollback()
+                return {"ok": False, "error": no_match, "backups": backups, "warnings": warnings}
+            conn.commit()
         except Exception as exc:
-            for con in (con_vsc, con_db):
-                if con is not None:
-                    try:
-                        con.rollback()
-                    except Exception:
-                        pass
-            # 失败不清理备份，保留操作前恢复点
-            return {"ok": False, "error": f"删除失败：{exc}", "backups": backups}
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except sqlite3.Error as rollback_error:
+                    warnings.append(f"无法回滚会话数据库事务：{rollback_error}")
+            return {"ok": False, "error": f"删除失败：{exc}", "backups": backups, "warnings": warnings}
         finally:
-            for con in (con_vsc, con_db):
-                if con is not None:
+            if conn is not None:
+                for schema in restore_wal:
                     try:
-                        con.close()
-                    except Exception:
-                        pass
+                        mode = conn.execute(f"PRAGMA {schema}.journal_mode = WAL").fetchone()[0]
+                        if mode != "wal":
+                            raise RuntimeError(f"journal_mode={mode}")
+                    except Exception as exc:
+                        warnings.append(f"无法恢复会话数据库的 WAL 模式（{schema}）：{exc}")
+                conn.close()
         archived = _archive_session_files(plat, removed_ids)
         # 账号缓存/列表缓存无需特殊清理，list_sessions 直接读本地库
         res = {
@@ -1956,8 +1966,9 @@ def _delete_sessions_impl(plat: str, sids: set[str]) -> dict:
             "backup_dir": archived["backup_dir"],
             "backups": backups,
         }
-        if archived["errors"]:
-            res["warnings"] = archived["errors"][:5]
+        warnings.extend(archived["errors"][:5])
+        if warnings:
+            res["warnings"] = warnings
         if backups:
             try:
                 prune_session_backups()

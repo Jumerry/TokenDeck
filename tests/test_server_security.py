@@ -87,10 +87,14 @@ class ServerSecurityTests(_support.IsolatedCase):
         old_cookie = hdrs["set-cookie"].split(";", 1)[0]
         server.rotate_session_token()
         self.assertNotEqual(server.session_token(), self.token)
-        self.assertEqual(self._req("GET", "/api/overview", {
-            "Host": self.host, "Cookie": old_cookie})[0], 403)
+        code, body, _ = self._req("GET", "/api/overview", {"Host": self.host, "Cookie": old_cookie})
+        self.assertEqual(code, 403)
+        self.assertEqual(json.loads(body)["code"], "session_required")
+        _, _, headers = self._req("GET", "/", {"Host": self.host, "Cookie": old_cookie})
+        new_cookie = headers["set-cookie"].split(";", 1)[0]
+        self.assertNotEqual(new_cookie, old_cookie)
         new_code, _, _ = self._req("GET", "/api/overview", {
-            "Host": self.host, "X-Token": server.session_token()})
+            "Host": self.host, "Cookie": new_cookie})
         self.assertEqual(new_code, 200)
 
     def test_post_origin_content_type_and_token(self) -> None:
