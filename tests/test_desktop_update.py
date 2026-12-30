@@ -197,7 +197,9 @@ class DesktopUpdateTests(_support.IsolatedCase):
                 "pid": 2147483647, "browser_mode": False}
         data = base64.b64encode(json.dumps(args, ensure_ascii=False).encode()).decode()
         script = f"$update = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{data}')) | ConvertFrom-Json\n"
-        script += (desktop_update._HELPERS / "install-windows.ps1").read_text().replace("Start-Process @launch", "return")
+        script += (desktop_update._HELPERS / "install-windows.ps1").read_text(encoding="utf-8").replace(
+            "Start-Process @launch", "return"
+        )
         executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         encoded = base64.b64encode(script.encode("utf-16-le")).decode()
         subprocess.run([str(executable), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
