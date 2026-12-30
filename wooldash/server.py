@@ -608,6 +608,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "请求体必须是 JSON 对象"}, 400)
             return
 
+        if path == "/api/xhx/claim/request":
+            # 领取页经本机后端转发官方领取接口：浏览器无法携带 Cookie / 自定义 UA。
+            body = payload.get("body")
+            res = xiaohuanxiong.claim_api_request(
+                str(payload.get("key") or ""),
+                str(payload.get("path") or ""),
+                body if isinstance(body, dict) else None,
+            )
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
         if path == "/api/xhx/claim/complete":
             res = xiaohuanxiong.complete_claim(
                 str(payload.get("key") or ""),

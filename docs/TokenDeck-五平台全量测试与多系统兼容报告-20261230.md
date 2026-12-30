@@ -2,6 +2,29 @@
 
 > 测试版本：**TokenDeck 0.4.4**；范围：5 个平台家族 / 8 个平台端（TRAE 国内版、WorkBuddy 四端、MiniMax Code、华为云码道、商汤小浣熊）、本地服务安全、存储 / 会话 / 调度 / 更新与多系统路径兼容。
 
+## 〇、0.4.5 – 0.4.7 增补（2026-12-30 下午）
+
+> 下文「一～五」是 **0.4.4** 的完整多系统实测记录，保持原样不追改；本节记录 0.4.5 起的增量改动与当前版本的实际复测结果。
+
+| 改动 | 说明 |
+| --- | --- |
+| 桌面端自动更新（0.4.6） | 启动后自动检查 GitHub Release 并每小时复查；按平台 / 安装方式 / 芯片选择安装包，校验 HTTPS 来源、大小与 SHA-256 后交给独立安装助手；macOS 原位替换、Windows 静默安装或替换便携版文件，完成后自动重开，失败回滚。 |
+| macOS 按芯片拆分发布包（0.4.5） | 发布物为 `TokenDeck-<version>-macOS-{arm64,x86_64}.{zip,dmg}`，单架构包只内置对应架构后端；`sslctx` 补充 `System.keychain` 信任根。 |
+| 小浣熊领取页（0.4.7） | 自动签到检测到需手动完成官方验证时自动打开本机领取页（每账号每天一次，可在设置关闭）；领取页改由本机后端转发官方领取接口，修复 Windows 上 `200003 authorization_verify_error`。 |
+| Windows 兼容（0.4.7） | 打开网址改为 ShellExecute → `rundll32 url.dll,FileProtocolHandler` → `explorer` → `webbrowser` 多级回退；新增 `wooldash/local_http.py` 跳过 Windows 上可能阻塞的反向 DNS 解析；更新安装沿用原安装范围并对文件占用重试。 |
+| 更新下载重试（0.4.7） | 网络类失败最多重试 3 次（退避 2s / 4s），大小或 SHA-256 不符等确定性失败不重试。 |
+
+### 本轮实际复测（macOS arm64，CPython 3.9.6）
+
+| 检查项 | 结果 |
+| --- | --- |
+| 自动化测试套件 | **143 个用例：141 通过 + 2 跳过**（Windows 专属 DPAPI / Windows 壳用例） |
+| 跨平台兼容性冒烟（`scripts/compat_smoke.py`） | **36 / 36 通过** |
+| 前端语法（`node --check web/app.js`、领取页脚本） | 通过 |
+| 静态编译（`compileall`） | 通过 |
+
+> 仍需 CI 复核：Windows `windows-latest` 与 macOS Intel 矩阵、发布构建工作流（含 `SHA256SUMS.txt` 生成与两个架构包断言）。
+
 ## 一、结果摘要
 
 | 检查项 | 结果 |

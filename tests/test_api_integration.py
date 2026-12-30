@@ -221,6 +221,39 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
         self.assertEqual(code, 200)
         self.assertEqual(self._req("GET", "/api/not-exists")[0], 404)
 
+    def test_xhx_claim_request_endpoint_forwards_to_official_api(self) -> None:
+        """领取页经本机后端转发官方接口：白名单外的接口与无效会话返回 400，缺令牌返回 403。"""
+        from wooldash import xiaohuanxiong
+        acc = {"id": "xhx-http", "uid": "xhx-http", "access_token": "tok", "refresh_token": "rt",
+               "source": "web", "expires_at": int(time.time()) + 3600}
+
+        def fake_send(account, method, url, data, timeout, heartbeat):
+            return {"ok": True, "data": {}, "raw": {"code": 0, "data": {"claim_token": "ct"}}}
+
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=dict(acc)), \
+                mock.patch.object(xiaohuanxiong, "_ensure_token", return_value={"ok": True}), \
+                mock.patch.object(xiaohuanxiong, "_send_once", side_effect=fake_send):
+            key = xiaohuanxiong.create_claim_session("xhx-http")["key"]
+            status, raw = self._req("POST", "/api/xhx/claim/request",
+                                    {"key": key, "path": "/api/web/points/v2/daily-claim/prepare"})
+            self.assertEqual(status, 200)
+            body = json.loads(raw)
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["payload"]["data"]["claim_token"], "ct")
+
+            status, raw = self._req("POST", "/api/xhx/claim/request",
+                                    {"key": key, "path": "/api/web/auth/v1/refresh"})
+            self.assertEqual(status, 400)
+            self.assertFalse(json.loads(raw)["ok"])
+
+            status, raw = self._req("POST", "/api/xhx/claim/request",
+                                    {"key": "no-such-session", "path": "/api/web/points/v2/daily-claim"})
+            self.assertEqual(status, 400)
+
+        status, _ = self._req("POST", "/api/xhx/claim/request",
+                              {"key": key, "path": "/api/web/points/v2/daily-claim"}, auth=False)
+        self.assertEqual(status, 403)
+
     def test_import_export_via_http(self) -> None:
         with mock.patch.object(transfer, "_refresh_after_import", return_value={}):
             payload = {

@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -96,6 +97,37 @@ class DesktopUpdateTests(_support.IsolatedCase):
         self.assertIn("SHA-256", updater.download_status()["state"]["error"])
         self.assertFalse((updater._updates_dir() / self.asset["name"]).exists())
         self.assertEqual(updater._read_result(), {})
+
+    def test_network_failure_retries_download_before_giving_up(self):
+        """弱网下握手 / 读取超时会重试下载；重试成功即完成安装。"""
+        response = io.BytesIO(self.payload)
+        response.headers = {"Content-Length": str(len(self.payload))}
+        response.geturl = lambda: "https://release-assets.githubusercontent.com/fixture"
+        attempts = []
+
+        def flaky(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise urllib.error.URLError("timed out")
+            return response
+
+        with mock.patch.object(updater.urllib.request, "urlopen", side_effect=flaky), \
+                mock.patch.object(updater.time, "sleep"), \
+                mock.patch.object(desktop_update, "launch") as launch:
+            updater._apply_worker(self.desktop, self.release, self.asset, automatic=True)
+        self.assertEqual(len(attempts), 3)
+        launch.assert_called_once()
+        self.assertEqual(updater.download_status()["state"]["status"], "installing")
+
+    def test_digest_mismatch_is_not_retried(self):
+        """大小 / 校验和不符属于确定性失败，不做无谓重试。"""
+        response = io.BytesIO(b"x" * len(self.payload))
+        response.headers = {"Content-Length": str(len(self.payload))}
+        response.geturl = lambda: "https://release-assets.githubusercontent.com/fixture"
+        with mock.patch.object(updater.urllib.request, "urlopen", return_value=response) as urlopen:
+            updater._apply_worker(self.desktop, self.release, self.asset, automatic=True)
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertIn("SHA-256", updater.download_status()["state"]["error"])
 
     def test_redirect_outside_trusted_https_download_hosts_is_rejected(self):
         response = io.BytesIO(self.payload)

@@ -79,7 +79,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | `./wool digest` | 输出账号与签到文字摘要，适合接入通知机器人 |
 | `./wool serve --port 8765` | 启动本地看板（仅监听 `127.0.0.1`） |
 | `./wool doctor` | 环境与数据自检 |
-| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 8 端、兼容性、桌面自动更新与本机安全，120 个用例） |
+| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 8 端、兼容性、桌面自动更新与本机安全，143 个用例） |
 | `python scripts/compat_smoke.py` | 跨平台兼容性冒烟测试（macOS / Windows / Linux 通用，零依赖，36 项检查） |
 
 ### 3. 环境变量

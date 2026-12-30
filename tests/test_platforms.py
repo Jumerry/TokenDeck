@@ -903,6 +903,76 @@ class XiaohuanxiongTests(_support.IsolatedCase):
         self.assertEqual(web["authorization"], "Bearer tok")
         self.assertEqual(web["cookie"], "xhx_token=tok")
 
+    def test_claim_api_request_proxies_with_full_headers_and_refreshes_once(self) -> None:
+        """领取页经本机后端转发官方接口：请求头需带 Cookie 与网页端身份，鉴权失败先续期再重试。"""
+        tok = _support.fake_jwt({"sub": "x-claim", "exp": _future()})
+        acc = {"id": "x-claim", "uid": "x-claim", "access_token": tok, "refresh_token": "rt",
+               "source": "web", "expires_at": _future()}
+        calls = []
+
+        def fake_send(account, method, url, data, timeout, heartbeat):
+            calls.append({"account": dict(account), "method": method, "url": url, "data": data})
+            return {"ok": True, "data": {}, "raw": {"code": 0, "data": {"claim_token": "ct"}}}
+
+        ensure_calls = []
+
+        def fake_ensure(account, force=False):
+            ensure_calls.append(force)
+            return {"ok": True, "refreshed": force}
+
+        with mock.patch.object(xiaohuanxiong, "_send_once", side_effect=fake_send), \
+                mock.patch.object(xiaohuanxiong, "find_account", return_value=dict(acc)), \
+                mock.patch.object(xiaohuanxiong, "_ensure_token", side_effect=fake_ensure):
+            key = xiaohuanxiong.create_claim_session("x-claim")["key"]
+            res = xiaohuanxiong.claim_api_request(key, "/api/web/points/v2/daily-claim/prepare", {})
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["payload"]["data"]["claim_token"], "ct")
+        self.assertFalse(res["auth_failed"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["method"], "POST")
+        self.assertTrue(calls[0]["url"].endswith("/api/web/points/v2/daily-claim/prepare"))
+        # 浏览器无法设置的 Cookie / 网页端身份由后端补齐，官方才能校验通过。
+        headers = xiaohuanxiong._headers(calls[0]["account"])
+        self.assertEqual(headers["cookie"], f"xhx_token={tok}")
+        self.assertEqual(headers["origin"], xiaohuanxiong.ORIGIN)
+
+        # 会话无效与接口白名单
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=dict(acc)):
+            self.assertFalse(xiaohuanxiong.claim_api_request("bad-key", "/api/web/points/v2/daily-claim", {})["ok"])
+            self.assertFalse(xiaohuanxiong.claim_api_request(
+                key, "/api/web/auth/v1/refresh", {})["ok"])
+
+    def test_claim_api_request_retries_after_auth_failure(self) -> None:
+        """官方返回 200003 时先强制续期再重试一次；仍失败则标记 auth_failed 交由页面提示。"""
+        acc = {"id": "x-claim2", "uid": "x-claim2", "access_token": "tok", "refresh_token": "rt",
+               "source": "web", "expires_at": _future()}
+        auth_fail = {"ok": False, "auth": True, "code": 200003,
+                     "message": "小浣熊登录已过期", "raw": {"code": 200003, "message": "authorization_verify_error"}}
+        ok_resp = {"ok": True, "data": {}, "raw": {"code": 0, "data": {"status": "claimed"}}}
+        ensure_calls = []
+
+        def fake_ensure(account, force=False):
+            ensure_calls.append(force)
+            return {"ok": True, "refreshed": force}
+
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=dict(acc)), \
+                mock.patch.object(xiaohuanxiong, "_ensure_token", side_effect=fake_ensure):
+            with mock.patch.object(xiaohuanxiong, "_send_once", side_effect=[auth_fail, ok_resp]) as send:
+                key = xiaohuanxiong.create_claim_session("x-claim2")["key"]
+                res = xiaohuanxiong.claim_api_request(key, "/api/web/points/v2/daily-claim", {"claim_token": "ct"})
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["payload"]["code"], 0)
+                self.assertEqual(send.call_count, 2)
+                self.assertIn(True, ensure_calls)  # 鉴权失败后强制续期一次
+
+            with mock.patch.object(xiaohuanxiong, "_send_once", side_effect=[auth_fail, auth_fail]) as send:
+                res = xiaohuanxiong.claim_api_request(key, "/api/web/points/v2/daily-claim", {"claim_token": "ct"})
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["auth_failed"])
+                self.assertEqual(res["payload"]["code"], 200003)
+                self.assertEqual(send.call_count, 2)
+
     def test_local_auth_files_and_current_selection(self) -> None:
         old_path = os.path.join(self.root, "office-raccoon", "auth.json")
         new_path = os.path.join(self.root, "box-agent", "auth.json")

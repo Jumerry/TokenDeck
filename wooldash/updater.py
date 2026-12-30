@@ -25,6 +25,9 @@ _UA = f"TokenDeck/{CURRENT_VERSION}"
 _CACHE_TTL = 600
 _AUTO_INTERVAL = 60 * 60
 _ARTIFACT_LIMIT = 300 * 1024 * 1024
+_DOWNLOAD_TIMEOUT = 30
+_DOWNLOAD_ATTEMPTS = 3
+_DOWNLOAD_RETRY_DELAY = 2.0
 _AUTO_KEY = "desktop_auto_update"
 _ACTIVE_STATES = ("checking", "downloading", "installing")
 _desktop: desktop_update.Desktop | None = None
@@ -413,59 +416,80 @@ def start_download(asset_name: str | None = None, *, force: bool = False) -> dic
     return {"ok": True, "started": True, "asset": {"name": asset["name"], "size": expected}}
 
 
+def _retryable_download_error(exc: Exception) -> bool:
+    """下载失败是否值得重试：网络类错误可重试，大小 / 校验和不符等确定性失败不重试。"""
+    if isinstance(exc, ValueError):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500
+    return isinstance(exc, (urllib.error.URLError, OSError, TimeoutError))
+
+
 def _download_worker(asset: dict, dest: Path, *, required_digest: str = "") -> None:
     part = dest.with_name(dest.name + ".part")
     size_path = _download_size_path(dest)
     size_part = size_path.with_name(size_path.name + ".part")
-    received = 0
     expected = int(asset.get("size") or 0)
-    digest = hashlib.sha256() if required_digest else None
-    try:
-        req = urllib.request.Request(asset["download_url"], headers={
-            "User-Agent": _UA,
-            "Accept": "application/octet-stream",
-        })
-        with urllib.request.urlopen(req, timeout=30, context=_ssl_ctx()) as r, open(part, "wb") as f:
-            if required_digest:
-                _verify_release_origin(r.geturl())
-            content_length = int(r.headers.get("Content-Length") or 0)
-            if expected and content_length and expected != content_length:
-                raise ValueError("安装包大小与发布记录不一致")
-            total = expected or content_length
-            if not total and not r.chunked:
-                raise ValueError("服务器未提供可校验的安装包大小")
-            with _lock:
-                _state["total"] = total
-            while True:
-                chunk = r.read(64 * 1024)
-                if not chunk:
-                    break
-                received += len(chunk)
-                if digest:
-                    if received > _ARTIFACT_LIMIT or (total and received > total):
-                        raise ValueError("更新包大小超出限制")
-                    digest.update(chunk)
-                f.write(chunk)
+    # 发布资源走 GitHub CDN，弱网下握手/读取超时并不罕见：网络类错误重试几次，
+    # 大小或校验和不一致属于确定性失败，不重试。
+    last_error: Exception | None = None
+    for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+        received = 0
+        total = expected
+        digest = hashlib.sha256() if required_digest else None
+        try:
+            req = urllib.request.Request(asset["download_url"], headers={
+                "User-Agent": _UA,
+                "Accept": "application/octet-stream",
+            })
+            with urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT, context=_ssl_ctx()) as r, open(part, "wb") as f:
+                if required_digest:
+                    _verify_release_origin(r.geturl())
+                content_length = int(r.headers.get("Content-Length") or 0)
+                if expected and content_length and expected != content_length:
+                    raise ValueError("安装包大小与发布记录不一致")
+                total = expected or content_length
+                if not total and not r.chunked:
+                    raise ValueError("服务器未提供可校验的安装包大小")
                 with _lock:
-                    _state["received"] = received
-        if not received or (total and received != total):
-            raise ValueError(f"安装包下载不完整（已收 {received} 字节，预期 {total} 字节）")
-        if digest and digest.hexdigest() != required_digest:
-            raise ValueError("安装包 SHA-256 校验失败")
-        size_part.write_text(str(received), encoding="ascii")
-        os.replace(part, dest)
-        os.replace(size_part, size_path)
-        with _lock:
-            _state.update(status="checking" if required_digest else "done", received=received, total=received,
-                          error="", finished_at=time.time())
-    except Exception as exc:
-        for temp in (part, size_part):
-            try:
-                temp.unlink()
-            except OSError:
-                pass
-        with _lock:
-            _state.update(status="error", error=f"下载更新失败：{exc}", finished_at=time.time())
+                    _state["total"] = total
+                while True:
+                    chunk = r.read(64 * 1024)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if digest:
+                        if received > _ARTIFACT_LIMIT or (total and received > total):
+                            raise ValueError("更新包大小超出限制")
+                        digest.update(chunk)
+                    f.write(chunk)
+                    with _lock:
+                        _state["received"] = received
+            if not received or (total and received != total):
+                raise ValueError(f"安装包下载不完整（已收 {received} 字节，预期 {total} 字节）")
+            if digest and digest.hexdigest() != required_digest:
+                raise ValueError("安装包 SHA-256 校验失败")
+            size_part.write_text(str(received), encoding="ascii")
+            os.replace(part, dest)
+            os.replace(size_part, size_path)
+            with _lock:
+                _state.update(status="checking" if required_digest else "done", received=received, total=received,
+                              error="", finished_at=time.time())
+            return
+        except Exception as exc:
+            last_error = exc
+            for temp in (part, size_part):
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
+            if not _retryable_download_error(exc) or attempt >= _DOWNLOAD_ATTEMPTS:
+                break
+            with _lock:
+                _state.update(status="downloading", error=f"下载重试中（{attempt}/{_DOWNLOAD_ATTEMPTS}）")
+            time.sleep(_DOWNLOAD_RETRY_DELAY * attempt)
+    with _lock:
+        _state.update(status="error", error=f"下载更新失败：{last_error}", finished_at=time.time())
 
 
 def _public_release(rel: dict) -> bool:

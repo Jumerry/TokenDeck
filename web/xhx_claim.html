@@ -119,6 +119,27 @@ window.AliyunCaptchaConfig = { region: "cn", prefix: "hk1r5l" };
     return { status: resp.status, ok: resp.ok, data: data };
   }
 
+  // 官方领取接口经本机后端转发：浏览器无法设置 Cookie / User-Agent / Origin，
+  // 直连官方会缺少 xhx_token Cookie 与网页端身份头，被判定为鉴权失败（200003）。
+  async function officialPost(path, body) {
+    var resp = await fetch("/api/xhx/claim/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: KEY, path: path, body: body || {} })
+    });
+    var text = await resp.text();
+    var data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { message: text }; }
+    return data;
+  }
+
+  function authError(resp) {
+    if (resp && resp.auth_failed) {
+      return "小浣熊登录已过期，请重新登录或重新授权后再领取；也可先在 TokenDeck「账号」里刷新小浣熊登录态。";
+    }
+    return null;
+  }
+
   async function onClaimed(data) {
     done = true;
     var granted = data.granted_points != null ? data.granted_points : (PREP && PREP.points) || (CFG && CFG.points) || 300;
@@ -151,12 +172,20 @@ window.AliyunCaptchaConfig = { region: "cn", prefix: "hk1r5l" };
     var btn = $("claim-btn");
     if (btn) btn.disabled = true;
     try {
-      var r = await postJson(CFG.origin + "/api/web/points/v2/daily-claim",
-        Object.assign({}, CFG.headers, { "Content-Type": "application/json" }),
+      var r = await officialPost("/api/web/points/v2/daily-claim",
         { claim_token: PREP.claim_token, captcha_param: captchaVerifyParam });
-      var j = r.data || {};
+      if (!r.ok) {
+        showError(authError(r) || ("领取请求失败：" + (r.error || "请稍后重试")));
+        return { captchaResult: false, bizResult: false };
+      }
+      var j = r.payload || {};
       var code = j.code;
-      if (r.ok && code === 0 && j.data && j.data.status === "claimed") {
+      var authMsg = authError(r);
+      if (authMsg) {
+        showError(authMsg);
+        return { captchaResult: false, bizResult: false };
+      }
+      if (code === 0 && j.data && j.data.status === "claimed") {
         await onClaimed(j.data);
         return { captchaResult: true, bizResult: true };
       }
@@ -248,16 +277,21 @@ window.AliyunCaptchaConfig = { region: "cn", prefix: "hk1r5l" };
     $("account-name").textContent = CFG.name || CFG.account_id || "—";
     if (CFG.points) $("points-num").textContent = "+" + CFG.points;
     try {
-      var prep = await postJson(CFG.origin + "/api/web/points/v2/daily-claim/prepare",
-        Object.assign({}, CFG.headers, { "Content-Type": "application/json" }), {});
-      var j = prep.data || {};
+      var prep = await officialPost("/api/web/points/v2/daily-claim/prepare", {});
+      if (!prep.ok) {
+        showError(authError(prep) || ("准备领取失败：" + (prep.error || "请稍后重试")));
+        return;
+      }
+      var j = prep.payload || {};
       var code = j.code;
-      if (!prep.ok || code !== 0 || !j.data || !j.data.claim_token) {
+      if (code !== 0 || !j.data || !j.data.claim_token) {
         if (code === 1000204 || /已领|already/i.test(String(j.message || j.msg || ""))) {
           await showAlready();
           return;
         }
-        showError("准备领取失败" + (code != null ? "（code=" + code + "）" : "（HTTP " + prep.status + "）") + "：" +
+        var authMsg = authError(prep);
+        if (authMsg) { showError(authMsg); return; }
+        showError("准备领取失败" + (code != null ? "（code=" + code + "）" : "") + "：" +
           (j.message || j.msg || "请稍后重试"));
         return;
       }

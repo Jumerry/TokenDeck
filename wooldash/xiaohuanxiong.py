@@ -54,6 +54,11 @@ BILLS_PATHS = (
 )
 ENTITLEMENT_PATH = "/api/web/auth/v1/entitlement_info"
 REFRESH_PATH = "/api/web/auth/v1/refresh"
+# 领取页只允许转发这两个官方接口，避免本机服务变成任意代理。
+CLAIM_API_PATHS = (
+    "/api/web/points/v2/daily-claim/prepare",
+    "/api/web/points/v2/daily-claim",
+)
 TZ = "Asia/Shanghai"
 FREE_DAILY_POINTS = 300
 CLIENT_VERSION = os.environ.get("XIAOHUANXIONG_CLIENT_VERSION") or "v1.3.7"
@@ -83,10 +88,18 @@ def local_auth_paths() -> list[str]:
     if env:
         return [os.path.expanduser(env)]
     home = os.path.expanduser("~")
-    return [
+    paths = [
         os.path.join(home, ".office-raccoon", "agent", "config", "auth.json"),
         os.path.join(home, ".box-agent", "config", "auth.json"),
     ]
+    if os.name == "nt":
+        # Windows 端为 Electron 应用时登录态可能落在 userData（%APPDATA% / %LOCALAPPDATA%）。
+        from . import ospaths
+        for base in (ospaths.app_support_base(), ospaths.local_app_data()):
+            for name in ("office-raccoon", "box-agent", "OfficeRaccoon", "BoxAgent"):
+                paths.append(os.path.join(base, name, "agent", "config", "auth.json"))
+                paths.append(os.path.join(base, name, "config", "auth.json"))
+    return paths
 
 
 def local_auth_dir() -> str:
@@ -1375,28 +1388,28 @@ def _send_once(acc: dict, method: str, url: str, data, timeout: int, heartbeat: 
     except Exception as exc:
         return {"ok": False, "auth": False, "code": 0, "message": f"网络请求失败：{exc}"}
     if not isinstance(payload, dict):
-        return {"ok": False, "auth": False, "code": status, "message": "返回格式异常"}
+        return {"ok": False, "auth": False, "code": status, "message": "返回格式异常", "raw": {}}
     err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
     code = payload.get("code", err.get("code"))
     msg = str(payload.get("message") or err.get("message") or payload.get("msg") or "")
     code_s = str(code) if code is not None else ""
     if code_s == "AGREEMENT_REQUIRED":
-        return {"ok": False, "auth": False, "code": code, "message": msg or "请先在小浣熊客户端或网页版同意 RaccoonWork 服务条款"}
+        return {"ok": False, "auth": False, "code": code, "message": msg or "请先在小浣熊客户端或网页版同意 RaccoonWork 服务条款", "raw": payload}
     if code_s == "AUTH_ACCOUNT_DISABLED":
-        return {"ok": False, "auth": False, "code": code, "message": msg or "小浣熊账号已被禁用，请联系小浣熊客服"}
+        return {"ok": False, "auth": False, "code": code, "message": msg or "小浣熊账号已被禁用，请联系小浣熊客服", "raw": payload}
     if status == 401 or code_s in ("200001", "200003", "AUTH_UNAUTHORIZED", "AUTH_TOKEN_EXPIRED", "TOKEN_EXPIRED", "UNAUTHORIZED"):
-        return {"ok": False, "auth": True, "code": status or code, "message": "小浣熊登录已过期，请打开商汤小浣熊客户端重新登录"}
+        return {"ok": False, "auth": True, "code": status or code, "message": "小浣熊登录已过期，请打开商汤小浣熊客户端重新登录", "raw": payload}
     if code_s in ("200108", "200109"):
-        return {"ok": False, "auth": False, "code": code, "risk": True,
+        return {"ok": False, "auth": False, "code": code, "risk": True, "raw": payload,
                 "message": msg or "小浣熊账号触发风控限制（200109），请稍后手动处理"}
     if status == 429:
-        return {"ok": False, "auth": False, "code": 429, "message": msg or "小浣熊接口请求过于频繁，请稍后重试"}
+        return {"ok": False, "auth": False, "code": 429, "message": msg or "小浣熊接口请求过于频繁，请稍后重试", "raw": payload}
     if status >= 400:
-        return {"ok": False, "auth": False, "code": status, "message": msg or f"HTTP {status}"}
+        return {"ok": False, "auth": False, "code": status, "message": msg or f"HTTP {status}", "raw": payload}
     if isinstance(code, int) and code != 0:
-        return {"ok": False, "auth": False, "code": code, "message": msg or f"小浣熊接口返回异常 code={code}"}
+        return {"ok": False, "auth": False, "code": code, "message": msg or f"小浣熊接口返回异常 code={code}", "raw": payload}
     if isinstance(code, str) and code_s not in ("", "0", "OK", "ok", "SUCCESS"):
-        return {"ok": False, "auth": False, "code": code, "message": msg or f"小浣熊接口返回异常 code={code}"}
+        return {"ok": False, "auth": False, "code": code, "message": msg or f"小浣熊接口返回异常 code={code}", "raw": payload}
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     return {"ok": True, "data": data if isinstance(data, dict) else {}, "raw": payload}
 
@@ -2177,6 +2190,40 @@ def get_claim_config(key: str) -> dict:
             "origin": ORIGIN, "headers": _browser_claim_headers(acc),
             "scene_id": CLAIM_SCENE_ID, "captcha_prefix": CLAIM_CAPTCHA_PREFIX,
             "captcha_region": CLAIM_CAPTCHA_REGION, "points": FREE_DAILY_POINTS}
+
+
+def claim_api_request(key: str, path: str, body: dict | None = None) -> dict:
+    """代领取页调用官方领取接口。
+
+    浏览器无法自定义 Cookie / User-Agent / Origin：网页授权或浏览器 Cookie 来源的账号
+    在页面里直连官方接口会缺少 `xhx_token` Cookie 与网页端身份头，官方按鉴权失败返回
+    200003（authorization_verify_error）。这里改由本机后端转发，请求头与其余官方调用保持一致，
+    并在鉴权失败时先强制续期（本机客户端登录态也会一并采纳）再重试一次。
+    """
+    sess = _claim_session(key)
+    if not sess:
+        return {"ok": False, "error": "领取会话无效或已过期，请回到 TokenDeck 重新发起"}
+    api_path = str(path or "")
+    if api_path not in CLAIM_API_PATHS:
+        return {"ok": False, "error": "不支持的领取接口"}
+    acc = find_account(str(sess.get("account_id") or ""), force=True)
+    if not acc:
+        return {"ok": False, "error": "未找到该账号的登录凭据，请打开商汤小浣熊客户端重新登录"}
+    ens = _ensure_token(acc)
+    if not ens.get("ok"):
+        return {"ok": False, "error": ens.get("error") or "小浣熊登录已过期，请重新登录或重新授权"}
+    data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
+    url = ORIGIN + api_path
+    res = _send_once(acc, "POST", url, data, 30, False)
+    if res.get("auth"):
+        ens2 = _ensure_token(acc, force=True)
+        if ens2.get("ok"):
+            res = _send_once(acc, "POST", url, data, 30, False)
+    payload = res.get("raw") if isinstance(res.get("raw"), dict) else {}
+    if payload:
+        return {"ok": True, "payload": payload, "code": payload.get("code"),
+                "auth_failed": bool(res.get("auth"))}
+    return {"ok": False, "error": res.get("message") or "请求官方领取接口失败"}
 
 
 def claim_status(key: str) -> dict:
