@@ -60,6 +60,15 @@ prune_backend() {  # 精简未使用的 Python 扩展（保留 UTF-8/中文/SSL/
 
 build_backend() {  # $1=Python 命令 $2=目标架构(arm64|x86_64)
   local py="$1" arch="$2"
+  # 先把相对 PATH 的解释器解析成绝对路径：后面为兼容 Rosetta 会前置 CLT bin，
+  # 若仍是 "python3" 会被 /Library/Developer/CommandLineTools/usr/bin/python3 抢走。
+  if [[ "$py" != */* ]]; then
+    py="$(command -v "$py" || true)"
+  fi
+  if [ -z "$py" ] || [ ! -x "$py" ]; then
+    echo "ERROR: 找不到可用的 Python 解释器：$1" >&2
+    return 1
+  fi
   local dist="$ROOT/build/macos-backend-dist-$arch"
   local work="$ROOT/build/macos-backend-work-$arch"
   local dir="$BACKEND_ROOT/macos-$arch"
