@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.4.6)"
+        description: "Release version (e.g. 0.4.7)"
         required: true
-        default: "0.4.6"
+        default: "0.4.7"
       publish:
         description: "Publish assets to GitHub Release (set true only after manual confirmation)"
         type: boolean

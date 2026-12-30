@@ -20,7 +20,6 @@ import threading
 import time
 import traceback
 import urllib.request
-import webbrowser
 from pathlib import Path
 
 APP_NAME = "TokenDeck"
@@ -252,25 +251,47 @@ def run_selftest(out_path: str | None = None) -> int:
     return 0 if result.get("ok") else 1
 
 
+def open_in_browser(url: str) -> bool:
+    """用系统默认浏览器打开页面；与 /api/open-url 共用多级回退，失败时写入日志。"""
+    try:
+        from wooldash import apps
+        result = apps.open_url(url)
+    except Exception as exc:
+        print(f"[TokenDeck] 打开浏览器失败：{exc}", flush=True)
+        return False
+    if result.get("ok"):
+        return True
+    print(f"[TokenDeck] 打开浏览器失败：{result.get('error') or '未知错误'}", flush=True)
+    return False
+
+
+def force_exit_soon(delay: float = 5.0) -> None:
+    """更新安装前关闭窗口时，若 GUI 事件循环未能及时退出，强制结束本进程。"""
+    def _exit():
+        time.sleep(delay)
+        os._exit(0)
+
+    threading.Thread(target=_exit, daemon=True, name="TokenDeckExitWatchdog").start()
+
+
 def run_browser_fallback(url: str, log_path: Path, exit_requested: threading.Event) -> int:
     """pywebview 不可用时的兜底：默认浏览器打开看板，并保留一个控制小窗口维持后端进程。"""
     print(f"[TokenDeck] 使用系统浏览器模式：{url}", flush=True)
+    opened = open_in_browser(url)
     try:
         import tkinter as tk
     except Exception as exc:
-        print(f"[TokenDeck] tkinter 不可用（{exc}），已打开默认浏览器并在后台保持服务运行：{url}", flush=True)
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
+        state = "已打开默认浏览器" if opened else "自动打开默认浏览器失败，请手动访问"
+        print(f"[TokenDeck] tkinter 不可用（{exc}），{state}并保持服务运行：{url}", flush=True)
         # Use the same exit event for browser mode and for a pending update.
         if os.name == "nt":
             def wait_for_dialog():
                 try:
                     import ctypes
+                    heading = "TokenDeck 已在默认浏览器中打开" if opened else "TokenDeck 本地服务已启动，请手动在浏览器打开"
                     ctypes.windll.user32.MessageBoxW(
-                        None, f"TokenDeck 已在默认浏览器中打开：\n{url}\n\n点击「确定」将退出 TokenDeck。\n日志：{log_path}",
-                        APP_NAME, 0x40,
+                        None, f"{heading}：\n{url}\n\n点击「确定」将退出 TokenDeck。\n日志：{log_path}",
+                        APP_NAME, 0x40 if opened else 0x30,
                     )
                 finally:
                     exit_requested.set()
@@ -297,10 +318,7 @@ def run_browser_fallback(url: str, log_path: Path, exit_requested: threading.Eve
     frame.pack(pady=14)
 
     def open_again():
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
+        open_in_browser(url)
 
     tk.Button(frame, text="打开 TokenDeck", width=16, command=open_again).pack(side="left", padx=6)
     tk.Button(frame, text="退出", width=10, command=root.destroy).pack(side="left", padx=6)
@@ -308,6 +326,7 @@ def run_browser_fallback(url: str, log_path: Path, exit_requested: threading.Eve
 
     def check_for_exit():
         if exit_requested.is_set():
+            force_exit_soon(4.0)
             root.destroy()
         else:
             root.after(250, check_for_exit)
@@ -359,7 +378,11 @@ def main(argv: list[str] | None = None) -> int:
         # pywebview 会静默退到 MSHTML（IE 内核），本前端无法运行且不会触发浏览器兜底。
         def close_for_update():
             exit_requested.wait()
-            window.destroy()
+            force_exit_soon(5.0)
+            try:
+                window.destroy()
+            except Exception:
+                pass
 
         def watch_for_update():
             threading.Thread(target=close_for_update, daemon=True).start()

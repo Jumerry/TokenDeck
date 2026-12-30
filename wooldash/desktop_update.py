@@ -59,14 +59,17 @@ def windows_desktop(executable: Path, quit_app: Callable[[], None], *, browser_m
         return Desktop("windows-portable", target, quit_app, browser_mode=browser_mode)
     import winreg
     key_name = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F6B4C9A-4C2E-4F7B-9C3D-7A1B5E2D6F30}_is1"
-    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_name, 0, winreg.KEY_READ | view) as key:
-                location, _ = winreg.QueryValueEx(key, "InstallLocation")
-                if Path(location).resolve() == target:
-                    return Desktop("windows-setup", target, quit_app, all_users=True, browser_mode=browser_mode)
-        except OSError:
-            continue
+    # Inno Setup 按安装范围写入 HKLM（所有用户）或 HKCU（当前用户）卸载键，
+    # 自动更新必须沿用原来的范围，否则静默安装会因权限或目录不一致失败。
+    for root, all_users in ((winreg.HKEY_LOCAL_MACHINE, True), (winreg.HKEY_CURRENT_USER, False)):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(root, key_name, 0, winreg.KEY_READ | view) as key:
+                    location, _ = winreg.QueryValueEx(key, "InstallLocation")
+            except OSError:
+                continue
+            if location and Path(location).resolve() == target:
+                return Desktop("windows-setup", target, quit_app, all_users=all_users, browser_mode=browser_mode)
     return Desktop("windows-setup", target, quit_app, browser_mode=browser_mode)
 
 

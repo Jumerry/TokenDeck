@@ -13,6 +13,19 @@ function Open-TokenDeck {
     Start-Process @launch
 }
 
+function Move-WithRetry([string]$from, [string]$to) {
+    # 旧进程刚退出时文件可能仍被系统短暂占用（杀毒扫描等），重试数次再判定失败。
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop
+            return
+        } catch {
+            if ($i -eq 19) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
 function Write-Result([string]$status, [string]$message = '') {
     $body = @{status = $status; version = $update.version; error = $message} | ConvertTo-Json -Compress
     $temp = $update.result + '.tmp'
@@ -39,9 +52,9 @@ try {
         foreach ($name in @('TokenDeck.exe', '_internal')) {
             $live = Join-Path $target $name
             $saved = Join-Path $stage ('previous-' + $name)
-            Move-Item -LiteralPath $live -Destination $saved
+            Move-WithRetry $live $saved
             $backup[$live] = $saved
-            Move-Item -LiteralPath (Join-Path $update.asset $name) -Destination $live
+            Move-WithRetry (Join-Path $update.asset $name) $live
             $deployed += $live
         }
     }
@@ -55,7 +68,7 @@ try {
         try { Remove-Item -LiteralPath $live -Recurse -Force } catch { $message += "; $($_.Exception.Message)" }
     }
     foreach ($live in $backup.Keys) {
-        try { Move-Item -LiteralPath $backup[$live] -Destination $live } catch { $message += "; $($_.Exception.Message)" }
+        try { Move-WithRetry $backup[$live] $live } catch { $message += "; $($_.Exception.Message)" }
     }
     Write-Result 'error' $message
     if ($exited -and (Test-Path -LiteralPath $exe -PathType Leaf)) { Open-TokenDeck }

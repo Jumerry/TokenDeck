@@ -11,7 +11,7 @@
   <img alt="backend" src="https://img.shields.io/badge/backend-Python%203.9%2B%20%C2%B7%20stdlib-3776ab?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="frontend" src="https://img.shields.io/badge/frontend-Vanilla%20JS%20%C2%B7%20Zero%20Deps-f59e0b?style=flat-square&amp;logo=javascript&amp;logoColor=black">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square">
-  <img alt="version" src="https://img.shields.io/badge/version-0.4.6-6366f1?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.4.7-6366f1?style=flat-square">
 </p>
 
 [功能特性](#-功能特性) · [已接入平台](#-已接入平台) · [快速开始](#-快速开始) · [桌面端与发布](#-桌面端与发布) · [架构一览](#-架构一览) · [安全与隐私](#-安全与隐私) · [文档](#-文档)
@@ -29,7 +29,7 @@
 | 模块 | 能力亮点 |
 |---|---|
 | **多平台账号** | 本机客户端登录态只读读取、官方授权 / 重新授权（含失效账号一键恢复）、JSON 导入导出与 Cockpit 一次性导入；支持搜索、筛选、排序、重命名、标签、隐藏与恢复；自动标记本机客户端「**当前使用**」中的账号 |
-| **签到与自动签到** | 每日签到 / 每日福利统一调度：随机时间窗口、失败重试、跨端 UID 去重；商汤小浣熊提供本机「领取每日积分」验证页（真实浏览器完成官方验证码后自动刷新） |
+| **签到与自动签到** | 每日签到 / 每日福利统一调度：随机时间窗口、失败重试、跨端 UID 去重；商汤小浣熊提供本机「领取每日积分」验证页（真实浏览器完成官方验证码后自动刷新），自动签到检测到可领取时会自动打开领取页（可在设置中关闭） |
 | **额度与会员** | 各平台余额、总额度、逐条额度包到期时间与最近到期提醒；按平台独立配置配额 / 账号自动刷新频率；账号卡片展示会员 / 免费版徽章 |
 | **会话管理** | WorkBuddy 四端本机会话浏览、详情、工作目录重绑、单条 / 整组删除；切号自动同步会话正文、数据库归属与置顶项；备份保留策略与完整删除归档 |
 | **设置与日志** | 侧栏「设置」集中管理自动签到、自动刷新、会话同步、主题与侧栏平台显隐；「日志」弹窗支持签到记录筛选 / 搜索 / 分页 / 复制与后台运行日志查看 |
@@ -46,7 +46,7 @@
 | **WorkBuddy 系列** | `workbuddy` · `workbuddy_ai` · `codebuddy_cn` · `codebuddy` | 官方客户端共享登录文件（只读，兼容新版加密登录字段）+ OAuth / JSON / 国内版互转 | ✅ | ✅ 逐条资源到期 | ✅ | ✅ |
 | **MiniMax Code** | `minimaxcode` | 官方设备码授权、本机 `auth.json` 只读导入、Cockpit / JSON 导入 | ✅ | ✅ 额度包明细 | ✅ | ✅ |
 | **华为云码道** | `huaweiyundao` | 官方网页授权（IAM OAuth2 + PKCE + DPoP）、CodeArts Agent `state.vscdb` 只读导入 | ✅ 活动福利·每日领取 | ✅ 个人 / 企业积分池 | ✅ | ✅ |
-| **商汤小浣熊** | `xiaohuanxiong` | 官方网页授权（loopback 回调）、桌面端 `auth.json` / 浏览器 Cookie 只读、JSON 导入 | ⚠️ 官方验证码手动领取页 | ✅ 积分余额与时效 | ✅ | ✅ |
+| **商汤小浣熊** | `xiaohuanxiong` | 官方网页授权（loopback 回调）、桌面端 `auth.json` / 浏览器 Cookie 只读、JSON 导入 | ⚠️ 官方验证码手动领取页（可自动打开） | ✅ 积分余额与时效 | ✅ | ✅ |
 
 - **WorkBuddy 新版客户端兼容**：官方桌面端 5.6+ 会将本地登录字段加密为 `$wbEncrypted` 信封，本工具从已安装客户端只读派生内存密钥（不落盘、不改写官方文件）解密读取；同时兼容嵌套/旧版扁平会话、企业租户请求头、按日切片额度与 `CycleResetTime` 重置时间。
 
@@ -103,7 +103,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 ```bash
 ./app/build.sh                        # 编译原生壳 + 内置后端 -> dist/TokenDeck.app（需 PyInstaller）
 open dist/TokenDeck.app               # 启动：拉起本地后端并打开原生窗口
-./app/build_macos_release.sh 0.4.6    # 生成 release/TokenDeck-0.4.6-macOS-{arm64,x86_64}.{zip,dmg}
+./app/build_macos_release.sh 0.4.7    # 生成 release/TokenDeck-0.4.7-macOS-{arm64,x86_64}.{zip,dmg}
 ```
 
 - **原生壳**：Swift + WKWebView，按芯片分别构建 **arm64 / x86_64 单架构包**，最低 macOS 14.0；关闭窗口即退出并结束后端；后端异常退出时壳自动拉起；默认端口 8765 被占用时自动在 **8765–8784** 选择空闲端口。
@@ -244,7 +244,7 @@ TokenDeck/
 
 ## 🧭 已知边界
 
-- **自动签到**覆盖 5 个平台家族（TRAE 国内版、WorkBuddy 四端、MiniMax Code、华为云码道、商汤小浣熊）；商汤小浣熊每日积分受官方验证码保护，自动任务只如实提示手动领取并提供验证领取页；周 / 月类目只做提醒、手动标记或跳转。
+- **自动签到**覆盖 5 个平台家族（TRAE 国内版、WorkBuddy 四端、MiniMax Code、华为云码道、商汤小浣熊）；商汤小浣熊每日积分受官方验证码保护，自动任务只如实提示手动领取，并在检测到可领取时自动打开本机验证领取页（每账号每天至多一次，可在签到设置中关闭）；周 / 月类目只做提醒、手动标记或跳转。
 - **每日已领判定**：本工具签到成功记录或 Cockpit 只读历史（`success` / `already_checked`）；周 / 月类目仅支持手动勾选。
 - **华为云码道**：支持官方网页授权登录 / 重新授权与本机登录态导入；邀请链接、对话任务、活动已读等客户端其他福利能力暂未接入。
 - **商汤小浣熊**：不伪造验证码、不代答；积分账单上游只保留近 3 个月，更早奖励积分按注册日估算并标注「预计到期」；仅接入积分查询与每日领取，不调用模型对话接口。
@@ -252,7 +252,7 @@ TokenDeck/
 - **WorkBuddy 与 WorkBuddy Code 国内版互转**通过本工具凭据覆盖层实现，不改写客户端或 Cockpit 文件，互转账号跟随来源平台最新凭据。
 - **数据保留**：删除 `data/wool.db` 会同时丢失本工具保存的凭据与签到历史；仅清空缓存可重新运行 `./wool sync` 重建。
 - **运行日志**：日志弹窗「运行日志」读取 `app-backend.log` 末尾内容（macOS 与 Windows 壳均追加写入）。
-- **自动更新**：桌面版从 0.4.6 起默认在启动后检查更新，运行期间每小时复查。0.4.5 及更早版本首次升级仍需使用原有安装流程。macOS 会替换原应用，Windows 安装版会静默安装，便携版会替换原目录下的运行文件。更新保留本地账号数据。安装目录不可写时需先移到可写目录，Windows 全用户安装仍可能出现系统权限提示。源码模式可在设置中查看发布页。更新及安装日志保存在数据目录 `updates/`。
+- **自动更新**：桌面版从 0.4.6 起默认在启动后检查更新，运行期间每小时复查。0.4.5 及更早版本没有自动安装能力，必须手动安装 0.4.6 或更高版本一次，之后才能自动下载、静默安装并重新打开应用。macOS 会替换原应用，Windows 安装版会静默运行 Inno Setup，便携版会替换原目录下的运行文件。更新保留本地账号数据。安装目录不可写时需先移到可写目录，Windows 全用户安装仍可能出现系统权限提示。源码模式可在设置中查看发布页。更新及安装日志保存在数据目录 `updates/`。
 - **签名**：macOS 安装包未做 Apple Developer ID 签名 / 公证；Windows 安装包未做代码签名。
 - **Windows 验证状态**：Windows 路径 / DPAPI / PowerShell 对话框等已通过代码审计与跨平台冒烟脚本覆盖，但尚未在 Windows 实机逐项点测，建议使用前先运行 `python scripts/compat_smoke.py` 与 `TokenDeck.exe --selftest`。
 

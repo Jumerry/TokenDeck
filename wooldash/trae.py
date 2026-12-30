@@ -21,9 +21,10 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import date, datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from . import sslctx
+from .local_http import LoopbackHTTPServer
 
 PLATFORM = "trae_cn"
 CLIENT_ID = "ono9krqynydwx5"
@@ -292,7 +293,7 @@ def start_login() -> dict:
             if session.get("status") in ("done", "error"):
                 _stop_session_server(session)
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Callback)
+    httpd = LoopbackHTTPServer(("127.0.0.1", 0), Callback)
     port = httpd.server_address[1]
     callback_url = f"http://127.0.0.1:{port}/authorize"
     try:

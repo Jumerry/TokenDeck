@@ -2,7 +2,7 @@
 ; 由 GitHub Actions windows-latest 在打包 PyInstaller onedir 后调用 ISCC 编译
 #define MyAppName "TokenDeck"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.6"
+  #define MyAppVersion "0.4.7"
 #endif
 #define MyAppPublisher "Jumerry"
 #define MyAppURL "https://github.com/Jumerry/TokenDeck"
@@ -26,7 +26,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=dialog commandline
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"

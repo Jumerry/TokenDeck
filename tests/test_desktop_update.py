@@ -245,3 +245,60 @@ class DesktopUpdateTests(_support.IsolatedCase):
         self.assertTrue((target / "Contents/Info.plist").is_file())
         self.assertFalse((target / "fixture.txt").exists())
         self.assertFalse(stage.exists())
+
+    def test_windows_installer_allows_silent_scope_overrides(self):
+        root = Path(__file__).resolve().parent.parent
+        script = (root / "app" / "windows_installer.iss").read_text(encoding="utf-8")
+        self.assertIn("PrivilegesRequiredOverridesAllowed=dialog commandline", script)
+        helper = (root / "wooldash" / "update_helpers" / "install-windows.ps1").read_text(encoding="utf-8")
+        self.assertIn("Move-WithRetry", helper)
+        launcher = (root / "app" / "windows_app.py").read_text(encoding="utf-8")
+        self.assertIn("force_exit_soon", launcher)
+
+    def test_windows_desktop_detects_machine_and_user_install_scope(self):
+        target = Path(self.root) / "TokenDeck"
+        target.mkdir()
+        (target / "unins000.exe").write_text("fixture", encoding="utf-8")
+
+        class _Key:
+            def __init__(self, location):
+                self.location = location
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _Winreg:
+            HKEY_LOCAL_MACHINE = "HKLM"
+            HKEY_CURRENT_USER = "HKCU"
+            KEY_READ = 1
+            KEY_WOW64_64KEY = 2
+            KEY_WOW64_32KEY = 4
+
+            def __init__(self, locations):
+                self.locations = locations
+
+            def OpenKey(self, root, name, reserved, access):
+                if root in self.locations:
+                    return _Key(self.locations[root])
+                raise OSError("missing")
+
+            def QueryValueEx(self, key, value):
+                return key.location, 1
+
+        quit_app = mock.Mock()
+        for root_key, all_users in (("HKLM", True), ("HKCU", False)):
+            with self.subTest(all_users=all_users), \
+                    mock.patch.dict(sys.modules, {"winreg": _Winreg({root_key: str(target)})}):
+                desktop = desktop_update.windows_desktop(target / "TokenDeck.exe", quit_app)
+            self.assertEqual(desktop.kind, "windows-setup")
+            self.assertEqual(desktop.all_users, all_users)
+        with mock.patch.dict(sys.modules, {"winreg": _Winreg({})}):
+            desktop = desktop_update.windows_desktop(target / "TokenDeck.exe", quit_app)
+        self.assertEqual(desktop.kind, "windows-setup")
+        self.assertFalse(desktop.all_users)
+        (target / "unins000.exe").unlink()
+        desktop = desktop_update.windows_desktop(target / "TokenDeck.exe", quit_app)
+        self.assertEqual(desktop.kind, "windows-portable")

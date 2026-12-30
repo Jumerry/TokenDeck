@@ -127,6 +127,30 @@ def _ro_checkin_account(platform: str, acc: dict) -> dict:
         return {"ok": False, "status": "failed", "message": f"执行异常：{exc}"}
 
 
+def _maybe_auto_open_xhx_claim(conn, platform: str, account_id: str, res: dict) -> dict | None:
+    """小浣熊检测到需手动完成官方验证时自动打开本机领取页（受签到设置控制，每账号每天一次）。"""
+    if platform != xiaohuanxiong.PLATFORM or not isinstance(res, dict):
+        return None
+    if not res.get("manual_required"):
+        return None
+    try:
+        cfg = accounts.get_checkin_config(conn)
+    except Exception:
+        cfg = {}
+    if not cfg.get("xhx_claim_auto_open", True):
+        return None
+    opened = xiaohuanxiong.auto_open_claim_page(account_id)
+    if opened.get("opened") and opened.get("key"):
+        res["claim_auto_opened"] = True
+        res["claim_key"] = str(opened.get("key") or "")
+        base_msg = str(res.get("message") or xiaohuanxiong.MANUAL_CLAIM_MSG)
+        if "自动打开本机领取页" not in base_msg:
+            res["message"] = base_msg + "；已自动打开本机领取页，完成验证后自动到账"
+    elif not opened.get("ok") and not opened.get("skipped"):
+        res["claim_auto_open_error"] = str(opened.get("error") or "打开领取页失败")
+    return opened
+
+
 def _refresh_ro_quota(conn, platform: str, account_id: str) -> None:
     """只读平台签到成功后同步刷新该账号额度缓存，与 TRAE 行为保持一致。"""
     try:
@@ -232,6 +256,7 @@ def run_ro_checkin(conn, platform: str, account_id: str, action: str = "manual")
                 "message": "今日不可签到，跳过" if done == "inactive" else "今日已签到，跳过",
                 "account_id": account_id, "name": name}
     res = _ro_checkin_account(platform, acc)
+    _maybe_auto_open_xhx_claim(conn, platform, account_id, res)
     _ro_persist(conn, platform, account_id, name, res, action)
     return {**res, "account_id": account_id, "name": name}
 
@@ -262,6 +287,7 @@ def run_ro_all(conn, platform: str, action: str = "manual", force: bool = True) 
                         "message": "今日不可签到，跳过" if done == "inactive" else "今日已签到，跳过"})
             continue
         res = _ro_checkin_account(platform, acc)
+        _maybe_auto_open_xhx_claim(conn, platform, aid, res)
         if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
             family_done.add(uid)
         _ro_persist(conn, platform, aid, name, res, action, refresh_quota=False)
@@ -333,6 +359,7 @@ def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[d
                 if minute is None or now.hour * 60 + now.minute < minute:
                     continue
             res = _ro_checkin_account(plat, acc)
+            _maybe_auto_open_xhx_claim(conn, plat, aid, res)
             if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
                 family_done.add(uid)
             _ro_persist(conn, plat, aid, name, res, action="auto" if only_due else "manual", refresh_quota=False)
@@ -452,6 +479,7 @@ def _tick(conn):
             if not _due_for_retry(key, today, max_retries, interval):
                 continue
             res = _ro_checkin_account(plat, acc)
+            _maybe_auto_open_xhx_claim(conn, plat, aid, res)
             if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
                 family_done.add(uid)
             _ro_persist(conn, plat, aid, acc.get("name") or aid, res, "auto")

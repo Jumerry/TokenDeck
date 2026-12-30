@@ -22,7 +22,8 @@ CHECKIN_CONFIG_KEY = "checkin_config"
 RO_SCHEDULE_KEY = "ro_checkin_schedules"
 _RO_SCHED_LOCK = threading.RLock()
 DEFAULT_CHECKIN_CONFIG = {"enabled": True, "window_start": DEFAULT_WINDOW[0], "window_end": DEFAULT_WINDOW[1],
-                          "max_retries": 3, "retry_interval": 15}
+                          "max_retries": 3, "retry_interval": 15,
+                          "xhx_claim_auto_open": True}
 
 
 def _parse_bool(value) -> bool:
@@ -61,6 +62,10 @@ def get_checkin_config(conn: sqlite3.Connection) -> dict:
         cfg["enabled"] = _parse_bool(cfg.get("enabled", True))
     except (TypeError, ValueError):
         cfg["enabled"] = True
+    try:
+        cfg["xhx_claim_auto_open"] = _parse_bool(cfg.get("xhx_claim_auto_open", True))
+    except (TypeError, ValueError):
+        cfg["xhx_claim_auto_open"] = True
     return cfg
 
 
@@ -71,6 +76,11 @@ def set_checkin_config(conn: sqlite3.Connection, patch: dict) -> tuple[dict | No
             cfg["enabled"] = _parse_bool(patch["enabled"])
         except (TypeError, ValueError):
             return None, "参数格式无效：enabled 需为布尔值"
+    if "xhx_claim_auto_open" in patch and patch["xhx_claim_auto_open"] is not None:
+        try:
+            cfg["xhx_claim_auto_open"] = _parse_bool(patch["xhx_claim_auto_open"])
+        except (TypeError, ValueError):
+            return None, "参数格式无效：xhx_claim_auto_open 需为布尔值"
     try:
         for key in ("window_start", "window_end", "max_retries", "retry_interval"):
             if key in patch and patch[key] is not None:

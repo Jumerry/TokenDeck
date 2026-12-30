@@ -233,19 +233,65 @@ def pick_app(prompt: str = "选择要关联的应用") -> dict:
 
 
 
+def _open_windows_url(url: str) -> None:
+    """Windows 上可靠地打开网址：ShellExecute → rundll32 URL 处理器 → explorer → webbrowser。
+
+    任一可用方式成功即返回；全部失败时抛出异常，避免接口误报“已打开”而前端无提示。
+    """
+    errors: list[str] = []
+    try:
+        os.startfile(url)  # type: ignore[attr-defined]
+        return
+    except Exception as exc:
+        errors.append(f"startfile: {exc}")
+    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    candidates = [
+        [os.path.join(system_root, "System32", "rundll32.exe"), "url.dll,FileProtocolHandler", url],
+        [os.path.join(system_root, "explorer.exe"), url],
+    ]
+    for args in candidates:
+        if not os.path.isfile(args[0]):
+            continue
+        try:
+            proc = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                code = proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                return
+            if code == 0:
+                return
+            errors.append(f"{os.path.basename(args[0])}: 退出码 {code}")
+        except Exception as exc:
+            errors.append(f"{os.path.basename(args[0])}: {exc}")
+    try:
+        if webbrowser.open(url):
+            return
+        errors.append("webbrowser: 未找到可用浏览器")
+    except Exception as exc:
+        errors.append(f"webbrowser: {exc}")
+    raise OSError("；".join(errors) or "未找到可用的浏览器")
+
+
 def _open_external(target: str, as_app: bool = False) -> None:
-    """跨平台打开网址 / 应用：macOS 用 open，Windows 用 os.startfile，其它用 webbrowser。"""
+    """跨平台打开网址 / 应用：macOS 用 open，Windows 用系统 URL 处理器，其它用 webbrowser。"""
     if os.name == "nt":
+        if not as_app and (target.startswith("http://") or target.startswith("https://")):
+            _open_windows_url(target)
+            return
         try:
             os.startfile(target)  # type: ignore[attr-defined]
             return
-        except OSError:
-            pass
+        except OSError as exc:
+            raise OSError(f"无法打开 {target}：{exc}")
     if sys.platform == "darwin":
         args = ["open", "-a", target] if as_app else ["open", target]
         subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return
-    webbrowser.open(target)
+    if not webbrowser.open(target):
+        raise OSError("未找到可用的浏览器")
 
 
 def open_url(url: str) -> dict:

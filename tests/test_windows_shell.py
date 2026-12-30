@@ -6,6 +6,7 @@ import io
 import os
 import socket
 import sys
+import threading
 import unittest
 from contextlib import redirect_stdout
 from types import SimpleNamespace
@@ -83,6 +84,12 @@ class WindowsShellTests(unittest.TestCase):
                         redirect_stdout(io.StringIO()):
                     self.assertEqual(windows_app.run_selftest(), expected)
 
+    def test_force_exit_watchdog_terminates_process(self) -> None:
+        exited = threading.Event()
+        with mock.patch.object(windows_app.time, "sleep", return_value=None), \
+                mock.patch.object(windows_app.os, "_exit", side_effect=lambda code: exited.set()):
+            windows_app.force_exit_soon(0.01)
+            self.assertTrue(exited.wait(timeout=2))
 
 if __name__ == "__main__":
     unittest.main()

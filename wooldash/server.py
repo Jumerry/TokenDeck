@@ -11,9 +11,10 @@ import time
 import urllib.parse
 from datetime import date, timedelta
 from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, xiaohuanxiong
+from .local_http import LoopbackHTTPServer
 
 def _resolve_web_dir() -> str:
     """定位 web 资源：兼容源码运行、PyInstaller onedir / onefile 打包。"""
@@ -619,9 +620,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/accounts/xiaohuanxiong/claim/start":
             res = xiaohuanxiong.create_claim_session(str(payload.get("account_id") or ""))
+            port = getattr(self.server, "server_port", 8765)
+            xiaohuanxiong.set_runtime_port(port)
             if res.get("ok"):
-                port = getattr(self.server, "server_port", 8765)
-                res["url"] = f"http://127.0.0.1:{port}/xhx-claim?key={res.get('key')}"
+                res["url"] = xiaohuanxiong.claim_page_url(str(res.get("key") or ""))
             self._json(res, 200 if res.get("ok") else 400)
             return
 
@@ -1462,18 +1464,16 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
 
-class _LocalHTTPServer(ThreadingHTTPServer):
-    # Windows 上 SO_REUSEADDR 允许抢占已被监听的端口，不启用端口复用
-    allow_reuse_address = os.name != "nt"
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # 端口传 0 时由系统分配，记录实际监听端口供回调页面 URL 使用
-        self.server_port = self.server_address[1]
+class _LocalHTTPServer(LoopbackHTTPServer):
+    # 端口传 0 时由系统分配，LoopbackHTTPServer 会记录实际监听端口供回调页面 URL 使用
+    pass
 
 
 def serve(port: int = 8765):
     rotate_session_token()
+    httpd = _LocalHTTPServer(("127.0.0.1", port), Handler)
+    # 自动签到任务打开小浣熊领取页时需要主服务实际监听端口（端口 0 时由系统分配）
+    xiaohuanxiong.set_runtime_port(httpd.server_port)
     if os.environ.get("TOKENDECK_NO_BACKGROUND") != "1":
         scheduler.start()
         platform_refresh.start()
@@ -1483,8 +1483,7 @@ def serve(port: int = 8765):
             sessions.prune_session_backups()
         except Exception:
             pass
-    httpd = _LocalHTTPServer(("127.0.0.1", port), Handler)
-    print(f"TokenDeck 已启动：http://127.0.0.1:{port}")
+    print(f"TokenDeck 已启动：http://127.0.0.1:{httpd.server_port}")
     print("Ctrl+C 停止")
     _rt_log("后端服务已就绪，开始监听请求")
     try:

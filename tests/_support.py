@@ -57,6 +57,10 @@ def clear_caches() -> None:
         except Exception:
             pass
     scheduler.reset_state()
+    try:
+        xiaohuanxiong.reset_auto_open_state()
+    except Exception:
+        pass
     report.clear_current_accounts_cache()
     try:
         wb_session_sync._RUNNING_PROC_CACHE["out"] = set()

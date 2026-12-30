@@ -1786,6 +1786,14 @@ body.rail-collapsed .pn-mono { width: 25px; height: 25px; border-radius: 8px; }
 .ck-sheet-save { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .ck-sheet-save .btn { height: 34px; padding: 0 14px; font-size: 12.5px; white-space: nowrap; }
 .ck-sheet-save .login-err { margin-top: 0; white-space: nowrap; }
+.ck-check-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 12px; padding: 9px 12px; border: 1px solid var(--line-soft); border-radius: 10px;
+  background: var(--card-soft, #f6f8fc);
+}
+.ck-check-txt { min-width: 0; }
+.ck-check-txt b { display: block; font-size: 12px; font-weight: 650; color: var(--ink); }
+.ck-check-txt span { display: block; margin-top: 2px; font-size: 11px; color: var(--muted); line-height: 1.45; }
 @keyframes sheetIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
 
 .ck-foot { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line-soft); }

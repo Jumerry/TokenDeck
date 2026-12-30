@@ -36,9 +36,10 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from . import codearts_crypto as crypto, ospaths, sslctx
+from .local_http import LoopbackHTTPServer
 
 PLATFORM = "huaweiyundao"
 BASE_HOST = "snap-access.cn-north-4.myhuaweicloud.com"
@@ -57,9 +58,11 @@ KEYCHAIN_SERVICE = "CodeArts Agent Safe Storage"
 KEYCHAIN_ACCOUNTS = ("CodeArts Agent", "CodeArts Agent Key")
 SESSION_SECRET_KEY = 'secret://{"extensionId":"huaweicloud.authentication","key":"HuaweiCloudSession"}'
 SNAP_STATE_KEY = "huaweicloud.codearts-snap"
-PORTAL_HOST = "https://codearts.huaweicloud.com/portal"
+PORTAL_ORIGIN = "https://codearts.huaweicloud.com"
+PORTAL_HOST = f"{PORTAL_ORIGIN}/portal"
 WEB_CLIENT_ID = "codearts-agent"
 WEB_PLUGIN_NAME = "snap_AIIDE"
+WEB_PLUGIN_VERSION = "5.2.0"
 WEB_LOGIN_TTL = 300.0
 _WEB_LOGIN_LOCK = threading.Lock()
 _WEB_LOGINS: dict[str, dict] = {}
@@ -1273,6 +1276,32 @@ def _close_login_server(sess: dict | None) -> None:
         pass
 
 
+def _web_close_later(sess: dict, delay: float = 0.3) -> None:
+    def _shutdown():
+        time.sleep(delay)
+        _close_login_server(sess)
+    threading.Thread(target=_shutdown, daemon=True, name="huawei-login-close").start()
+
+
+def _web_safe_redirect(target: str) -> bool:
+    """只允许 portal 下发的同源 HTTPS 地址作为 307 跳转目标，避免开放重定向。"""
+    raw = str(target or "")
+    if not raw or "\\" in raw or any(ord(ch) < 0x20 or ch.isspace() for ch in raw):
+        return False
+    try:
+        u = urllib.parse.urlparse(raw)
+        portal = urllib.parse.urlparse(PORTAL_HOST)
+    except Exception:
+        return False
+    if u.scheme.lower() != "https" or u.username or u.password:
+        return False
+    if (u.hostname or "").lower() != (portal.hostname or "").lower():
+        return False
+    if u.port not in (None, 443):
+        return False
+    return True
+
+
 def _web_login_cleanup() -> None:
     now = time.time()
     expired = []
@@ -1311,6 +1340,116 @@ def _web_caller_identity(access_key: str, secret_key: str, security_token: str) 
         return {}
 
 
+def _web_response_error(body: dict) -> str:
+    """提取业务错误信息；忽略成功码 0/200，避免把成功响应误判为失败。"""
+    if not isinstance(body, dict):
+        return ""
+    err = body.get("error")
+    code = body.get("error_code")
+    if isinstance(code, (int, float)) and int(code) in (0, 200):
+        code = ""
+    elif str(code or "").strip() in ("", "0", "200"):
+        code = ""
+    if not err and not code:
+        return ""
+    return str(body.get("error_msg") or body.get("error_description") or code or err)
+
+
+def _web_token_fields(body: dict) -> dict:
+    """解析 oauth2/tokens 与 ticket 轮询响应（credentials 或旧版 credential 字段）。"""
+    if not isinstance(body, dict):
+        raise RuntimeError("华为云登录响应格式异常")
+    creds = body.get("credentials") if isinstance(body.get("credentials"), dict) else {}
+    if not (creds.get("security_token") or creds.get("securityToken") or creds.get("securitytoken")):
+        legacy = body.get("credential") if isinstance(body.get("credential"), dict) else {}
+        if legacy.get("security_token") or legacy.get("securitytoken"):
+            creds = {
+                "access_key_id": legacy.get("access") or legacy.get("access_key_id"),
+                "secret_access_key": legacy.get("secret") or legacy.get("secret_access_key"),
+                "security_token": legacy.get("security_token") or legacy.get("securitytoken"),
+                "expiration": legacy.get("expires_at") or legacy.get("expiration"),
+            }
+    ak = str(creds.get("access_key_id") or creds.get("accessKeyId") or creds.get("access") or "").strip()
+    sk = str(creds.get("secret_access_key") or creds.get("secretAccessKey") or creds.get("secret") or "").strip()
+    tok = str(creds.get("security_token") or creds.get("securityToken") or creds.get("securitytoken") or "").strip()
+    exp = _parse_exp(creds.get("expiration") or creds.get("expires_at") or creds.get("expiresAt"))
+    rt = str(body.get("refresh_token") or body.get("refreshToken") or "").strip()
+    if not (ak and sk and tok and rt):
+        raise RuntimeError("华为云登录响应缺少凭据字段")
+    return {"access_key": ak, "secret_key": sk, "security_token": tok, "expires_at": exp, "refresh_token": rt}
+
+
+def _web_fail_login(sess: dict, message: str) -> None:
+    with _WEB_LOGIN_LOCK:
+        if sess.get("status") != "done":
+            sess["status"] = "error"
+            sess["error"] = message
+    _web_close_later(sess)
+
+
+def _web_begin_exchange(sess: dict) -> bool:
+    with _WEB_LOGIN_LOCK:
+        if sess.get("status") != "pending":
+            return False
+        sess["status"] = "exchanging"
+        return True
+
+
+def _web_apply_token(sess: dict, body: dict) -> None:
+    fields = _web_token_fields(body)
+    dpop = sess["dpop"]
+    ak, sk, tok = fields["access_key"], fields["secret_key"], fields["security_token"]
+    rt, exp = fields["refresh_token"], fields["expires_at"]
+    aid = str(body.get("user_id") or "").strip()
+    name = str(body.get("user_name") or "").strip()
+    domain_id = str(body.get("domain_id") or "").strip()
+    if not (aid and name):
+        profile = _web_user_profile(rt)
+        if not (profile.get("principal_id") or profile.get("user_id")):
+            profile = _web_caller_identity(ak, sk, tok) or profile
+        if not aid:
+            aid = str(profile.get("principal_id") or profile.get("user_id") or profile.get("account_id") or "").strip()
+        if not name:
+            urn = str(profile.get("principal_urn") or "")
+            name = str(profile.get("account_name") or (urn.rsplit(":", 1)[-1] if ":" in urn else "") or aid).strip()
+        if not domain_id:
+            domain_id = str(profile.get("account_id") or "").strip()
+    if not aid:
+        raise RuntimeError("无法从授权结果解析华为云账号 ID")
+    target = str(sess.get("reauth_account_id") or "")
+    if target and aid != target:
+        raise RuntimeError("授权账号与要重新授权的原账号不一致，请使用原账号完成授权")
+    payload = crypto.jwt_payload(rt)
+    acc = {
+        "id": aid, "account_id": aid, "dedupe_key": aid, "name": name, "uid": aid, "email": "",
+        "access_token": tok, "security_token": tok, "refresh_token": rt, "token_type": "HuaweiCloud",
+        "access_key": ak, "secret_key": sk, "expires_at": exp,
+        "refresh_expires_at": _parse_exp(payload.get("exp")),
+        "login_context": {"dpopKeyPair": dpop, "pkcePair": sess["pkce"]},
+        "client_id": str(payload.get("client_id") or WEB_CLIENT_ID), "domain_id": domain_id,
+        "source": "web",
+    }
+    _persist_account(acc)
+    with _LOCK:
+        _CACHE.pop(PLATFORM, None)
+    read_accounts(force=True)
+    warning = ""
+    try:
+        from . import report as report_mod
+        from . import store as store_mod
+        conn = store_mod.connect()
+        try:
+            report_mod.sync_platform(conn, PLATFORM, with_quota=True, refresh_status=True)
+        finally:
+            conn.close()
+    except Exception as exc:
+        warning = f"授权成功，但额度刷新失败：{exc}"
+    with _WEB_LOGIN_LOCK:
+        sess["status"] = "done"
+        sess["result"] = {"account_id": aid, "uid": aid, "name": name, "warning": warning}
+    _web_close_later(sess)
+
+
 def _web_exchange_code(sess: dict, code: str) -> None:
     try:
         dpop = sess["dpop"]
@@ -1336,61 +1475,49 @@ def _web_exchange_code(sess: dict, code: str) -> None:
                 err_body = {}
             msg = str(err_body.get("error_msg") or err_body.get("error_description") or err_body.get("error") or f"HTTP {e.code}")
             raise RuntimeError(f"换取华为云登录凭据失败：{msg}")
-        creds = body.get("credentials") if isinstance(body, dict) else None
-        if not isinstance(creds, dict):
-            creds = body.get("credential") if isinstance(body, dict) and isinstance(body.get("credential"), dict) else {}
-        ak = str(creds.get("access_key_id") or creds.get("accessKeyId") or creds.get("access") or "")
-        sk = str(creds.get("secret_access_key") or creds.get("secretAccessKey") or creds.get("secret") or "")
-        tok = str(creds.get("security_token") or creds.get("securityToken") or creds.get("securitytoken") or "")
-        exp = _parse_exp(creds.get("expiration") or creds.get("expires_at") or creds.get("expiresAt"))
-        rt = str(body.get("refresh_token") or body.get("refreshToken") or "")
-        if not (ak and sk and tok and rt):
-            raise RuntimeError("华为云登录响应缺少凭据字段")
-        profile = _web_user_profile(rt)
-        if not profile:
-            profile = _web_caller_identity(ak, sk, tok)
-        aid = str(profile.get("principal_id") or profile.get("user_id") or profile.get("account_id") or "").strip()
-        urn = str(profile.get("principal_urn") or "")
-        name = str(profile.get("account_name") or (urn.rsplit(":", 1)[-1] if ":" in urn else "") or aid)
-        if not aid:
-            raise RuntimeError("无法从授权结果解析华为云账号 ID")
-        target = str(sess.get("reauth_account_id") or "")
-        if target and aid != target:
-            raise RuntimeError("授权账号与要重新授权的原账号不一致，请使用原账号完成授权")
-        domain_id = str(profile.get("account_id") or "")
-        payload = crypto.jwt_payload(rt)
-        acc = {
-            "id": aid, "account_id": aid, "dedupe_key": aid, "name": name, "uid": aid, "email": "",
-            "access_token": tok, "security_token": tok, "refresh_token": rt, "token_type": "HuaweiCloud",
-            "access_key": ak, "secret_key": sk, "expires_at": exp,
-            "refresh_expires_at": _parse_exp(payload.get("exp")),
-            "login_context": {"dpopKeyPair": dpop, "pkcePair": sess["pkce"]},
-            "client_id": str(payload.get("client_id") or WEB_CLIENT_ID), "domain_id": domain_id,
-            "source": "web",
-        }
-        _persist_account(acc)
-        with _LOCK:
-            _CACHE.pop(PLATFORM, None)
-        read_accounts(force=True)
-        warning = ""
-        try:
-            from . import report as report_mod
-            from . import store as store_mod
-            conn = store_mod.connect()
-            try:
-                report_mod.sync_platform(conn, PLATFORM, with_quota=True, refresh_status=True)
-            finally:
-                conn.close()
-        except Exception as exc:
-            warning = f"授权成功，但额度刷新失败：{exc}"
-        with _WEB_LOGIN_LOCK:
-            sess["status"] = "done"
-            sess["result"] = {"account_id": aid, "uid": aid, "name": name, "warning": warning}
+        err = _web_response_error(body)
+        if err:
+            raise RuntimeError(f"换取华为云登录凭据失败：{err}")
+        _web_apply_token(sess, body)
     except Exception as exc:
-        with _WEB_LOGIN_LOCK:
-            sess["status"] = "error"
-            sess["error"] = str(exc) or "华为云码道授权失败"
+        _web_fail_login(sess, str(exc) or "华为云码道授权失败")
 
+
+def _web_poll_ticket(sess: dict) -> None:
+    """ticket 轮询兜底：本地回调未到达时，用 portal 下发的 secret 取回登录结果。"""
+    while True:
+        with _WEB_LOGIN_LOCK:
+            if sess.get("status") != "pending":
+                return
+            if time.time() - float(sess.get("created") or 0) > WEB_LOGIN_TTL:
+                return
+            ticket_id = str(sess.get("ticket_id") or "")
+            secret = str(sess.get("portal_secret") or sess.get("secret") or "")
+        if ticket_id and secret:
+            try:
+                qs = urllib.parse.urlencode({"ticket_id": ticket_id, "secret": secret})
+                req = urllib.request.Request(
+                    f"{BASE_URL}/snap-manager/v1/login/ticket?{qs}", method="GET",
+                    headers={"plugin-name": WEB_PLUGIN_NAME, "plugin-version": WEB_PLUGIN_VERSION, "Accept": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=10, context=_ssl_ctx()) as r:
+                    body = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+                if isinstance(body, dict) and not _web_response_error(body):
+                    creds = body.get("credentials") if isinstance(body.get("credentials"), dict) else {}
+                    legacy = body.get("credential") if isinstance(body.get("credential"), dict) else {}
+                    has_token = bool(
+                        creds.get("security_token") or creds.get("securityToken") or creds.get("securitytoken")
+                        or legacy.get("security_token") or legacy.get("securitytoken")
+                    )
+                    if has_token and _web_begin_exchange(sess):
+                        try:
+                            _web_apply_token(sess, body)
+                        except Exception as exc:
+                            _web_fail_login(sess, str(exc) or "华为云码道授权失败")
+                        return
+            except Exception:
+                pass
+        time.sleep(1.5)
 
 
 def _web_success_html(ok: bool, message: str) -> bytes:
@@ -1415,38 +1542,61 @@ def start_login(reauth_account_id: str | None = None) -> dict:
     pkce = {"codeVerifier": pkce_verifier, "codeChallenge": pkce_challenge, "codeChallengeMethod": "S256"}
     dpop = crypto.generate_p256_jwk()
     login_id = "hw_" + secrets.token_hex(12)
-    ticket_id = secrets.token_hex(32)
+    ticket_id = secrets.token_hex(16)
+    local_secret = secrets.token_hex(16)
     sess: dict = {
         "id": login_id, "status": "pending", "created": time.time(),
         "result": None, "error": "", "server": None, "code": "", "code_lock": threading.Lock(),
-        "pkce": pkce, "dpop": dpop, "ticket_id": ticket_id,
-        "reauth_account_id": str(reauth_account_id or "").strip(),
+        "pkce": pkce, "dpop": dpop, "ticket_id": ticket_id, "secret": local_secret,
+        "portal_secret": "", "reauth_account_id": str(reauth_account_id or "").strip(),
     }
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
 
-        def do_GET(self):
-            parsed = urllib.parse.urlparse(self.path)
-            if parsed.path != "/oauth/callback":
-                self.send_response(404)
-                self.end_headers()
-                return
-            qs = urllib.parse.parse_qs(parsed.query or "")
-            code = (qs.get("code") or [""])[0].strip()
-            if not code:
-                err = str((qs.get("error_description") or qs.get("error") or ["未收到授权码，可能已取消授权"])[0])[:200]
+        def _send(self, code: int, html: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def _redirect(self, location: str) -> None:
+            self.send_response(307)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _handle(self, qs: dict) -> None:
+            def pick(key: str) -> str:
+                vals = qs.get(key) or []
+                return str(vals[0]).strip() if vals else ""
+
+            code, secret, redirect = pick("code"), pick("secret"), pick("redirect")
+            if secret:
                 with _WEB_LOGIN_LOCK:
-                    if sess["status"] == "pending":
-                        sess["status"] = "error"
-                        sess["error"] = str(err)
-                html = _web_success_html(False, f"未完成授权：{err}。请关闭本页并回到 TokenDeck 重试。")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html)))
-                self.end_headers()
-                self.wfile.write(html)
+                    sess["portal_secret"] = secret
+            # portal 首次回调只带 secret + redirect，必须 307 跳回登录页，否则带 code 的第二跳不会到达。
+            if not code and redirect:
+                if not _web_safe_redirect(redirect):
+                    self._send(400, _web_success_html(False, "登录失败：非法的重定向地址。请关闭本页并回到 TokenDeck 重试。"))
+                    return
+                self._redirect(redirect)
+                return
+            if not code:
+                err = (pick("error_description") or pick("error"))[:200]
+                if err:
+                    _web_fail_login(sess, err)
+                    self._send(200, _web_success_html(False, f"未完成授权：{err}。请关闭本页并回到 TokenDeck 重试。"))
+                    return
+                self._send(400, _web_success_html(False, "登录失败：缺少授权码。请关闭本页并回到 TokenDeck 重试。"))
+                return
+            with _WEB_LOGIN_LOCK:
+                status = sess.get("status")
+                error = str(sess.get("error") or "")
+            if status == "error":
+                self._send(200, _web_success_html(False, f"未完成授权：{error or '请回到 TokenDeck 重试'}。"))
                 return
             first = False
             with sess["code_lock"]:
@@ -1454,36 +1604,52 @@ def start_login(reauth_account_id: str | None = None) -> dict:
                     sess["code"] = code
                     first = True
             html = _web_success_html(True, "授权已完成，TokenDeck 将自动添加账号并刷新额度，可以关闭本页返回 TokenDeck。")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html)))
-            self.end_headers()
-            self.wfile.write(html)
-            if first:
-                with _WEB_LOGIN_LOCK:
-                    if sess["status"] == "pending":
-                        sess["status"] = "exchanging"
+            self._send(200, html)
+            if first and _web_begin_exchange(sess):
                 threading.Thread(target=_web_exchange_code, args=(sess, code), daemon=True, name="huawei-web-login").start()
 
-                def _shutdown():
-                    time.sleep(0.3)
-                    _close_login_server(sess)
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/oauth/callback":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._handle(urllib.parse.parse_qs(parsed.query or "", keep_blank_values=True))
 
-                threading.Thread(target=_shutdown, daemon=True).start()
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/oauth/callback":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except (TypeError, ValueError):
+                length = 0
+            raw = ""
+            if length > 0:
+                raw = self.rfile.read(min(length, 64 * 1024)).decode("utf-8", errors="replace")
+            qs = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=True)
+            for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items():
+                qs.setdefault(k, v)
+            self._handle(qs)
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv = LoopbackHTTPServer(("127.0.0.1", 0), _Handler)
     port = srv.server_address[1]
     sess["server"] = srv
     sess["redirect_uri"] = f"http://127.0.0.1:{port}/oauth/callback"
     params = urllib.parse.urlencode({
-        "theme": "1", "locale": "zh-cn", "uri_scheme": WEB_CLIENT_ID, "client_id": WEB_CLIENT_ID,
-        "port": str(port), "code_challenge": pkce_challenge, "code_challenge_method": "S256",
-        "ticket_id": ticket_id, "plugin-name": WEB_PLUGIN_NAME, "plugin-version": "26.12.200",
+        "theme": "2", "locale": "zh-cn", "uri_scheme": WEB_CLIENT_ID, "client_id": WEB_CLIENT_ID,
+        "port": str(port), "code_challenge": pkce_challenge, "code_challenge_method": "SHA-256",
+        "ticket_id": ticket_id, "plugin-name": WEB_PLUGIN_NAME, "plugin-version": WEB_PLUGIN_VERSION,
     })
     sess["url"] = f"{PORTAL_HOST}/authorize?{params}"
     with _WEB_LOGIN_LOCK:
         _WEB_LOGINS[login_id] = sess
     threading.Thread(target=srv.serve_forever, daemon=True, name="huawei-login-callback").start()
+    threading.Thread(target=_web_poll_ticket, args=(sess,), daemon=True, name="huawei-ticket-poll").start()
     return {"ok": True, "login_id": login_id, "url": sess["url"], "interval_seconds": 1.5, "expires_in": WEB_LOGIN_TTL}
 
 
@@ -1515,6 +1681,8 @@ def poll_login(login_id: str) -> dict:
 def cancel_login(login_id: str) -> dict:
     with _WEB_LOGIN_LOCK:
         sess = _WEB_LOGINS.pop(str(login_id or ""), None)
+        if sess is not None and sess.get("status") not in ("done", "error"):
+            sess["status"] = "cancelled"
     if not sess:
         return {"ok": True}
     _close_login_server(sess)

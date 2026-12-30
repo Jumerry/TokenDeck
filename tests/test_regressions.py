@@ -14,8 +14,9 @@ from unittest import mock
 
 import _support
 from wooldash import (
-    accounts, cockpit, huaweiyundao, mm, platform_refresh, report, ro_common,
+    accounts, apps, cockpit, huaweiyundao, mm, platform_refresh, report, ro_common,
     scheduler, server, sessions, store, trae, transfer, updater, wb, wb_session_sync,
+    xiaohuanxiong,
 )
 
 
@@ -315,6 +316,356 @@ class ReviewFixTests(_support.IsolatedCase):
             self.assertEqual(updater.download_status()["state"]["status"], "done")
             self.assertEqual(dest.read_bytes(), b"fresh")
             self.assertEqual(updater._downloaded_info(asset["name"])["size"], 5)
+
+
+class HuaweiWebAuthTests(_support.IsolatedCase):
+    def test_two_hop_callback_redirects_then_exchanges_code(self) -> None:
+        import http.client
+        import urllib.parse
+
+        exchanged: list[str] = []
+        with mock.patch.object(huaweiyundao, "_web_poll_ticket", lambda sess: None), \
+                mock.patch.object(huaweiyundao, "_web_exchange_code", side_effect=lambda sess, code: exchanged.append(code)):
+            started = huaweiyundao.start_login()
+            login_id = started["login_id"]
+            try:
+                parsed = urllib.parse.urlparse(started["url"])
+                qs = urllib.parse.parse_qs(parsed.query)
+                self.assertEqual(parsed.scheme + "://" + parsed.netloc + parsed.path,
+                                 "https://codearts.huaweicloud.com/portal/authorize")
+                self.assertEqual(qs["theme"], ["2"])
+                self.assertEqual(qs["client_id"], ["codearts-agent"])
+                self.assertEqual(qs["code_challenge_method"], ["SHA-256"])
+                self.assertEqual(qs["plugin-name"], ["snap_AIIDE"])
+                self.assertEqual(qs["plugin-version"], ["5.2.0"])
+                self.assertEqual(len(qs["ticket_id"][0]), 32)
+                port = int(qs["port"][0])
+                target = "https://codearts.huaweicloud.com/portal/login?state=ok"
+                def request(method, path, body=None, headers=None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request(method, path, body=body, headers=headers or {})
+                        resp = conn.getresponse()
+                        return resp.status, resp.getheader("Location"), resp.read()
+                    finally:
+                        conn.close()
+
+                status, location, _ = request("GET", "/oauth/callback?" + urllib.parse.urlencode(
+                    {"secret": "portal-secret", "redirect": target}))
+                self.assertEqual(status, 307)
+                self.assertEqual(location, target)
+                with huaweiyundao._WEB_LOGIN_LOCK:
+                    sess = huaweiyundao._WEB_LOGINS[login_id]
+                    self.assertEqual(sess["portal_secret"], "portal-secret")
+                    self.assertEqual(sess["status"], "pending")
+
+                status, _, _ = request("GET", "/oauth/callback?" + urllib.parse.urlencode(
+                    {"secret": "portal-secret", "redirect": "https://evil.example/steal"}))
+                self.assertEqual(status, 400)
+
+                body = urllib.parse.urlencode({"code": "auth-code-from-portal"})
+                status, _, page = request("POST", "/oauth/callback", body=body,
+                                          headers={"Content-Type": "application/x-www-form-urlencoded"})
+                self.assertEqual(status, 200)
+                self.assertIn("授权成功".encode("utf-8"), page)
+                for _ in range(50):
+                    if exchanged:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(exchanged, ["auth-code-from-portal"])
+            finally:
+                huaweiyundao.cancel_login(login_id)
+
+    def test_token_response_top_level_identity_and_legacy_credentials(self) -> None:
+        fields = huaweiyundao._web_token_fields({
+            "refresh_token": "rt",
+            "credential": {"access": "ak", "secret": "sk", "securitytoken": "tok", "expires_at": "2099-01-01T00:00:00Z"},
+        })
+        self.assertEqual((fields["access_key"], fields["secret_key"], fields["security_token"]),
+                         ("ak", "sk", "tok"))
+        self.assertGreater(fields["expires_at"], int(time.time()))
+
+        sess = {"dpop": {"privateKeyJwk": {}, "publicKeyJwk": {}},
+                "pkce": {"codeVerifier": "verifier"}, "reauth_account_id": "", "server": None}
+        body = {
+            "user_id": "user-1", "user_name": "Alice", "domain_id": "domain-1",
+            "refresh_token": _support.fake_jwt({"exp": int(time.time()) + 3600, "client_id": "codearts-agent"}),
+            "credentials": {"access_key_id": "ak", "secret_access_key": "sk", "security_token": "tok",
+                            "expiration": "2099-01-01T00:00:00Z"},
+        }
+        with mock.patch.object(huaweiyundao, "_persist_account") as persist, \
+                mock.patch.object(huaweiyundao, "read_accounts", return_value=[]), \
+                mock.patch.object(huaweiyundao, "_web_caller_identity") as caller, \
+                mock.patch.object(huaweiyundao, "_web_close_later"):
+            huaweiyundao._web_apply_token(sess, body)
+        self.assertEqual(sess["status"], "done")
+        self.assertEqual(sess["result"]["account_id"], "user-1")
+        self.assertEqual(sess["result"]["name"], "Alice")
+        saved = persist.call_args.args[0]
+        self.assertEqual(saved["id"], "user-1")
+        self.assertEqual(saved["name"], "Alice")
+        self.assertEqual(saved["domain_id"], "domain-1")
+        self.assertEqual(saved["source"], "web")
+        caller.assert_not_called()
+
+    def test_ticket_poll_uses_portal_secret_and_normalizes_token(self) -> None:
+        import io
+        import urllib.parse
+
+        body = {"user_id": "user-2", "user_name": "Bob", "domain_id": "domain-2",
+                "refresh_token": _support.fake_jwt({"exp": int(time.time()) + 3600}),
+                "credentials": {"access_key_id": "ak", "secret_access_key": "sk", "security_token": "tok",
+                                "expiration": "2099-01-01T00:00:00Z"}}
+        seen = {}
+
+        def fake_urlopen(req, timeout=None, context=None):
+            seen["url"] = req.full_url
+            seen["headers"] = {k.lower(): v for k, v in req.header_items()}
+            stream = io.BytesIO(json.dumps(body).encode("utf-8"))
+            return stream
+
+        sess = {"status": "pending", "created": time.time(), "ticket_id": "ticket-1",
+                "portal_secret": "portal-secret", "secret": "local-secret",
+                "dpop": {"privateKeyJwk": {}, "publicKeyJwk": {}},
+                "pkce": {"codeVerifier": "verifier"}, "reauth_account_id": "", "server": None}
+        with mock.patch.object(huaweiyundao.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(huaweiyundao, "_persist_account") as persist, \
+                mock.patch.object(huaweiyundao, "read_accounts", return_value=[]), \
+                mock.patch.object(huaweiyundao, "_web_close_later"):
+            huaweiyundao._web_poll_ticket(sess)
+        parsed = urllib.parse.urlparse(seen["url"])
+        qs = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(parsed.path, "/snap-manager/v1/login/ticket")
+        self.assertEqual(qs["ticket_id"], ["ticket-1"])
+        self.assertEqual(qs["secret"], ["portal-secret"])
+        self.assertEqual(seen["headers"].get("plugin-name"), "snap_AIIDE")
+        self.assertEqual(seen["headers"].get("plugin-version"), "5.2.0")
+        self.assertEqual(sess["status"], "done")
+        self.assertEqual(sess["result"]["account_id"], "user-2")
+        self.assertEqual(persist.call_args.args[0]["name"], "Bob")
+
+class WindowsCompatibilityTests(_support.IsolatedCase):
+    def test_open_url_windows_falls_back_to_rundll32(self) -> None:
+        import os
+        from pathlib import Path
+        from types import SimpleNamespace
+        from wooldash import apps
+
+        exe = Path(self.root) / "SystemRoot" / "System32" / "rundll32.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("fixture", encoding="utf-8")
+        calls = []
+
+        class _Process:
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(args, **kwargs):
+            calls.append(args)
+            return _Process()
+
+        fake_os = SimpleNamespace(name="nt", path=os.path, environ={"SystemRoot": str(Path(self.root) / "SystemRoot")},
+                                  startfile=mock.Mock(side_effect=OSError("blocked")))
+        with mock.patch.object(apps, "os", fake_os), \
+                mock.patch.object(apps.subprocess, "Popen", side_effect=fake_popen):
+            result = apps.open_url("https://codearts.huaweicloud.com/portal/authorize?x=1")
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls[0][0], str(exe))
+        self.assertEqual(calls[0][1], "url.dll,FileProtocolHandler")
+        self.assertEqual(calls[0][2], "https://codearts.huaweicloud.com/portal/authorize?x=1")
+
+    def test_open_url_windows_reports_failure_when_all_browsers_fail(self) -> None:
+        import os
+        from pathlib import Path
+        from types import SimpleNamespace
+        from wooldash import apps
+
+        exe = Path(self.root) / "SystemRoot" / "System32" / "rundll32.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("fixture", encoding="utf-8")
+
+        class _Process:
+            def wait(self, timeout=None):
+                return 1
+
+        fake_os = SimpleNamespace(name="nt", path=os.path, environ={"SystemRoot": str(Path(self.root) / "SystemRoot")},
+                                  startfile=mock.Mock(side_effect=OSError("blocked")))
+        with mock.patch.object(apps, "os", fake_os), \
+                mock.patch.object(apps.subprocess, "Popen", return_value=_Process()), \
+                mock.patch.object(apps.webbrowser, "open", return_value=False):
+            result = apps.open_url("https://codearts.huaweicloud.com/portal/authorize")
+        self.assertFalse(result["ok"])
+        self.assertIn("打开网址失败", result["error"])
+
+    def test_loopback_http_server_bind_skips_reverse_dns(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+        from wooldash.local_http import LoopbackHTTPServer
+
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("不应调用反向 DNS")):
+            srv = LoopbackHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        try:
+            self.assertEqual(srv.server_name, "127.0.0.1")
+            self.assertEqual(srv.server_port, srv.server_address[1])
+        finally:
+            srv.server_close()
+
+class XhxClaimAutoOpenTests(_support.IsolatedCase):
+    ACC = {"id": "7022830", "name": "小浣熊 A", "access_token": "tok", "refresh_token": "rt"}
+    MANUAL_RES = {"ok": True, "status": "inactive", "active": False,
+                  "manual_required": True, "credit": None,
+                  "message": xiaohuanxiong.MANUAL_CLAIM_MSG}
+
+    def test_checkin_config_xhx_auto_open_default_and_toggle(self) -> None:
+        conn = store.connect()
+        try:
+            self.assertTrue(accounts.get_checkin_config(conn)["xhx_claim_auto_open"])
+            cfg, err = accounts.set_checkin_config(conn, {"xhx_claim_auto_open": False})
+            self.assertIsNone(err)
+            self.assertFalse(cfg["xhx_claim_auto_open"])
+            self.assertFalse(accounts.get_checkin_config(conn)["xhx_claim_auto_open"])
+            bad, err2 = accounts.set_checkin_config(conn, {"xhx_claim_auto_open": "maybe"})
+            self.assertIsNone(bad)
+            self.assertIn("xhx_claim_auto_open", err2 or "")
+        finally:
+            conn.close()
+
+    def test_auto_open_claim_page_once_per_day(self) -> None:
+        calls = []
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                mock.patch.object(apps, "open_url",
+                                  side_effect=lambda url: (calls.append(url) or {"ok": True})), \
+                mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+            first = xiaohuanxiong.auto_open_claim_page("7022830")
+            second = xiaohuanxiong.auto_open_claim_page("7022830")
+        self.assertTrue(first.get("opened"))
+        self.assertTrue(first.get("key"))
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith("http://127.0.0.1:8765/xhx-claim?key="))
+        self.assertIn(first["key"], calls[0])
+        self.assertFalse(second.get("opened"))
+        self.assertTrue(second.get("skipped"))
+        self.assertEqual(len(calls), 1)
+
+    def test_auto_open_failure_allows_retry(self) -> None:
+        results = [{"ok": False, "error": "没有浏览器"}, {"ok": True}]
+        calls = []
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                mock.patch.object(apps, "open_url",
+                                  side_effect=lambda url: (calls.append(url) or results.pop(0))), \
+                mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+            failed = xiaohuanxiong.auto_open_claim_page("7022830")
+            self.assertFalse(failed.get("ok"))
+            self.assertFalse(failed.get("opened"))
+            self.assertEqual(len(calls), 1)
+            retried = xiaohuanxiong.auto_open_claim_page("7022830")
+        self.assertTrue(retried.get("opened"))
+        self.assertEqual(len(calls), 2)
+
+    def test_run_ro_checkin_auto_opens_xhx_claim_page(self) -> None:
+        conn = store.connect()
+        try:
+            opened = []
+            with mock.patch.object(ro_common, "find_account", return_value=self.ACC), \
+                    mock.patch.object(scheduler, "_ro_checkin_account",
+                                      return_value=dict(self.MANUAL_RES)), \
+                    mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})), \
+                    mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+                res = scheduler.run_ro_checkin(conn, "xiaohuanxiong", "7022830", action="auto")
+            self.assertTrue(res.get("manual_required"))
+            self.assertTrue(res.get("claim_auto_opened"))
+            self.assertTrue(res.get("claim_key"))
+            self.assertIn("自动打开本机领取页", res.get("message") or "")
+            self.assertEqual(len(opened), 1)
+            state = store.ro_checkin_state(conn).get("xiaohuanxiong::7022830") or {}
+            self.assertEqual(state.get("status"), "inactive")
+            self.assertIn("自动打开本机领取页", state.get("message") or "")
+        finally:
+            conn.close()
+
+    def test_run_ro_checkin_respects_xhx_auto_open_setting_off(self) -> None:
+        conn = store.connect()
+        try:
+            accounts.set_checkin_config(conn, {"xhx_claim_auto_open": False})
+            opened = []
+            with mock.patch.object(ro_common, "find_account", return_value=self.ACC), \
+                    mock.patch.object(scheduler, "_ro_checkin_account",
+                                      return_value=dict(self.MANUAL_RES)), \
+                    mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})):
+                res = scheduler.run_ro_checkin(conn, "xiaohuanxiong", "7022830", action="auto")
+            self.assertFalse(res.get("claim_auto_opened"))
+            self.assertNotIn("claim_key", res)
+            self.assertEqual(opened, [])
+            self.assertEqual(res.get("message"), xiaohuanxiong.MANUAL_CLAIM_MSG)
+        finally:
+            conn.close()
+
+    def test_scheduler_tick_opens_xhx_claim_page_once(self) -> None:
+        conn = store.connect()
+        try:
+            opened = []
+            def fake_accounts(platform, force=False):
+                return [self.ACC] if platform == "xiaohuanxiong" else []
+
+            with mock.patch.object(scheduler, "_ro_accounts", side_effect=fake_accounts), \
+                    mock.patch.object(accounts, "ensure_ro_schedule", return_value=0), \
+                    mock.patch.object(scheduler, "_ro_checkin_account",
+                                      return_value=dict(self.MANUAL_RES)), \
+                    mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})), \
+                    mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+                scheduler._tick(conn)
+                scheduler._tick(conn)
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(opened[0].startswith("http://127.0.0.1:8765/xhx-claim?key="))
+            state = store.ro_checkin_state(conn).get("xiaohuanxiong::7022830") or {}
+            self.assertEqual(state.get("status"), "inactive")
+            self.assertIn("自动打开本机领取页", state.get("message") or "")
+        finally:
+            conn.close()
+
+    def test_claim_page_url_uses_runtime_port(self) -> None:
+        old = xiaohuanxiong.runtime_port()
+        try:
+            xiaohuanxiong.set_runtime_port(18765)
+            self.assertEqual(xiaohuanxiong.claim_page_url("k 1"),
+                             "http://127.0.0.1:18765/xhx-claim?key=k%201")
+        finally:
+            xiaohuanxiong.set_runtime_port(old)
+
+    def test_serve_records_actual_port_for_claim_page(self) -> None:
+        class FakeServer:
+            def __init__(self, addr, handler):
+                self.server_port = 18766
+                self.server_address = ("127.0.0.1", 18766)
+
+            def serve_forever(self):
+                return None
+
+            def server_close(self):
+                return None
+
+        old_port = xiaohuanxiong.runtime_port()
+        old_env = os.environ.get("TOKENDECK_NO_BACKGROUND")
+        os.environ["TOKENDECK_NO_BACKGROUND"] = "1"
+        try:
+            with mock.patch.object(server, "_LocalHTTPServer", FakeServer), \
+                    mock.patch.object(server, "rotate_session_token"), \
+                    mock.patch("builtins.print"):
+                server.serve(0)
+            self.assertEqual(xiaohuanxiong.runtime_port(), 18766)
+            self.assertEqual(xiaohuanxiong.claim_page_url("k"),
+                             "http://127.0.0.1:18766/xhx-claim?key=k")
+        finally:
+            xiaohuanxiong.set_runtime_port(old_port)
+            if old_env is None:
+                os.environ.pop("TOKENDECK_NO_BACKGROUND", None)
+            else:
+                os.environ["TOKENDECK_NO_BACKGROUND"] = old_env
 
 
 if __name__ == "__main__":

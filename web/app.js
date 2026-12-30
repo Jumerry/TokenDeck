@@ -855,28 +855,40 @@ function stopXhxClaimPoll() {
   XHX_CLAIM_POLL = null;
 }
 
-function startXhxClaimPoll(key) {
+function xhxClaimKeysFromResults(results) {
+  return (Array.isArray(results) ? results : [])
+    .filter((x) => x && x.claim_key)
+    .map((x) => String(x.claim_key));
+}
+
+function startXhxClaimPoll(keys) {
   stopXhxClaimPoll();
-  if (!key) return;
+  const list = (Array.isArray(keys) ? keys : [keys]).filter(Boolean).map(String);
+  if (!list.length) return;
   const startedAt = Date.now();
-  const state = { key, timer: null };
+  const state = { keys: new Set(list), timer: null };
   state.timer = setInterval(async () => {
     if (XHX_CLAIM_POLL !== state) return;
-    if (Date.now() - startedAt > 6 * 60 * 1000) { stopXhxClaimPoll(); return; }
-    try {
-      const r = await api(`/api/xhx/claim/status?key=${encodeURIComponent(key)}`);
-      if (XHX_CLAIM_POLL !== state) return;
-      if (r && r.completed) {
-        stopXhxClaimPoll();
-        await reloadAllData();
-        if (r.already) {
-          toast("小浣熊今日每日积分已领取", 4200);
-        } else {
-          const pts = r.granted_points != null ? r.granted_points : 300;
-          toast(`小浣熊每日积分领取成功 +${pts} 积分`, 4600);
+    if (Date.now() - startedAt > 15 * 60 * 1000) { stopXhxClaimPoll(); return; }
+    for (const key of Array.from(state.keys)) {
+      try {
+        const r = await api(`/api/xhx/claim/status?key=${encodeURIComponent(key)}`);
+        if (XHX_CLAIM_POLL !== state) return;
+        if (r && r.completed) {
+          state.keys.delete(key);
+          if (r.already) {
+            toast("小浣熊今日每日积分已领取", 4200);
+          } else {
+            const pts = r.granted_points != null ? r.granted_points : 300;
+            toast(`小浣熊每日积分领取成功 +${pts} 积分`, 4600);
+          }
         }
-      }
-    } catch (_) { /* 领取页尚未完成或网络抖动，下一轮再查 */ }
+      } catch (_) { /* 领取页尚未完成或网络抖动，下一轮再查 */ }
+    }
+    if (!state.keys.size) {
+      stopXhxClaimPoll();
+      await reloadAllData();
+    }
   }, 2000);
   XHX_CLAIM_POLL = state;
 }
@@ -903,10 +915,20 @@ async function checkinRoAccount(btn) {
   btn.disabled = true; btn.classList.add("is-loading");
   try {
     const r = await api("/api/ro/checkin", { platform: pid, account_id: accId });
-    const okMsg = r.status === "inactive" ? "今日不可签到"
-      : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
-        : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
-    toast(r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`, 3600);
+    if (pid === "xiaohuanxiong" && r.manual_required) {
+      if (r.claim_key) {
+        startXhxClaimPoll(r.claim_key);
+        toast(r.claim_auto_open_error ? `打开领取页失败：${r.claim_auto_open_error}`
+          : "小浣熊每日积分需完成官方验证，已打开本机领取页，完成后自动刷新", 5200);
+      } else {
+        await startXhxClaim(accId, btn);
+      }
+    } else {
+      const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : "今日不可签到")
+        : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
+          : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
+      toast(r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`, /手动/.test(okMsg) ? 5200 : 3600);
+    }
   } catch (err) {
     toast("签到失败：" + err.message, 3600);
   }
@@ -2019,6 +2041,8 @@ function fillCheckinSettings(cfg) {
   setTimeSelects("sch-end", cfg.window_end ?? 630);
   $("#sch-retries").value = cfg.max_retries ?? 3;
   $("#sch-interval").value = cfg.retry_interval ?? 15;
+  const xhxOpen = $("#sch-xhx-open");
+  if (xhxOpen) xhxOpen.checked = cfg.xhx_claim_auto_open !== false;
   $("#sch-err").hidden = true;
 }
 async function openCheckinSettings() {
@@ -2035,12 +2059,15 @@ async function saveCheckinSettings() {
   }
   btn.disabled = true;
   try {
-    const r = await api("/api/checkin/config", {
+    const xhxOpen = $("#sch-xhx-open");
+    const payload = {
       enabled: $("#sch-enabled").checked,
       window_start: ws, window_end: we,
       max_retries: Number($("#sch-retries").value || 0),
       retry_interval: Number($("#sch-interval").value || 15),
-    });
+    };
+    if (xhxOpen) payload.xhx_claim_auto_open = !!xhxOpen.checked;
+    const r = await api("/api/checkin/config", payload);
     toast("签到设置已保存");
     [TASKS, ACC, OV] = await Promise.all([api("/api/tasks"), api("/api/accounts"), api("/api/overview")]);
     CK_SETTINGS_OPEN = false;
@@ -2079,8 +2106,10 @@ async function runAllCheckin(btn, pid) {
     const inactive = r.results.filter((x) => x.status === "inactive").length;
     const skipped = r.results.filter((x) => x.skipped && x.status !== "inactive").length;
     const failed = r.results.filter((x) => !x.ok && x.status !== "inactive").length;
+    const claimKeys = xhxClaimKeysFromResults(r.results);
+    if (claimKeys.length) startXhxClaimPoll(claimKeys);
     if (!r.results.length) toast("暂无可执行的账号");
-    else toast(`本次签到 ${done} 个${skipped ? `，跳过已签到 ${skipped} 个` : ""}${inactive ? `，不可签到 ${inactive} 个` : ""}${failed ? `，失败 ${failed} 个` : ""}`);
+    else toast(`本次签到 ${done} 个${skipped ? `，跳过已签到 ${skipped} 个` : ""}${inactive ? `，不可签到 ${inactive} 个` : ""}${failed ? `，失败 ${failed} 个` : ""}${claimKeys.length ? "，小浣熊已打开领取页，完成验证后自动刷新" : ""}`);
     TASKS = await api("/api/tasks"); renderTasks();
     ACC = await api("/api/accounts"); if (VIEW === "accounts") renderAccounts();
     loadAll().catch(() => {});
@@ -2104,7 +2133,7 @@ const ckDaysAgoStr = (days) => {
   return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
 };
 const CK_HISTORY_DAYS = 14;
-const CK_DEFAULT_CFG = { enabled: true, window_start: 510, window_end: 630, max_retries: 3, retry_interval: 15 };
+const CK_DEFAULT_CFG = { enabled: true, window_start: 510, window_end: 630, max_retries: 3, retry_interval: 15, xhx_claim_auto_open: true };
 
 function ckModeOf(pid) {
   if (pid === "trae_cn") return "managed";
@@ -2337,11 +2366,13 @@ async function ckRunAll(btn) {
     const inactive = results.filter((x) => x.status === "inactive").length;
     const skipped = results.filter((x) => x.skipped && x.status !== "inactive").length;
     const failed = results.filter((x) => !x.ok && x.status !== "inactive").length;
+    const claimKeys = xhxClaimKeysFromResults(results);
+    if (claimKeys.length) startXhxClaimPoll(claimKeys);
     if (!results.length) toast("暂无可执行的账号");
     else if (!done && !failed && !inactive && skipped) toast("今日已全部签到，无需重复签到");
     else {
       const errs = results.filter((x) => !x.ok && x.status !== "inactive").map((x) => `${x.name}：${x.message || x.error || ""}`).slice(0, 2);
-      toast(`本次签到 ${done} 个${skipped ? `，跳过 ${skipped} 个` : ""}${inactive ? `，不可签到 ${inactive} 个` : ""}${failed ? `，失败 ${failed} 个${errs.length ? `（${errs.join("；")}）` : ""}` : ""}`, failed ? 5200 : 3600);
+      toast(`本次签到 ${done} 个${skipped ? `，跳过 ${skipped} 个` : ""}${inactive ? `，不可签到 ${inactive} 个` : ""}${failed ? `，失败 ${failed} 个${errs.length ? `（${errs.join("；")}）` : ""}` : ""}${claimKeys.length ? "，小浣熊已打开领取页，完成验证后自动刷新" : ""}`, (failed || claimKeys.length) ? 5200 : 3600);
     }
     await reloadAllData();
   } catch (err) { toast("签到失败：" + err.message, 4000); }
@@ -2360,10 +2391,20 @@ async function ckRowCheckin(btn) {
       toast(r.ok ? (r.skipped ? "今日已签到，无需重复签到" : (r.message || "签到完成")) : `失败：${r.message || r.error || "未知错误"}`, 3200);
     } else {
       const r = await api("/api/ro/checkin", { platform: pid, account_id: accId });
-      const okMsg = r.status === "inactive" ? "今日不可签到"
-        : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
-          : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
-      toast(r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`, 3600);
+      if (pid === "xiaohuanxiong" && r.manual_required) {
+        if (r.claim_key) {
+          startXhxClaimPoll(r.claim_key);
+          toast(r.claim_auto_open_error ? `打开领取页失败：${r.claim_auto_open_error}`
+            : "小浣熊每日积分需完成官方验证，已打开本机领取页，完成后自动刷新", 5200);
+        } else {
+          await startXhxClaim(accId, btn);
+        }
+      } else {
+        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : "今日不可签到")
+          : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
+            : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
+        toast(r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`, /手动/.test(okMsg) ? 5200 : 3600);
+      }
     }
   } catch (err) {
     toast("签到失败：" + err.message, 3600);
@@ -2525,12 +2566,23 @@ async function ckhCheckin(btn) {
       msg = r.ok ? (r.skipped ? "今日已签到，无需重复签到" : (r.message || "签到完成")) : `失败：${r.message || r.error || "未知错误"}`;
     } else {
       const r = await api("/api/ro/checkin", { platform: pid, account_id: accId });
-      const okMsg = r.status === "inactive" ? "今日不可签到"
-        : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
-          : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
-      msg = r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`;
+      if (pid === "xiaohuanxiong" && r.manual_required) {
+        if (r.claim_key) {
+          startXhxClaimPoll(r.claim_key);
+          msg = r.claim_auto_open_error ? `打开领取页失败：${r.claim_auto_open_error}`
+            : "小浣熊每日积分需完成官方验证，已打开本机领取页，完成后自动刷新";
+        } else {
+          await startXhxClaim(accId, btn);
+          msg = "已打开小浣熊官方验证领取页，完成验证后自动刷新";
+        }
+      } else {
+        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : "今日不可签到")
+          : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
+            : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
+        msg = r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`;
+      }
     }
-    toast(msg, 3400);
+    toast(msg, /手动|领取页/.test(msg) ? 5200 : 3400);
   } catch (err) {
     toast("签到失败：" + err.message, 3600);
   } finally {
@@ -2625,6 +2677,7 @@ async function psSaveCheckin() {
   const we = toMin(`${$("#ps-ck-end-h")?.value || "00"}:${$("#ps-ck-end-m")?.value || "00"}`);
   const retries = Number($("#ps-ck-retries")?.value ?? 0);
   const interval = Number($("#ps-ck-interval")?.value ?? 15);
+  const xhxOpen = $("#ps-ck-xhx-open");
   if (!(ws < we)) { showErr("结束时间必须晚于开始时间"); return; }
   if (!Number.isInteger(retries) || retries < 0 || retries > 10) { showErr("失败重试次数需为 0–10 的整数"); return; }
   if (!Number.isInteger(interval) || interval < 1 || interval > 240) { showErr("重试间隔需为 1–240 分钟的整数"); return; }
@@ -2632,9 +2685,11 @@ async function psSaveCheckin() {
   const btn = $("#ps-ck-save");
   if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
   try {
-    const r = await api("/api/checkin/config", {
+    const payload = {
       enabled, window_start: ws, window_end: we, max_retries: retries, retry_interval: interval,
-    });
+    };
+    if (xhxOpen) payload.xhx_claim_auto_open = !!xhxOpen.checked;
+    const r = await api("/api/checkin/config", payload);
     if (PS_MODAL && PS_MODAL.pid === pid) {
       PS_CK = { loading: false, saving: false, data: r.config || null, error: "" };
     }
@@ -2668,11 +2723,13 @@ async function psRunCheckin(btn) {
     const inactive = results.filter((x) => x.status === "inactive").length;
     const skipped = results.filter((x) => x.skipped && x.status !== "inactive").length;
     const failed = results.filter((x) => !x.ok && x.status !== "inactive").length;
+    const claimKeys = xhxClaimKeysFromResults(results);
+    if (claimKeys.length) startXhxClaimPoll(claimKeys);
     if (!results.length) toast("暂无可执行的账号");
     else if (!done && !failed && !inactive && skipped) toast("今日已全部签到，无需重复签到");
     else {
       const errs = results.filter((x) => !x.ok && x.status !== "inactive").map((x) => `${x.name}：${x.message || x.error || ""}`).slice(0, 2);
-      toast(`本次签到 ${done} 个${skipped ? `，跳过已签到 ${skipped} 个` : ""}${inactive ? `，不可签到 ${inactive} 个` : ""}${failed ? `，失败 ${failed} 个${errs.length ? `（${errs.join("；")}）` : ""}` : ""}`, failed ? 5200 : 3600);
+      toast(`本次签到 ${done} 个${skipped ? `，跳过已签到 ${skipped} 个` : ""}${inactive ? `，不可签到 ${inactive} 个` : ""}${failed ? `，失败 ${failed} 个${errs.length ? `（${errs.join("；")}）` : ""}` : ""}${claimKeys.length ? "，小浣熊已打开领取页，完成验证后自动刷新" : ""}`, (failed || claimKeys.length) ? 5200 : 3600);
     }
     await reloadAllData();
   } catch (err) {
@@ -2965,6 +3022,10 @@ function renderPlatformSettings() {
         <div class="ps-sync-row">
           <div class="ps-sync-txt"><b>每日自动签到</b><p>在下方时间段内为每个账号随机分散一个时刻执行，失败后按间隔自动重试。所有已接入平台共用这一套全局配置。</p></div>
           <label class="switch" title="每日自动签到"><input type="checkbox" id="ps-ck-enabled" ${cfg.enabled ? "checked" : ""} ${saving ? "disabled" : ""}><span></span></label>
+        </div>
+        <div class="ps-sync-row">
+          <div class="ps-sync-txt"><b>小浣熊可领取时自动打开领取页</b><p>每日积分需完成官方验证码；自动签到检测到可领取时会自动在浏览器打开本机领取页，并保留手动领取入口。</p></div>
+          <label class="switch" title="小浣熊可领取时自动打开领取页"><input type="checkbox" id="ps-ck-xhx-open" ${cfg.xhx_claim_auto_open !== false ? "checked" : ""} ${saving ? "disabled" : ""}><span></span></label>
         </div>
         <div class="ps-ck-grid">
           <div class="ck-field">
@@ -3808,7 +3869,10 @@ async function setSaveCheckin() {
   const btn = document.querySelector('[data-set-act="ck-save"]');
   if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
   try {
-    const r = await api("/api/checkin/config", { enabled, window_start: ws, window_end: we, max_retries: retries, retry_interval: interval });
+    const xhxOpen = $("set-ck-xhx-open");
+    const payload = { enabled, window_start: ws, window_end: we, max_retries: retries, retry_interval: interval };
+    if (xhxOpen) payload.xhx_claim_auto_open = !!xhxOpen.checked;
+    const r = await api("/api/checkin/config", payload);
     if (r.config) { SETTINGS.ck = r.config; fillCheckinSettings(r.config); }
     [TASKS, ACC, OV] = await Promise.all([
       api("/api/tasks").catch(() => TASKS),
@@ -3943,6 +4007,10 @@ function renderSettings() {
       <div class="set-row set-row-plain">
         <div class="set-row-txt"><b>每日自动签到</b><p>关闭后仅手动签到；切换开关会立即保存生效。</p></div>
         <label class="switch" title="每日自动签到"><input type="checkbox" id="set-ck-enabled" ${ck.enabled ? "checked" : ""} ${busyCk ? "disabled" : ""}><span></span></label>
+      </div>
+      <div class="set-row set-row-plain">
+        <div class="set-row-txt"><b>小浣熊可领取时自动打开领取页</b><p>每日积分需完成官方验证码；自动签到检测到可领取时会打开本机领取页，点击并按提示验证即可到账。</p></div>
+        <label class="switch" title="小浣熊可领取时自动打开领取页"><input type="checkbox" id="set-ck-xhx-open" ${ck.xhx_claim_auto_open !== false ? "checked" : ""} ${busyCk ? "disabled" : ""}><span></span></label>
       </div>
       <div class="set-ck-grid">
         <div class="ck-field">

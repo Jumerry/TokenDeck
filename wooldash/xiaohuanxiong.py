@@ -30,7 +30,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import tempfile
 import threading
 import time
@@ -41,6 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
 from . import sslctx
+from .local_http import LoopbackHTTPServer
 
 PLATFORM = "xiaohuanxiong"
 ORIGIN = "https://xiaohuanxiong.com"
@@ -2025,9 +2026,41 @@ def accounts_with_quota(force: bool = True) -> list[dict]:
 CLAIM_SCENE_ID = "1pkmy0x3"
 CLAIM_CAPTCHA_PREFIX = "hk1r5l"
 CLAIM_CAPTCHA_REGION = "cn"
-CLAIM_SESSION_TTL = 900
+# 自动任务可能在早上随机时间打开领取页，用户数小时后才回来操作，会话需覆盖全天
+CLAIM_SESSION_TTL = 24 * 3600
 _CLAIM_SESSIONS: dict[str, dict] = {}
 _CLAIM_LOCK = threading.Lock()
+_CLAIM_AUTO_LOCK = threading.Lock()
+_CLAIM_AUTO_OPENED: set[tuple[str, str]] = set()
+_RUNTIME_PORT = 8765
+_RUNTIME_PORT_LOCK = threading.Lock()
+
+
+def set_runtime_port(port) -> None:
+    """记录主服务实际监听端口，供自动任务构造本机领取页地址。"""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return
+    if p <= 0:
+        return
+    global _RUNTIME_PORT
+    with _RUNTIME_PORT_LOCK:
+        _RUNTIME_PORT = p
+
+
+def runtime_port() -> int:
+    with _RUNTIME_PORT_LOCK:
+        return _RUNTIME_PORT
+
+
+def claim_page_url(key: str) -> str:
+    return f"http://127.0.0.1:{runtime_port()}/xhx-claim?key={urllib.parse.quote(str(key or ''))}"
+
+
+def reset_auto_open_state() -> None:
+    with _CLAIM_AUTO_LOCK:
+        _CLAIM_AUTO_OPENED.clear()
 _BROWSER_FORBIDDEN_HEADERS = {
     "user-agent", "cookie", "host", "content-length", "origin", "referer",
     "connection", "accept-encoding",
@@ -2072,6 +2105,42 @@ def _claim_session(key: str) -> dict | None:
 
 def claim_session_valid(key: str) -> bool:
     return _claim_session(key) is not None
+
+
+def auto_open_claim_page(account_id: str) -> dict:
+    """需手动领取时自动打开本机官方验证领取页；同一账号每天最多自动打开一次。"""
+    aid = str(account_id or "").strip()
+    if not aid:
+        return {"ok": False, "opened": False, "error": "缺少账号 ID"}
+    day = date.today().isoformat()
+    token = (aid, day)
+    with _CLAIM_AUTO_LOCK:
+        stale = [k for k in _CLAIM_AUTO_OPENED if k[1] != day]
+        for k in stale:
+            _CLAIM_AUTO_OPENED.discard(k)
+        if token in _CLAIM_AUTO_OPENED:
+            return {"ok": True, "opened": False, "skipped": True, "reason": "already_opened_today"}
+        _CLAIM_AUTO_OPENED.add(token)
+    created = create_claim_session(aid)
+    if not created.get("ok"):
+        with _CLAIM_AUTO_LOCK:
+            _CLAIM_AUTO_OPENED.discard(token)
+        return {"ok": False, "opened": False, "error": created.get("error") or "无法创建领取会话"}
+    key = str(created.get("key") or "")
+    url = claim_page_url(key)
+    try:
+        from . import apps
+        opened = apps.open_url(url)
+    except Exception as exc:
+        opened = {"ok": False, "error": str(exc)}
+    if not opened.get("ok"):
+        with _CLAIM_AUTO_LOCK:
+            _CLAIM_AUTO_OPENED.discard(token)
+        with _CLAIM_LOCK:
+            _CLAIM_SESSIONS.pop(key, None)
+        return {"ok": False, "opened": False, "error": opened.get("error") or "打开浏览器失败"}
+    return {"ok": True, "opened": True, "key": key, "url": url,
+            "name": created.get("name") or aid}
 
 
 def _browser_claim_headers(acc: dict) -> dict:
@@ -2401,7 +2470,7 @@ def start_login(reauth_account_id: str | None = None) -> dict:
                      "created": time.time(), "result": None, "error": "", "server": None,
                      "synced": False}
     handler = _make_callback_handler(session)
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    srv = LoopbackHTTPServer(("127.0.0.1", 0), handler)
     port = srv.server_address[1]
     session["server"] = srv
     session["url"] = (ORIGIN + "/authorize?" + urllib.parse.urlencode({

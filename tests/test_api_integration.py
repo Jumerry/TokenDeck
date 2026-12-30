@@ -13,7 +13,7 @@ try:
 except ImportError:
     import _support
 
-from wooldash import accounts, server, store, transfer
+from wooldash import accounts, scheduler, server, store, transfer, xiaohuanxiong
 
 PLATFORMS = (
     "trae_cn", "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
@@ -131,6 +131,50 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
             return resp.status, raw
         finally:
             conn.close()
+
+    def test_xhx_claim_auto_open_setting_and_checkin_open_page(self) -> None:
+        code, raw = self._req("GET", "/api/checkin/config")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["xhx_claim_auto_open"])
+
+        code, raw = self._req("POST", "/api/checkin/config", {"xhx_claim_auto_open": False})
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(raw)["config"]["xhx_claim_auto_open"])
+        code, raw = self._req("POST", "/api/checkin/config", {"xhx_claim_auto_open": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["config"]["xhx_claim_auto_open"])
+
+        acc = {"id": "7022830", "name": "小浣熊", "access_token": "tok", "refresh_token": "rt"}
+        opened = []
+        old_port = xiaohuanxiong.runtime_port()
+        xiaohuanxiong.set_runtime_port(self.port)
+        try:
+            with mock.patch.object(scheduler.ro_common, "find_account", return_value=acc), \
+                    mock.patch.object(scheduler, "_ro_checkin_account", return_value={
+                        "ok": True, "status": "inactive", "active": False, "manual_required": True,
+                        "credit": None, "message": xiaohuanxiong.MANUAL_CLAIM_MSG}), \
+                    mock.patch.object(xiaohuanxiong, "find_account", return_value=acc), \
+                    mock.patch.object(server.apps, "open_url",
+                                      side_effect=lambda u: (opened.append(u) or {"ok": True})):
+                code, raw = self._req("POST", "/api/ro/checkin",
+                                      {"platform": "xiaohuanxiong", "account_id": "7022830"})
+            self.assertEqual(code, 200)
+            res = json.loads(raw)
+            self.assertTrue(res.get("manual_required"))
+            self.assertTrue(res.get("claim_auto_opened"))
+            self.assertIn("自动打开本机领取页", res.get("message") or "")
+            key = res.get("claim_key")
+            self.assertTrue(key)
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(opened[0], f"http://127.0.0.1:{self.port}/xhx-claim?key={key}")
+            code, raw = self._req("GET", f"/xhx-claim?key={key}")
+            self.assertEqual(code, 200)
+            self.assertIn("每日积分领取", raw.decode("utf-8", "ignore"))
+            code, raw = self._req("GET", f"/api/xhx/claim/status?key={key}")
+            self.assertEqual(code, 200)
+            self.assertFalse(json.loads(raw).get("completed"))
+        finally:
+            xiaohuanxiong.set_runtime_port(old_port)
 
     def test_overview_accounts_refresh_config_and_history(self) -> None:
         conn = store.connect()
