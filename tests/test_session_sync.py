@@ -1,6 +1,7 @@
 """WorkBuddy 会话同步去重与空间复用回归测试（对齐 Cockpit 合并语义）。"""
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
@@ -138,6 +139,130 @@ class WorkBuddySessionSyncDedupeTests(_support.IsolatedCase):
     def _conv(self, cid: str, day: int, title: str) -> dict:
         return {"id": cid, "title": title, "lastMessageAt": _iso_day(day)}
 
+    # ---------------- 迁移范围对齐 Cockpit（仅上一个来源 -> 目标） ----------------
+
+    def _make_home_wb_db(self, home: str) -> str:
+        cfg = os.path.join(home, ".workbuddy")
+        os.makedirs(cfg, exist_ok=True)
+        db = os.path.join(cfg, "workbuddy.db")
+        with sqlite3.connect(db) as con:
+            con.executescript(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT, transport TEXT, "
+                "deleted_at INTEGER, space_id TEXT);"
+                "INSERT INTO sessions VALUES ('s1', 'a', 'local', -1, NULL);"
+                "INSERT INTO sessions VALUES ('s2', 'other-old', 'local', -1, NULL);"
+                "INSERT INTO sessions VALUES ('s3', 'b', 'local', -1, NULL);"
+            )
+            con.commit()
+        return db
+
+    def test_sync_only_migrates_explicit_source_account(self) -> None:
+        db = self._make_home_wb_db(self.home)
+        with mock.patch.object(wb_session_sync, "_home", return_value=self.home):
+            res = wb_session_sync.sync_workbuddy_sessions(
+                platform="workbuddy", target_uid="b", reason="test", force=True,
+                source_uids=["a"])
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("from"), ["a"])
+        with sqlite3.connect(db) as con:
+            owners = dict(con.execute("SELECT id, user_id FROM sessions").fetchall())
+        self.assertEqual(owners["s1"], "b")
+        self.assertEqual(owners["s2"], "other-old")
+        self.assertEqual(owners["s3"], "b")
+
+    def test_maybe_sync_first_observation_records_only_then_migrates_prev_source(self) -> None:
+        db = self._make_home_wb_db(self.home)
+        with mock.patch.object(wb_session_sync, "_home", return_value=self.home), \
+                mock.patch.object(wb_session_sync, "current_account_uid", return_value="a"):
+            first = wb_session_sync._maybe_sync_platform("workbuddy")
+        self.assertEqual(first.get("last_uid"), "a")
+        with sqlite3.connect(db) as con:
+            owners = dict(con.execute("SELECT id, user_id FROM sessions").fetchall())
+        self.assertEqual(owners["s1"], "a")
+        self.assertEqual(owners["s2"], "other-old")
+        # 模拟官方客户端从 a 切到 b：只迁移 a 的本地会话，不带走 other-old
+        with mock.patch.object(wb_session_sync, "_home", return_value=self.home), \
+                mock.patch.object(wb_session_sync, "current_account_uid", return_value="b"):
+            second = wb_session_sync._maybe_sync_platform("workbuddy")
+        self.assertTrue(second.get("ok"), second)
+        with sqlite3.connect(db) as con:
+            owners = dict(con.execute("SELECT id, user_id FROM sessions").fetchall())
+        self.assertEqual(owners["s1"], "b")
+        self.assertEqual(owners["s2"], "other-old")
+
+    # ---------------- 失败回滚（对齐 Cockpit journal） ----------------
+
+    def test_sync_failure_rolls_back_db_and_history_changes(self) -> None:
+        db = self._make_home_wb_db(self.home)
+        ext = os.path.join(wb_session_sync._shared_dir(self.home), "WorkBuddyExtension", "Data")
+        src_ws = os.path.join(ext, "a", "CodeBuddy", "a", "history", "repo")
+        self._write_ws(src_ws, [self._conv("c1", 3, "from-source")])
+        with open(os.path.join(src_ws, "c1", "body.txt"), "w", encoding="utf-8") as fh:
+            fh.write("source-body")
+        dst_ws = os.path.join(ext, "b", "CodeBuddy", "b", "history", "repo")
+        with mock.patch.object(wb_session_sync, "_home", return_value=self.home), \
+                mock.patch.object(wb_session_sync, "_remap_legacy_db",
+                                  side_effect=RuntimeError("boom")):
+            res = wb_session_sync.sync_workbuddy_sessions(
+                platform="workbuddy", target_uid="b", reason="test", force=True,
+                source_uids=["a"])
+        self.assertFalse(res.get("ok"))
+        self.assertTrue(res.get("rolled_back"), res)
+        self.assertIn("boom", res.get("error") or "")
+        with sqlite3.connect(db) as con:
+            owners = dict(con.execute("SELECT id, user_id FROM sessions").fetchall())
+        self.assertEqual(owners["s1"], "a")
+        self.assertEqual(owners["s2"], "other-old")
+        self.assertFalse(os.path.exists(dst_ws))
+        journal = os.path.join(res.get("backup") or "", "journal.json")
+        self.assertTrue(os.path.isfile(journal))
+        with open(journal, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh).get("state"), "rolled_back")
+        # 去掉故障后重试成功，并正常提交清理 journal
+        with mock.patch.object(wb_session_sync, "_home", return_value=self.home):
+            res2 = wb_session_sync.sync_workbuddy_sessions(
+                platform="workbuddy", target_uid="b", reason="test", force=True,
+                source_uids=["a"])
+        self.assertTrue(res2.get("ok"), res2)
+        with sqlite3.connect(db) as con:
+            owners = dict(con.execute("SELECT id, user_id FROM sessions").fetchall())
+        self.assertEqual(owners["s1"], "b")
+        self.assertTrue(os.path.isfile(os.path.join(dst_ws, "c1", "body.txt")))
+        self.assertFalse(os.path.exists(os.path.join(res2.get("backup") or "", "journal.json")))
+
+    def test_codebuddy_sync_failure_rolls_back_catalog_and_history_changes(self) -> None:
+        home = self.home
+        catalog = os.path.join(home, ".codebuddy", "codebuddy.db")
+        os.makedirs(os.path.dirname(catalog), exist_ok=True)
+        with sqlite3.connect(catalog) as con:
+            con.executescript(
+                "CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT, revision INTEGER, deleted_at INTEGER);"
+                "INSERT INTO conversations VALUES ('c1', 'old-uid', 1, NULL);"
+                "INSERT INTO conversations VALUES ('c2', 'other-uid', 1, NULL);"
+            )
+            con.commit()
+        ext = os.path.join(wb_session_sync._codebuddy_extension_data_dir(home))
+        src_ws = os.path.join(ext, "old-uid", "CodeBuddy", "old-uid", "history", "repo")
+        self._write_ws(src_ws, [self._conv("c1", 3, "from-source")])
+        with open(os.path.join(src_ws, "c1", "body.txt"), "w", encoding="utf-8") as fh:
+            fh.write("source-body")
+        dst_ws = os.path.join(ext, "new-uid", "CodeBuddy", "new-uid", "history", "repo")
+        with mock.patch.object(wb_session_sync, "_home", return_value=home), \
+                mock.patch.object(wb_session_sync, "_codebuddy_legacy_dbs",
+                                  return_value=[os.path.join(home, "legacy.vscdb")]), \
+                mock.patch.object(wb_session_sync, "_remap_legacy_db",
+                                  side_effect=RuntimeError("boom")):
+            res = wb_session_sync.sync_workbuddy_sessions(
+                platform="codebuddy_cn", target_uid="new-uid", reason="test", force=True,
+                source_uids=["old-uid"])
+        self.assertFalse(res.get("ok"))
+        self.assertTrue(res.get("rolled_back"), res)
+        with sqlite3.connect(catalog) as con:
+            owners = dict(con.execute("SELECT id, user_id FROM conversations").fetchall())
+        self.assertEqual(owners["c1"], "old-uid")
+        self.assertEqual(owners["c2"], "other-uid")
+        self.assertFalse(os.path.exists(dst_ws))
+
     def test_workspace_merge_keeps_one_latest_entry_per_conversation(self) -> None:
         src_acct = os.path.join(self.root, "src-acct")
         dst_acct = os.path.join(self.root, "dst-acct")
@@ -221,6 +346,91 @@ class WorkBuddySessionSyncDedupeTests(_support.IsolatedCase):
             self.skipTest("当前环境不允许创建符号链接")
         self.assertTrue(wb_session_sync._same_directory(real, link))
         self.assertFalse(wb_session_sync._same_directory(real, os.path.join(self.root, "missing")))
+
+    def test_pending_journal_recovers_after_pid_reuse(self) -> None:
+        base = wb_session_sync._backup_base_dir()
+        folder = os.path.join(base, "wb-sync-test-20991231-000000-000000")
+        os.makedirs(os.path.join(folder, "originals"), exist_ok=True)
+        target = os.path.join(self.root, "journal-target.txt")
+        with open(os.path.join(folder, "originals", "0000-file-target.txt"), "w", encoding="utf-8") as fh:
+            fh.write("old")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("new")
+        journal = {
+            "version": 1, "state": "pending", "pid": 999999,
+            "pid_start": "old-start-token", "created_at": 1,
+            "steps": [{"kind": "file", "path": target, "existed": True,
+                       "backup": "originals/0000-file-target.txt"}],
+        }
+        with open(os.path.join(folder, "journal.json"), "w", encoding="utf-8") as fh:
+            json.dump(journal, fh)
+        # 同 PID 但启动标记不同：视为 PID 复用，正常回滚
+        with mock.patch.object(wb_session_sync.proc_utils, "pid_alive", return_value=True), \
+                mock.patch.object(wb_session_sync.proc_utils, "pid_start_token",
+                                  return_value="new-start-token"):
+            wb_session_sync._recover_pending_journals()
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "old")
+        # 同 PID 且启动标记一致：视为事务仍在进行，不误回滚
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("new")
+        journal["state"] = "pending"
+        with open(os.path.join(folder, "journal.json"), "w", encoding="utf-8") as fh:
+            json.dump(journal, fh)
+        with mock.patch.object(wb_session_sync.proc_utils, "pid_alive", return_value=True), \
+                mock.patch.object(wb_session_sync.proc_utils, "pid_start_token",
+                                  return_value="old-start-token"):
+            wb_session_sync._recover_pending_journals()
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "new")
+
+    def test_active_journal_is_not_recovered_by_parallel_sync(self) -> None:
+        target = os.path.join(self.root, "active-journal.txt")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("before")
+        backup = wb_session_sync.begin_switch_journal("workbuddy", [target])
+        try:
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("after")
+            wb_session_sync._recover_pending_journals()
+            with open(target, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "after")
+        finally:
+            backup.rollback()
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "before")
+
+    def test_failed_rollback_keeps_journal_pending_for_retry(self) -> None:
+        base = wb_session_sync._backup_base_dir()
+        folder = os.path.join(base, "wb-sync-test-20991231-000001-000000")
+        os.makedirs(folder, exist_ok=True)
+        jp = os.path.join(folder, "journal.json")
+        target = os.path.join(self.root, "rollback-fail.txt")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("new")
+        journal = {
+            "version": 1, "state": "pending", "pid": 999999,
+            "pid_start": "old-start-token", "created_at": 1,
+            "steps": [{"kind": "file", "path": target, "existed": True,
+                       "backup": "originals/missing.txt"}],
+        }
+        with open(jp, "w", encoding="utf-8") as fh:
+            json.dump(journal, fh)
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            wb_session_sync._recover_pending_journals()
+        with open(jp, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh).get("state"), "pending")
+        self.assertNotIn(jp, wb_session_sync._ACTIVE_JOURNALS)
+        # 补齐备份文件后再次恢复可成功
+        os.makedirs(os.path.join(folder, "originals"), exist_ok=True)
+        with open(os.path.join(folder, "originals", "missing.txt"), "w", encoding="utf-8") as fh:
+            fh.write("old")
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            wb_session_sync._recover_pending_journals()
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "old")
+        with open(jp, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh).get("state"), "rolled_back")
 
 
 if __name__ == "__main__":

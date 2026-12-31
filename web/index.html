@@ -211,6 +211,22 @@
           </div>
           <button class="btn small" id="add-json-import">JSON 导入</button>
         </div>
+        <div class="add-method" id="add-m-token" hidden>
+          <span class="add-method-ico"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L19 4M15.5 7.5l2.5 2.5M12.5 10.5l2 2"/></svg></span>
+          <div class="add-method-txt">
+            <div class="add-method-t">粘贴 Access Token</div>
+            <div class="add-method-s" id="add-m-token-desc">直接填入 WorkBuddy / WorkBuddy Code 的 access token 新增账号</div>
+          </div>
+          <button class="btn small" id="add-token-open">粘贴 Token</button>
+        </div>
+      </div>
+      <div class="add-token-panel" id="add-token-panel" hidden>
+        <textarea id="add-token-input" spellcheck="false" autocomplete="off" placeholder="粘贴 access token（支持 Bearer 前缀）"></textarea>
+        <div class="row-gap">
+          <button class="btn small" id="add-token-cancel" type="button">取消</button>
+          <button class="btn primary small" id="add-token-submit" type="button">添加账号</button>
+        </div>
+        <div class="login-err" id="add-token-err" hidden></div>
       </div>
       <div class="login-steps" id="login-steps" hidden>
         <div class="add-wait"><span class="dot"></span><b id="add-wait-text">等待完成登录…</b></div>
@@ -307,12 +323,34 @@
       <div><h3 id="export-title">导出账号</h3><div class="io-sub" id="export-sub"></div></div>
     </div>
     <label class="io-mask" id="export-mask-wrap"><input type="checkbox" id="export-mask" checked><span>隐藏登录凭据（token / AK / SK 等）</span></label>
+    <div class="export-picker" id="export-picker"></div>
+    <div class="export-report" id="export-report" hidden></div>
     <pre class="io-pre" id="export-pre"></pre>
     <div class="io-actions">
       <span class="io-count" id="export-count"></span>
       <div class="io-btns">
         <button class="btn" id="export-copy">复制 JSON</button>
         <button class="btn primary" id="export-save">保存到「下载」</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 批量移除账号弹窗 -->
+<div class="modal-mask" id="modal-batch" hidden>
+  <div class="modal modal-io">
+    <button class="modal-close" id="batch-close">×</button>
+    <div class="io-head">
+      <div class="io-ico export"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></div>
+      <div><h3 id="batch-title">批量移除账号</h3><div class="io-sub" id="batch-sub"></div></div>
+    </div>
+    <label class="io-check"><input type="checkbox" id="batch-all"><span>全选</span></label>
+    <div class="io-list" id="batch-list"></div>
+    <div class="io-actions">
+      <span class="io-count" id="batch-count"></span>
+      <div class="io-btns">
+        <button class="btn" id="batch-cancel" type="button">取消</button>
+        <button class="btn primary" id="batch-confirm" type="button">移除选中</button>
       </div>
     </div>
   </div>
@@ -352,8 +390,8 @@
       <input id="rs-alias" type="text" maxlength="40" placeholder="留空则使用原账号名称" autocomplete="off">
     </div>
     <div class="rs-field">
-      <label class="form-label" for="rs-tag">标签（可选）</label>
-      <input id="rs-tag" type="text" maxlength="16" placeholder="例如：主号 / 备用 / 公司" autocomplete="off">
+      <label class="form-label" for="rs-tag">标签（可选，多个用逗号分隔）</label>
+      <input id="rs-tag" type="text" maxlength="80" placeholder="例如：主号, 备用, 公司" autocomplete="off">
     </div>
     <p class="rs-note">只修改本工具里显示的名称和标签，不影响账号本身、签到与额度查询。</p>
     <div class="login-err" id="rs-err" hidden></div>
@@ -406,7 +444,7 @@
             <select id="sch-end-h" aria-label="结束小时"></select><span class="tsep">:</span><select id="sch-end-m" aria-label="结束分钟"></select>
           </div>
         </div>
-        <div class="ck-field"><div class="form-label">失败重试</div>
+        <div class="ck-field"><div class="form-label">失败重试（0 不限）</div>
           <div class="ck-unit"><input type="number" id="sch-retries" min="0" max="10" step="1"><span>次</span></div>
         </div>
         <div class="ck-field"><div class="form-label">重试间隔</div>
@@ -454,6 +492,28 @@
     </div>
     <div class="cm-meta" id="cm-meta"></div>
     <div class="cm-body" id="cm-body"></div>
+    <div class="cm-extra" id="cm-extra"></div>
+  </div>
+</div>
+
+<!-- 模型探测弹窗 -->
+<div class="modal-mask" id="modal-probe" hidden>
+  <div class="modal modal-probe">
+    <button class="modal-close" id="probe-close">×</button>
+    <div class="sdet-head">
+      <span id="probe-logo"></span>
+      <div>
+        <h3 id="probe-title">模型探测</h3>
+        <div class="modal-desc" id="probe-sub"></div>
+      </div>
+    </div>
+    <div class="probe-body" id="probe-body"></div>
+    <label class="io-check"><input type="checkbox" id="probe-keep"><span>保留临时会话（不自动清理）</span></label>
+    <div class="probe-result" id="probe-result"></div>
+    <div class="modal-actions">
+      <button class="btn" id="probe-refresh" type="button">刷新模型列表</button>
+      <button class="btn primary" id="probe-done" type="button">关闭</button>
+    </div>
   </div>
 </div>
 
@@ -468,6 +528,7 @@
       </div>
       <div class="logs-acts">
         <button class="btn small" id="logs-refresh" type="button">刷新</button>
+        <button class="btn small" id="logs-clear" type="button">清空签到日志</button>
         <button class="btn small" id="logs-copy" type="button">复制</button>
         <button class="btn primary small" id="logs-done" type="button">完成</button>
       </div>

@@ -192,6 +192,10 @@ def _do_quota(conn, pid: str) -> str:
                or next((str(w) for w in (info.get("warnings") or []) if w), "")
                or "刷新失败")
         raise RuntimeError(err)
+    try:
+        wb.run_quota_alert_if_needed(conn)
+    except Exception:
+        pass
     accounts_n = int(info.get("accounts") or 0)
     if "refreshed" in info:
         refreshed_n = int(info.get("refreshed") or 0)

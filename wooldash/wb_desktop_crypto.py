@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import copy
-import glob
 import hashlib
 import json
 import os
@@ -75,16 +74,29 @@ def _mac_app_executable(app_path: str) -> str:
     return ""
 
 
+def _mac_bundle_id(app_path: str) -> str:
+    try:
+        with open(os.path.join(app_path, "Contents", "Info.plist"), "rb") as fh:
+            info = plistlib.load(fh)
+        return str(info.get("CFBundleIdentifier") or "").strip()
+    except Exception:
+        return ""
+
+
 def _mac_executables(international: bool) -> list[str]:
     home = os.path.expanduser("~")
     roots = ["/Applications", os.path.join(home, "Applications")]
-    names = (["WorkBuddy AI.app", "WorkBuddy.app"] if international
-             else ["WorkBuddy.app"])
+    names = ["WorkBuddy AI.app"] if international else ["WorkBuddy.app"]
     out: list[str] = []
     for root in roots:
         for name in names:
             app = os.path.join(root, name)
             if os.path.isdir(app):
+                bundle_id = _mac_bundle_id(app)
+                if international and bundle_id != "com.workbuddy.workbuddy-ai":
+                    continue
+                if not international and bundle_id == "com.workbuddy.workbuddy-ai":
+                    continue
                 exe = _mac_app_executable(app)
                 if exe and exe not in out:
                     out.append(exe)
@@ -123,8 +135,16 @@ def _windows_versioned_node(executable: str, app_name: str) -> str:
 
 
 def _windows_executables(international: bool) -> list[str]:
-    names = ["WorkBuddyAI.exe"] if international else ["WorkBuddy.exe"]
-    app_name = "WorkBuddyAI-app.exe" if international else "WorkBuddy-app.exe"
+    if international:
+        dirs = ("WorkBuddy AI", "workbuddy-ai", "WorkBuddyAI")
+        launchers = ("WorkBuddyAI.exe",)
+        shells = ("WorkBuddyAI-app.exe",)
+        app_name = "WorkBuddyAI-app.exe"
+    else:
+        dirs = ("WorkBuddy",)
+        launchers = ("WorkBuddy.exe",)
+        shells = ("WorkBuddy-app.exe",)
+        app_name = "WorkBuddy-app.exe"
     home = os.path.expanduser("~")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     roots = [
@@ -136,30 +156,24 @@ def _windows_executables(international: bool) -> list[str]:
     for root in roots:
         if not os.path.isdir(root):
             continue
-        for name in names:
-            for pattern in (
-                os.path.join(root, name),
-                os.path.join(root, "*", name),
-                os.path.join(root, "*", "*", name),
-            ):
-                try:
-                    matches = sorted(glob.glob(pattern))
-                except OSError:
-                    matches = []
-                for path in matches:
-                    if os.path.isfile(path) and path not in found:
-                        found.append(path)
-        for pattern in (
-            os.path.join(root, "*", "versions", "*", app_name),
-            os.path.join(root, "*", "*", "versions", "*", app_name),
-        ):
-            try:
-                matches = sorted(glob.glob(pattern))
-            except OSError:
-                matches = []
-            for path in matches:
+        for dirname in dirs:
+            install = os.path.join(root, dirname)
+            for name in (*launchers, *shells):
+                path = os.path.join(install, name)
                 if os.path.isfile(path) and path not in found:
                     found.append(path)
+            versions = os.path.join(install, "versions")
+            if not os.path.isdir(versions):
+                continue
+            try:
+                entries = sorted(os.listdir(versions), reverse=True)
+            except OSError:
+                entries = []
+            for entry in entries:
+                for name in shells:
+                    path = os.path.join(versions, entry, name)
+                    if os.path.isfile(path) and path not in found:
+                        found.append(path)
     out: list[str] = []
     for path in found:
         resolved = _windows_versioned_node(path, app_name)
@@ -327,19 +341,46 @@ def _open_wrapper(wrapper: dict, key: bytes) -> str:
     return plain.decode("utf-8")
 
 
-def _decode_tree(value, key: bytes):
-    if _is_wrapper(value):
-        return _open_wrapper(value, key)
-    if isinstance(value, dict):
-        return {k: _decode_tree(v, key) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_decode_tree(v, key) for v in value]
-    return value
+def _open_known_field(container, name: str, key: bytes) -> None:
+    if not isinstance(container, dict) or name not in container:
+        return
+    field = container.get(name)
+    if isinstance(field, dict) and "$wbEncrypted" in field:
+        if not _is_wrapper(field):
+            raise ValueError("invalid encrypted wrapper")
+        container[name] = _open_wrapper(field, key)
+
+
+def _decode_known_paths(value, key: bytes, international: bool):
+    decoded = copy.deepcopy(value)
+    if not isinstance(decoded, dict):
+        raise ValueError("session must be a JSON object")
+    if not international:
+        for name in _ROOT_TOKEN_FIELDS:
+            _open_known_field(decoded, name, key)
+    auth = decoded.get("auth")
+    if isinstance(auth, dict):
+        for name in ("accessToken", "refreshToken"):
+            _open_known_field(auth, name, key)
+    account = decoded.get("account")
+    if isinstance(account, dict):
+        for name in _ACCOUNT_SECRET_FIELDS:
+            _open_known_field(account, name, key)
+    for array_name in ("accounts", "allAccounts"):
+        items = decoded.get(array_name)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    for name in _ACCOUNT_SECRET_FIELDS:
+                        _open_known_field(item, name, key)
+    if has_encrypted_marker(decoded):
+        raise ValueError("unsupported encrypted path")
+    return decoded
 
 
 def decode_session(value, international: bool = False):
-    """解密会话 JSON 中的 ``$wbEncrypted`` 字段；无加密字段时原样返回。"""
-    if not contains_encrypted_wrapper(value):
+    """按官方已知字段解密 ``$wbEncrypted``；未知加密路径直接拒绝。"""
+    if not has_encrypted_marker(value):
         return value
     edition = bool(international)
     for attempt in (0, 1):
@@ -347,7 +388,7 @@ def decode_session(value, international: bool = False):
         if not key:
             return None
         try:
-            return _decode_tree(copy.deepcopy(value), key)
+            return _decode_known_paths(value, key, edition)
         except _KeyMismatch:
             with _LOCK:
                 _KEY_CACHE.pop(edition, None)

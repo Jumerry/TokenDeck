@@ -18,7 +18,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wooldash import (  # noqa: E402
-    apps, cockpit, huaweiyundao, mm, mm_oauth, oauth_login, report,
+    apps, cockpit, codebuddy_ext, huaweiyundao, mm, mm_oauth, oauth_login, report,
     scheduler, sessions, store, trae, transfer, wb,
     wb_session_sync, xiaohuanxiong,
 )
@@ -33,6 +33,8 @@ _ENV_KEYS = (
     "MINIMAX_IDENTITY_JSON",
     "CODEARTS_STATE_DB",
     "XIAOHUANXIONG_AUTH_JSON",
+    "APPDATA",
+    "LOCALAPPDATA",
 )
 
 
@@ -66,10 +68,16 @@ def clear_caches() -> None:
         wb_desktop_crypto.clear_cache()
     except Exception:
         pass
+    try:
+        from wooldash import token_vault
+        token_vault.clear_cache()
+    except Exception:
+        pass
     report.clear_current_accounts_cache()
     try:
         wb_session_sync._RUNNING_PROC_CACHE["out"] = set()
         wb_session_sync._RUNNING_PROC_CACHE["at"] = 0.0
+        wb_session_sync._ACTIVE_JOURNALS.clear()
     except Exception:
         pass
 
@@ -134,6 +142,9 @@ class IsolatedCase(unittest.TestCase):
             "MINIMAX_IDENTITY_JSON": os.path.join(self.root, "missing-mm-id.json"),
             "CODEARTS_STATE_DB": os.path.join(self.root, "missing-huawei.vscdb"),
             "XIAOHUANXIONG_AUTH_JSON": os.path.join(self.root, "missing-xhx.json"),
+            # Windows 下 ospaths 优先读取这两个变量；指向临时目录才能保证用例真正隔离
+            "APPDATA": os.path.join(self.root, "appdata-roaming"),
+            "LOCALAPPDATA": os.path.join(self.root, "appdata-local"),
         })
 
         self._saved_store = (store.DATA_DIR, store.DB_PATH, set(store._INITIALIZED))
@@ -148,11 +159,22 @@ class IsolatedCase(unittest.TestCase):
         transfer.KEY_FILE = os.path.join(transfer.COCKPIT_DIR, "secure-account-storage.key")
         transfer.EXPORT_DIR = os.path.join(self.root, "exports")
 
-        self._saved_wb = (wb.SHARED_AUTH_DIR, dict(wb.LOCAL_AUTH_PATHS))
+        self._saved_wb = (wb.SHARED_AUTH_DIR, dict(wb.LOCAL_AUTH_PATHS), wb.STATE_DB_OVERRIDE)
         wb.SHARED_AUTH_DIR = os.path.join(self.root, "shared-auth")
         wb.LOCAL_AUTH_PATHS = {
             p: (os.path.join(self.root, f"local-{p}-auth.info"),) for p in wb.SUPPORTED
         }
+        wb.STATE_DB_OVERRIDE = {}
+
+        self._saved_ext = (
+            codebuddy_ext.VSCODE_DATA_ROOTS_OVERRIDE,
+            codebuddy_ext.JETBRAINS_CONFIG_ROOT_OVERRIDE,
+            codebuddy_ext.JETBRAINS_PLUGIN_ROOT_OVERRIDE,
+        )
+        codebuddy_ext.VSCODE_DATA_ROOTS_OVERRIDE = ()
+        codebuddy_ext.JETBRAINS_CONFIG_ROOT_OVERRIDE = os.path.join(self.root, "no-jetbrains")
+        codebuddy_ext.JETBRAINS_PLUGIN_ROOT_OVERRIDE = os.path.join(
+            self.root, "no-jetbrains-plugins")
 
         clear_caches()
 
@@ -165,6 +187,10 @@ class IsolatedCase(unittest.TestCase):
         transfer.COCKPIT_DIR, transfer.TRAE_DIR, transfer.KEY_FILE, transfer.EXPORT_DIR = self._saved_transfer
         wb.SHARED_AUTH_DIR = self._saved_wb[0]
         wb.LOCAL_AUTH_PATHS = self._saved_wb[1]
+        wb.STATE_DB_OVERRIDE = self._saved_wb[2]
+        (codebuddy_ext.VSCODE_DATA_ROOTS_OVERRIDE,
+         codebuddy_ext.JETBRAINS_CONFIG_ROOT_OVERRIDE,
+         codebuddy_ext.JETBRAINS_PLUGIN_ROOT_OVERRIDE) = self._saved_ext
         for k, v in self._saved_env.items():
             if v is None:
                 os.environ.pop(k, None)

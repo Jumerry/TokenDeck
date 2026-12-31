@@ -16,6 +16,8 @@ _retry_state: dict[str, dict] = {}  # key -> {"date": iso, "attempts": n, "next"
 _RO_ACC_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _RO_ACC_TTL = 55.0
 _started = False
+INITIAL_RETRY_DELAY = 5 * 60
+MAX_RETRY_DELAY = 60 * 60
 
 
 def _adapter(platform: str):
@@ -163,22 +165,51 @@ def _refresh_ro_quota(conn, platform: str, account_id: str) -> None:
 
 
 def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, action: str,
-                refresh_quota: bool = True) -> None:
+                refresh_quota: bool = True, acc: dict | None = None) -> None:
     today = date.today().isoformat()
     status = res.get("status") or ("success" if res.get("ok") else "failed")
     prev = store.ro_checkin_state(conn).get(f"{platform}::{account_id}") or {}
     prev_status = prev.get("status") if prev.get("date") == today else ""
+    info: dict = {}
+    streak = res.get("streak_days")
+    if streak is None and status in ("success", "already_checked"):
+        base = int(prev.get("checkin_streak") or 0)
+        streak = base + (1 if status == "success" and prev_status != "success" else 0)
+        if streak == 0 and status == "already_checked":
+            streak = base or 1
+    if streak is not None:
+        info["checkin_streak"] = int(streak)
+    for key in ("checkin_dates", "streak_bonus_days", "streak_bonus_credit"):
+        if res.get(key) is not None:
+            info[key] = res[key]
+    if status in ("success", "already_checked"):
+        info["last_checkin_time"] = int(time.time())
+        reward = res.get("reward")
+        if reward is None and res.get("credit") is not None:
+            reward = {"credit": res.get("credit")}
+        if reward is not None:
+            info["checkin_rewards"] = reward
+    if info:
+        try:
+            source = acc if isinstance(acc, dict) else {}
+            wb.update_checkin_info(
+                platform, account_id, info,
+                uid=str(res.get("uid") or source.get("uid") or source.get("id") or ""),
+                enterprise_id=str(res.get("enterprise_id") or source.get("enterprise_id") or ""),
+            )
+        except Exception:
+            pass
     # 活动未开放的自动重试不重复写签到历史：同一天已记录过 inactive 就只刷新状态。
     should_log = not (status == "inactive" and prev_status == "inactive")
     if res.get("ok"):
         store.set_ro_checkin_state(conn, platform, account_id, today, status,
-                                   res.get("credit"), res.get("message"))
+                                   res.get("credit"), res.get("message"), extra=info)
         if should_log:
             store.log_checkin(conn, platform, account_id, name or account_id,
                               status, res.get("message") or "", res.get("credit"), action=action)
     elif status == "inactive":
         store.set_ro_checkin_state(conn, platform, account_id, today, "inactive", None,
-                                   res.get("message") or "当前不可签到")
+                                   res.get("message") or "当前不可签到", extra=info)
         if should_log:
             store.log_checkin(conn, platform, account_id, name or account_id,
                               "inactive", res.get("message") or "", None, action=action)
@@ -187,7 +218,7 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
         final_status = "invalid" if bad else "failed"
         credit = res.get("credit") if res.get("partial") else None
         store.set_ro_checkin_state(conn, platform, account_id, today,
-                                   final_status, credit, res.get("message") or "")
+                                   final_status, credit, res.get("message") or "", extra=info)
         store.log_checkin(conn, platform, account_id, name or account_id,
                           final_status, res.get("message") or "", credit, action=action)
     ro_common.persist_status(conn, platform, {account_id: res}, today)
@@ -257,7 +288,7 @@ def run_ro_checkin(conn, platform: str, account_id: str, action: str = "manual")
                 "account_id": account_id, "name": name}
     res = _ro_checkin_account(platform, acc)
     _maybe_auto_open_xhx_claim(conn, platform, account_id, res)
-    _ro_persist(conn, platform, account_id, name, res, action)
+    _ro_persist(conn, platform, account_id, name, res, action, acc=acc)
     return {**res, "account_id": account_id, "name": name}
 
 
@@ -290,7 +321,7 @@ def run_ro_all(conn, platform: str, action: str = "manual", force: bool = True) 
         _maybe_auto_open_xhx_claim(conn, platform, aid, res)
         if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
             family_done.add(uid)
-        _ro_persist(conn, platform, aid, name, res, action, refresh_quota=False)
+        _ro_persist(conn, platform, aid, name, res, action, refresh_quota=False, acc=acc)
         out.append({"account_id": aid, "name": name, "platform": platform, **res})
         time.sleep(0.15)
     if any(r.get("ok") and not r.get("skipped") and r.get("status") in ("success", "already_checked") for r in out):
@@ -305,15 +336,15 @@ def run_ro_all(conn, platform: str, action: str = "manual", force: bool = True) 
 def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[dict]:
     out = []
     now = datetime.now()
-    cfg = accounts.get_checkin_config(conn)
-    if only_due and not cfg.get("enabled"):
-        return out
     uid_map = _ro_uid_map()
     family_done = _ro_family_done_uids(conn, uid_map)
     for acc in accounts.list_accounts(conn):
         if platform and acc.get("platform") != platform:
             continue
         if not acc.get("enabled"):
+            continue
+        cfg = accounts.get_checkin_config(conn, acc.get("platform"))
+        if only_due and not cfg.get("enabled"):
             continue
         if _checked_today(acc):
             out.append({"account_id": acc["id"], "name": acc.get("name"),
@@ -332,6 +363,9 @@ def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[d
         time.sleep(1.2)  # 同一平台连续请求之间稍作停顿
     for plat in RO_PLATFORMS:
         if platform and platform != plat:
+            continue
+        plat_cfg = accounts.get_checkin_config(conn, plat)
+        if only_due and not plat_cfg.get("enabled"):
             continue
         new_ok = False
         for acc in _ro_accounts(plat, force=not only_due):
@@ -355,14 +389,15 @@ def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[d
                             "message": "今日不可签到，跳过" if done == "inactive" else "今日已签到，跳过"})
                 continue
             if only_due:
-                minute = accounts.ensure_ro_schedule(conn, plat, aid, cfg)
+                minute = accounts.ensure_ro_schedule(conn, plat, aid, plat_cfg)
                 if minute is None or now.hour * 60 + now.minute < minute:
                     continue
             res = _ro_checkin_account(plat, acc)
             _maybe_auto_open_xhx_claim(conn, plat, aid, res)
             if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
                 family_done.add(uid)
-            _ro_persist(conn, plat, aid, name, res, action="auto" if only_due else "manual", refresh_quota=False)
+            _ro_persist(conn, plat, aid, name, res,
+                        action="auto" if only_due else "manual", refresh_quota=False, acc=acc)
             if res.get("ok") and res.get("status") in ("success", "already_checked"):
                 new_ok = True
             out.append({"account_id": aid, "name": name, "platform": plat, **res})
@@ -396,26 +431,46 @@ def _retry_pop(key: str) -> None:
 
 def _retry_stop(key: str, today: str, max_retries: int) -> None:
     with _state_lock:
-        _retry_state[key] = {"date": today, "attempts": max_retries + 1, "next": 0}
+        _retry_state[key] = {
+            "date": today, "attempts": max_retries + 1, "next": 0, "stopped": True,
+        }
 
 
 def _retry_defer(key: str, today: str, interval: int) -> None:
     """活动暂未开放：不消耗失败重试次数，按重试间隔继续等待，直到窗口结束或签到成功。"""
     with _state_lock:
-        _retry_state[key] = {"date": today, "attempts": 0, "next": time.time() + interval}
+        st = _retry_state.get(key)
+        # ``_due_for_retry`` 已为本次执行计算好下一次间隔；这里沿用该值，
+        # 避免刚执行完的 inactive 重试在等待间隔上再次翻倍。
+        delay = (st.get("delay") if st and st.get("date") == today else None)
+        if not delay:
+            delay = _next_retry_delay(interval)
+        _retry_state[key] = {"date": today, "attempts": 0,
+                             "next": time.time() + delay, "delay": delay}
+
+
+def _next_retry_delay(base: int, previous: int | None = None) -> int:
+    if previous and previous > 0:
+        return int(min(MAX_RETRY_DELAY, previous * 2))
+    return int(min(MAX_RETRY_DELAY, max(60, int(base or INITIAL_RETRY_DELAY))))
 
 
 def _due_for_retry(key: str, today: str, max_retries: int, interval: int) -> bool:
     with _state_lock:
         st = _retry_state.get(key)
         if st and st.get("date") == today:
-            # 失败次数用完就不再来（attempts 记录的是已执行次数）
-            if st.get("attempts", 0) > max_retries or time.time() < st.get("next", 0):
+            # max_retries=0 对齐 Cockpit：不设次数上限，按指数退避持续到成功、终态或跨日；
+            # 正数仍保留为用户的显式重试上限。
+            capped = max_retries > 0 and st.get("attempts", 0) > max_retries
+            if st.get("stopped") or capped or time.time() < st.get("next", 0):
                 return False
             attempts = st["attempts"] + 1
+            delay = _next_retry_delay(interval, st.get("delay"))
         else:
             attempts = 1
-        _retry_state[key] = {"date": today, "attempts": attempts, "next": time.time() + interval}
+            delay = _next_retry_delay(interval)
+        _retry_state[key] = {"date": today, "attempts": attempts,
+                             "next": time.time() + delay, "delay": delay}
         return True
 
 
@@ -423,15 +478,15 @@ def _tick(conn):
     now = datetime.now()
     today = now.date().isoformat()
     cur_min = now.hour * 60 + now.minute
-    cfg = accounts.get_checkin_config(conn)
-    if not cfg.get("enabled"):
-        return
-    max_retries = int(cfg.get("max_retries", 3))
-    interval = int(cfg.get("retry_interval", 15)) * 60
     # 1) 托管账号（TRAE 国内版）
     for acc in accounts.list_accounts(conn):
         if not acc.get("enabled"):
             continue
+        cfg = accounts.get_checkin_config(conn, acc.get("platform"))
+        if not cfg.get("enabled"):
+            continue
+        max_retries = int(cfg.get("max_retries", 0))
+        interval = int(cfg.get("retry_interval", 5)) * 60
         minute = acc.get("schedule_minute")
         if minute is None or cur_min < minute:
             continue
@@ -455,6 +510,11 @@ def _tick(conn):
     roi_uid_map = _ro_uid_map()
     family_done = _ro_family_done_uids(conn, roi_uid_map)
     for plat in RO_PLATFORMS:
+        cfg = accounts.get_checkin_config(conn, plat)
+        if not cfg.get("enabled"):
+            continue
+        max_retries = int(cfg.get("max_retries", 0))
+        interval = int(cfg.get("retry_interval", 5)) * 60
         for acc in _ro_accounts(plat):
             aid = str(acc.get("id") or "")
             if not aid:
@@ -482,9 +542,11 @@ def _tick(conn):
             _maybe_auto_open_xhx_claim(conn, plat, aid, res)
             if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
                 family_done.add(uid)
-            _ro_persist(conn, plat, aid, acc.get("name") or aid, res, "auto")
+            _ro_persist(conn, plat, aid, acc.get("name") or aid, res, "auto", acc=acc)
             if res.get("ok") and res.get("status") != "inactive":
                 _retry_pop(key)
+            elif res.get("terminal"):
+                _retry_stop(key, today, max_retries)
             elif res.get("status") == "inactive" and plat in _RETRY_INACTIVE_PLATFORMS:
                 # 活动可能稍后才开放：窗口内继续按间隔重试，不写入今日终态。
                 if cur_min >= int(cfg.get("window_end") or 1440):

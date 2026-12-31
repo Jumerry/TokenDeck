@@ -13,7 +13,10 @@ from datetime import date, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 
-from . import account_switch, accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, xiaohuanxiong
+from . import (account_switch, accounts, apps, checkin_migration, cockpit, convert, huaweiyundao,
+               instances, logs as logs_mod, mm, mm_oauth, model_probe, oauth_login,
+               platform_refresh, report, scheduler, sessions, store, token_keeper, trae, transfer,
+               updater, wb, xiaohuanxiong)
 from .local_http import LoopbackHTTPServer
 
 def _resolve_web_dir() -> str:
@@ -265,22 +268,34 @@ class Handler(BaseHTTPRequestHandler):
             conn = store.connect()
             try:
                 ameta = store.account_meta(conn)
+                recency = store.account_recency(conn)
                 current_uids = report.current_account_uids()
+                current_idents = report.current_account_identities()
                 managed = []
                 for a in accounts.list_accounts(conn):
                     m = ameta.get(f"{a['platform']}::{a['id']}") or {}
-                    item = {**a, "alias": m.get("alias") or "", "tag": m.get("tag") or ""}
+                    rec = recency.get(f"{a['platform']}::{a['id']}") or {}
+                    item = {**a, "alias": m.get("alias") or "",
+                            "tag": m.get("tag") or "",
+                            "tags": list(m.get("tags") or ([m["tag"]] if m.get("tag") else [])),
+                            "last_used": int(rec.get("last_used") or 0),
+                            "last_switched_at": int(rec.get("last_switched_at") or 0)}
                     cd = item.get("credit_detail") if isinstance(item.get("credit_detail"), dict) else {}
                     monthly = cd.get("monthly") if isinstance(cd.get("monthly"), dict) else {}
                     item["reset_at"] = cd.get("reset_at") or monthly.get("reset_at") or monthly.get("expire_at") or None
                     item["current"] = report.account_is_current(
-                        item.get("platform"), item.get("id"), item.get("uid"), current_uids)
+                        item.get("platform"), item.get("id"), item.get("uid"), current_uids,
+                        enterprise_id=item.get("enterprise_id"),
+                        current_identities=current_idents)
                     managed.append(item)
+                managed.sort(key=lambda x: -int(x.get("last_used") or 0))
                 hidden = store.hidden_ro_accounts(conn)
                 cockpit_view = []
                 for plat, rows in store.load_accounts(conn).items():
                     if hidden:
                         rows = [r for r in rows if f"{plat}::{r['account_id']}" not in hidden]
+                    rows = sorted(rows, key=lambda r: -int(
+                        (recency.get(f"{plat}::{r.get('account_id')}") or {}).get("last_used") or 0))
                     cockpit_view.append({"platform": plat, "label": report.label(plat), "count": len(rows),
                                          "names": [r["name"] for r in rows]})
                 cockpit_view.sort(key=lambda x: -x["count"])
@@ -327,12 +342,95 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/export/accounts":
             plat = (qs.get("platform") or [""])[0]
+            ids_raw = (qs.get("ids") or [""])[0]
             conn = store.connect()
             try:
-                res = transfer.export_accounts(conn, plat)
+                res = transfer.export_accounts(conn, plat, ids=ids_raw or None)
             finally:
                 conn.close()
             self._json(res)
+            return
+
+        if path == "/api/accounts/usage/recent":
+            plat = (qs.get("platform") or [""])[0]
+            acc_id = (qs.get("account_id") or [""])[0]
+            self._usage_recent(plat, acc_id)
+            return
+
+        if path == "/api/accounts/usage/enterprise":
+            plat = (qs.get("platform") or [""])[0]
+            acc_id = (qs.get("account_id") or [""])[0]
+            self._usage_enterprise(plat, acc_id)
+            return
+
+        if path == "/api/accounts/usage/credit-packages":
+            plat = (qs.get("platform") or [""])[0]
+            acc_id = (qs.get("account_id") or [""])[0]
+            codes_raw = (qs.get("package_codes") or [""])[0]
+            codes = [c for c in codes_raw.split(",") if c.strip()]
+            expired = (qs.get("expired") or ["0"])[0] in ("1", "true", "yes")
+            try:
+                page = int((qs.get("page") or ["1"])[0] or 1)
+            except (TypeError, ValueError):
+                page = 1
+            locale = (qs.get("locale") or ["zh"])[0]
+            self._usage_credit_packages(plat, acc_id, codes, expired, page, locale)
+            return
+
+        if path == "/api/quota-alert/config":
+            conn = store.connect()
+            try:
+                self._json({"ok": True, "config": wb.quota_alert_config(conn)})
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/quota-alert/list":
+            conn = store.connect()
+            try:
+                self._json({"ok": True, "alerts": wb.quota_alerts(conn),
+                            "config": wb.quota_alert_config(conn)})
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/token-keeper/config":
+            conn = store.connect()
+            try:
+                self._json({"ok": True, "config": token_keeper.get_config(conn)})
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/token-keeper/status":
+            conn = store.connect()
+            try:
+                self._json(token_keeper.status(conn))
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/workbuddy/instances":
+            try:
+                plat = (qs.get("platform") or ["workbuddy"])[0]
+                self._json(instances.list_instances(plat))
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:
+                self._json({"ok": False, "error": str(exc)}, 500)
+            return
+
+        if path == "/api/checkin/migrate-status":
+            conn = store.connect()
+            try:
+                raw = store.meta_get(conn, checkin_migration.MIGRATED_KEY)
+            finally:
+                conn.close()
+            try:
+                status = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                status = {}
+            self._json({"ok": True, "migrated": bool(status), "status": status})
             return
 
         if path == "/api/accounts/trae/login/poll":
@@ -412,11 +510,12 @@ class Handler(BaseHTTPRequestHandler):
                 today = date.today().isoformat()
                 schedules = {}
                 for plat in scheduler.RO_PLATFORMS:
+                    plat_cfg = accounts.get_checkin_config(conn, plat)
                     for acc in scheduler._ro_accounts(plat, force=False):
                         aid = str(acc.get("id") or "")
                         if not aid:
                             continue
-                        minute = accounts.ensure_ro_schedule(conn, plat, aid, cfg)
+                        minute = accounts.ensure_ro_schedule(conn, plat, aid, plat_cfg)
                         schedules[f"{plat}::{aid}"] = {"minute": minute, "date": today}
                 self._json({"stats": report.checkin_stats(conn),
                             "config": cfg,
@@ -468,9 +567,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/checkin/config":
+            plat = (qs.get("platform") or [""])[0].strip()
             conn = store.connect()
             try:
-                self._json(accounts.get_checkin_config(conn))
+                self._json(accounts.get_checkin_config(conn, plat or None))
             finally:
                 conn.close()
             return
@@ -489,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
 
             conn = store.connect()
             try:
-                for l in store.account_checkin_logs(conn, acc_id, 60):
+                for l in store.account_checkin_logs(conn, acc_id, 60, platform=plat):
                     d = l.get("date") or str(l.get("ts") or "")[:10]
                     rec = {"date": d, "status": l.get("status") or "", "credit": l.get("credit"),
                            "message": l.get("message") or "", "at": str(l.get("ts") or "")[11:19],
@@ -649,7 +749,7 @@ class Handler(BaseHTTPRequestHandler):
                 str(payload.get("key") or ""),
                 granted_points=payload.get("granted_points"),
                 available_points=payload.get("available_points"),
-                already=bool(payload.get("already")),
+                already=wb._as_bool(payload.get("already"), False),
             )
             self._json(res, 200 if res.get("ok") else 400)
             return
@@ -732,8 +832,10 @@ class Handler(BaseHTTPRequestHandler):
                 conn = store.connect()
                 try:
                     try:
-                        info = report.sync(conn, with_quota=bool(payload.get("quota") or payload.get("refresh")),
-                                           refresh_quota=bool(payload.get("refresh")))
+                        quota_flag = (wb._as_bool(payload.get("quota"), False)
+                                      or wb._as_bool(payload.get("refresh"), False))
+                        info = report.sync(conn, with_quota=quota_flag,
+                                           refresh_quota=wb._as_bool(payload.get("refresh"), False))
                     except Exception as exc:
                         info = {"ok": False, "warnings": [f"同步失败：{exc}"], "error": str(exc)}
                 finally:
@@ -1055,7 +1157,8 @@ class Handler(BaseHTTPRequestHandler):
             conn = store.connect()
             try:
                 item = store.set_account_meta(conn, plat, acc_id,
-                                              payload.get("alias"), payload.get("tag"))
+                                              payload.get("alias"), payload.get("tag"),
+                                              payload.get("tags"))
             finally:
                 conn.close()
             self._json({"ok": True, "meta": item})
@@ -1120,10 +1223,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/export/save":
             plat = str(payload.get("platform") or trae.PLATFORM)
-            masked = bool(payload.get("masked"))
+            masked = wb._as_bool(payload.get("masked"), False)
+            ids = payload.get("ids")
             conn = store.connect()
             try:
-                res = transfer.save_export(conn, plat, masked=masked)
+                res = transfer.save_export(conn, plat, masked=masked, ids=ids)
             finally:
                 conn.close()
             self._json(res, 200 if res.get("ok") else 400)
@@ -1187,9 +1291,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/checkin/config":
+            plat = str((payload or {}).get("platform") or "").strip()
             conn = store.connect()
             try:
-                cfg, err = accounts.set_checkin_config(conn, payload or {})
+                cfg, err = accounts.set_checkin_config(
+                    conn, payload or {}, platform=plat or None)
             finally:
                 conn.close()
             if err:
@@ -1288,7 +1394,8 @@ class Handler(BaseHTTPRequestHandler):
             src = str(payload.get("source") or "").strip()
             conn = store.connect()
             try:
-                res = convert.sync_accounts(conn, src, with_quota=bool(payload.get("with_quota", True)))
+                res = convert.sync_accounts(
+                    conn, src, with_quota=wb._as_bool(payload.get("with_quota"), True))
             finally:
                 conn.close()
             self._json(res, 200 if res.get("ok") else 400)
@@ -1384,7 +1491,7 @@ class Handler(BaseHTTPRequestHandler):
             if "enabled" not in payload:
                 self._json({"ok": False, "error": "缺少 enabled 参数"}, 400)
                 return
-            res = sessions.set_sync_config(bool(payload.get("enabled")))
+            res = sessions.set_sync_config(wb._as_bool(payload.get("enabled"), False))
             self._json(res, 200 if res.get("ok") else 400)
             return
 
@@ -1406,6 +1513,269 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "不支持的同步平台"}, 400)
                 return
             self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/accounts/token":
+            plat = str(payload.get("platform") or "").strip()
+            token = str(payload.get("access_token") or payload.get("token") or "")
+            conn = store.connect()
+            try:
+                res = oauth_login.add_with_token(conn, plat, token)
+            except Exception as exc:
+                self._json({"ok": False, "error": str(exc)}, 500)
+                return
+            finally:
+                conn.close()
+            ok = res.get("status") == "done"
+            self._json({"ok": ok, **res}, 200 if ok else 400)
+            return
+
+        if path == "/api/accounts/refresh-token":
+            plat = str(payload.get("platform") or "").strip()
+            aid = str(payload.get("account_id") or "").strip()
+            try:
+                if aid:
+                    res = wb.refresh_account_token(plat, aid)
+                else:
+                    res = wb.refresh_all_tokens(plat)
+            except Exception as exc:
+                res = {"ok": False, "error": f"刷新登录凭据失败：{exc}"}
+            if res.get("ok"):
+                try:
+                    wb.clear_cache(plat)
+                except Exception:
+                    pass
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/accounts/delete":
+            plat = str(payload.get("platform") or "").strip()
+            ids = payload.get("ids") or payload.get("account_ids") or []
+            if isinstance(ids, str):
+                ids = [x.strip() for x in ids.replace("，", ",").split(",") if x.strip()]
+            if not plat or not isinstance(ids, list):
+                self._json({"ok": False, "error": "缺少参数"}, 400)
+                return
+            conn = store.connect()
+            try:
+                managed_deleted: list[str] = []
+                remaining: list[str] = []
+                for aid in ids:
+                    aid = str(aid).strip()
+                    if not aid:
+                        continue
+                    managed = accounts.get_account(conn, aid)
+                    if (managed and str(managed.get("platform") or "") == plat
+                            and accounts.delete_account(conn, aid)):
+                        managed_deleted.append(aid)
+                    else:
+                        remaining.append(aid)
+                imported = store.delete_imported_accounts(conn, plat, remaining) if remaining else {
+                    "deleted": [], "missing": []}
+                if managed_deleted or imported.get("deleted"):
+                    wb.clear_cache()
+                    try:
+                        report.sync_platform(conn, plat)
+                    except Exception:
+                        pass
+            finally:
+                conn.close()
+            deleted = managed_deleted + list(imported.get("deleted") or [])
+            self._json({"ok": bool(deleted), "platform": plat, "deleted": deleted,
+                        "missing": list(imported.get("missing") or [])})
+            return
+
+        if path == "/api/accounts/usage/recent":
+            self._usage_recent(str(payload.get("platform") or ""),
+                               str(payload.get("account_id") or ""))
+            return
+
+        if path == "/api/accounts/usage/enterprise":
+            self._usage_enterprise(str(payload.get("platform") or ""),
+                                   str(payload.get("account_id") or ""))
+            return
+
+        if path == "/api/accounts/usage/credit-packages":
+            codes = payload.get("package_codes")
+            if isinstance(codes, str):
+                codes = [c for c in codes.split(",") if c.strip()]
+            elif not isinstance(codes, list):
+                codes = []
+            try:
+                page = int(payload.get("page") or 1)
+            except (TypeError, ValueError):
+                page = 1
+            self._usage_credit_packages(
+                str(payload.get("platform") or ""),
+                str(payload.get("account_id") or ""),
+                [str(c) for c in codes if str(c or "").strip()],
+                wb._as_bool(payload.get("expired"), False),
+                page,
+                str(payload.get("locale") or "zh"),
+            )
+            return
+
+        if path == "/api/quota-alert/config":
+            conn = store.connect()
+            try:
+                cfg, err = wb.set_quota_alert_config(conn, payload)
+            finally:
+                conn.close()
+            if err:
+                self._json({"ok": False, "error": err}, 400)
+                return
+            self._json({"ok": True, "config": cfg})
+            return
+
+        if path == "/api/quota-alert/clear":
+            conn = store.connect()
+            try:
+                wb.clear_quota_alerts(conn)
+            finally:
+                conn.close()
+            self._json({"ok": True, "alerts": []})
+            return
+
+        if path == "/api/quota-alert/run":
+            conn = store.connect()
+            try:
+                alerts = wb.run_quota_alert_if_needed(conn)
+            finally:
+                conn.close()
+            self._json({"ok": True, "alerts": alerts})
+            return
+
+        if path == "/api/token-keeper/config":
+            conn = store.connect()
+            try:
+                cfg = token_keeper.set_config(conn, payload)
+            finally:
+                conn.close()
+            self._json({"ok": True, "config": cfg})
+            return
+
+        if path == "/api/token-keeper/run":
+            res = token_keeper.run_cycle(force=wb._as_bool(payload.get("force"), True))
+            self._json(res)
+            return
+
+        if path == "/api/models/cloud":
+            try:
+                res = model_probe.fetch_cloud_models(str(payload.get("platform") or ""),
+                                                     str(payload.get("account_id") or ""))
+            except ValueError as exc:
+                res = {"ok": False, "error": str(exc)}
+            except Exception as exc:
+                res = {"ok": False, "error": f"模型列表查询失败：{exc}"}
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/models/free-quota":
+            try:
+                res = model_probe.fetch_model_free_quota(str(payload.get("platform") or ""),
+                                                         str(payload.get("account_id") or ""),
+                                                         str(payload.get("model") or ""))
+            except ValueError as exc:
+                res = {"ok": False, "error": str(exc)}
+            except Exception as exc:
+                res = {"ok": False, "error": f"模型额度查询失败：{exc}"}
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/models/probe":
+            try:
+                res = model_probe.probe_model(
+                    str(payload.get("platform") or ""),
+                    str(payload.get("account_id") or ""),
+                    str(payload.get("model") or ""),
+                    keep_conversation=wb._as_bool(payload.get("keepConversation"), False),
+                )
+            except Exception as exc:
+                res = {"status": "error", "message": f"模型探测失败：{exc}"}
+            self._json(res)
+            return
+
+        if path == "/api/workbuddy/instances":
+            plat = str(payload.get("platform") or "workbuddy")
+            try:
+                res = instances.create_instance(payload, plat)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"创建实例失败：{exc}"}, 500)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/workbuddy/instances/update":
+            plat = str(payload.get("platform") or "workbuddy")
+            try:
+                res = instances.update_instance(payload, plat)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"更新实例失败：{exc}"}, 500)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/workbuddy/instances/start":
+            plat = str(payload.get("platform") or "workbuddy")
+            try:
+                res = instances.start_instance(payload, plat)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"启动实例失败：{exc}"}, 500)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/workbuddy/instances/stop":
+            plat = str(payload.get("platform") or "workbuddy")
+            try:
+                res = instances.stop_instance(payload, plat)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"停止实例失败：{exc}"}, 500)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/workbuddy/instances/delete":
+            plat = str(payload.get("platform") or "workbuddy")
+            try:
+                res = instances.delete_instance(payload, plat)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"删除实例失败：{exc}"}, 500)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/checkin/logs/clear":
+            conn = store.connect()
+            try:
+                deleted = store.clear_checkin_logs(conn)
+            finally:
+                conn.close()
+            self._json({"ok": True, "deleted": deleted})
+            return
+
+        if path == "/api/checkin/migrate-legacy":
+            conn = store.connect()
+            try:
+                res = checkin_migration.migrate_legacy(conn)
+            finally:
+                conn.close()
+            self._json(res)
             return
 
         # /api/accounts/<id>/<action>
@@ -1439,7 +1809,67 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({"ok": True})
             return
+        if parts[:3] == ["api", "workbuddy", "instances"]:
+            qs = urllib.parse.parse_qs(parsed.query)
+            instance_id = (qs.get("id") or (parts[3] if len(parts) > 3 else [""]))[0]
+            plat = (qs.get("platform") or ["workbuddy"])[0]
+            payload = {"id": instance_id}
+            if "removeFiles" in qs:
+                payload["removeFiles"] = (qs.get("removeFiles") or ["1"])[0] != "0"
+            try:
+                res = instances.delete_instance(payload, plat)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"删除实例失败：{exc}"}, 500)
+                return
+            self._json(res)
+            return
         self._json({"error": "not found"}, 404)
+
+    def _usage_account(self, platform: str, account_id: str) -> dict | None:
+        if platform not in wb.SUPPORTED or not account_id:
+            return None
+        try:
+            return wb.find_account(platform, account_id, force=True)
+        except Exception:
+            return None
+
+    def _usage_recent(self, platform: str, account_id: str) -> None:
+        acc = self._usage_account(platform, account_id)
+        if not acc:
+            self._json({"ok": False, "error": "未找到该账号"}, 404)
+            return
+        items = wb.fetch_recent_credit_usage(acc, platform)
+        if items is None:
+            self._json({"ok": False, "error": "最近积分消耗查询失败"}, 502)
+            return
+        self._json({"ok": True, "platform": platform, "account_id": account_id, "items": items})
+
+    def _usage_enterprise(self, platform: str, account_id: str) -> None:
+        acc = self._usage_account(platform, account_id)
+        if not acc:
+            self._json({"ok": False, "error": "未找到该账号"}, 404)
+            return
+        body = wb.fetch_enterprise_usage(acc, platform)
+        if body is None:
+            self._json({"ok": False, "error": "企业用量查询失败"}, 502)
+            return
+        self._json({"ok": True, "platform": platform, "account_id": account_id, "data": body})
+
+    def _usage_credit_packages(self, platform: str, account_id: str, package_codes: list[str],
+                               expired: bool, page: int, locale: str) -> None:
+        acc = self._usage_account(platform, account_id)
+        if not acc:
+            self._json({"ok": False, "error": "未找到该账号"}, 404)
+            return
+        res = wb.fetch_credit_packages(acc, platform, package_codes, expired, page, locale)
+        if not isinstance(res, dict):
+            self._json({"ok": False, "error": "积分包查询失败"}, 502)
+            return
+        self._json({"ok": True, "platform": platform, "account_id": account_id,
+                    "items": res.get("items") or [], "hasMore": bool(res.get("hasMore"))})
 
     def _account_action(self, acc_id: str, action: str, payload: dict):
         conn = store.connect()
@@ -1500,7 +1930,7 @@ class Handler(BaseHTTPRequestHandler):
                         window_end=we,
                         max_retries=payload.get("max_retries"),
                         retry_interval=payload.get("retry_interval"),
-                        reschedule=bool(payload.get("reschedule")),
+                        reschedule=wb._as_bool(payload.get("reschedule"), False),
                     )
                 except (TypeError, ValueError):
                     self._json({"error": "参数格式不正确"}, 400)
@@ -1539,8 +1969,17 @@ def serve(port: int = 8765):
     if os.environ.get("TOKENDECK_NO_BACKGROUND") != "1":
         scheduler.start()
         platform_refresh.start()
+        token_keeper.start()
         trae.cleanup_sessions()
         sessions.start_sync_watcher()
+        try:
+            conn = store.connect()
+            try:
+                checkin_migration.migrate_legacy(conn)
+            finally:
+                conn.close()
+        except Exception:
+            pass
         try:
             sessions.prune_session_backups()
         except Exception:

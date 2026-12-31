@@ -26,7 +26,10 @@ import sys
 import threading
 import time
 
-from . import aesgcm, ospaths, report, sessions, store, wb, wb_session_sync, wb_switch, winapi
+from . import (
+    aesgcm, codebuddy_ext, ospaths, report, sessions, store, wb, wb_session_sync, wb_switch,
+    winapi,
+)
 from .backup_retention import backup_base_dir
 
 PLATFORMS = ("codebuddy_cn", "codebuddy")
@@ -85,7 +88,18 @@ def _db_candidates(platform: str) -> list[str]:
             for name in _CONFIG[platform]["app_dirs"]]
 
 
-def _db_path(platform: str) -> str:
+def _db_path(platform: str, user_data_dir: str | None = None) -> str:
+    if user_data_dir:
+        root = os.path.abspath(os.path.expanduser(str(user_data_dir)))
+        candidates = [
+            os.path.join(root, "User", "globalStorage", "state.vscdb"),
+            os.path.join(root, "globalStorage", "state.vscdb"),
+            os.path.join(root, "state.vscdb"),
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        return candidates[0]
     candidates = _db_candidates(platform)
     for path in candidates:
         if os.path.isfile(path):
@@ -93,11 +107,39 @@ def _db_path(platform: str) -> str:
     return candidates[0]
 
 
-def _shared_auth_paths(platform: str) -> list[str]:
+def _shared_auth_paths(platform: str, user_data_dir: str | None = None) -> list[str]:
     """共享登录文件（CodeBuddyExtension/Data/Public/auth）；写回时保持与 state.vscdb 一致。"""
+    if user_data_dir:
+        return []
     names = wb.SHARED_AUTH_FILES.get(platform) or ()
     base = wb.SHARED_AUTH_DIR
     return [os.path.join(base, name) for name in names]
+
+
+def _inject_extensions(platform: str, account: dict,
+                       user_data_dir: str | None = None) -> dict | None:
+    """CodeBuddy CN 同步写入 VS Code / JetBrains 扩展登录态（失败不阻断桌面切号）。"""
+    if platform != "codebuddy_cn" or user_data_dir:
+        return None
+    try:
+        return codebuddy_ext.inject_account(account)
+    except Exception as exc:
+        return {"ok": False, "written": [], "errors": [
+            {"target": "extensions", "path": "", "error": str(exc)}
+        ]}
+
+
+def _extension_errors(res) -> list[str]:
+    if not isinstance(res, dict):
+        return []
+    out = []
+    for item in res.get("errors") or []:
+        if not isinstance(item, dict):
+            continue
+        target = _text(item.get("target")) or "扩展"
+        err = _text(item.get("error")) or "写入失败"
+        out.append(f"{target} 扩展登录态写入失败：{err}")
+    return out
 
 
 def _mac_password(service: str) -> str:
@@ -151,9 +193,9 @@ def _windows_aes_key(db_path: str) -> bytes:
 
 def _encrypt_blob(plaintext: bytes, db_path: str, platform: str) -> bytes:
     if _crypto_platform() == "darwin":
-        from . import codearts_crypto
+        from . import local_crypto
         password = _mac_password(_CONFIG[platform]["keychain_service"])
-        return codearts_crypto.electron_safe_storage_encrypt(plaintext, password)
+        return local_crypto.electron_safe_storage_encrypt(plaintext, password)
     if os.name == "nt":
         key = _windows_aes_key(db_path)
         nonce = os.urandom(12)
@@ -165,9 +207,9 @@ def _decrypt_blob(blob: bytes, db_path: str, platform: str) -> bytes:
     if blob[:3] not in (b"v10", b"v11"):
         return blob
     if _crypto_platform() == "darwin":
-        from . import codearts_crypto
+        from . import local_crypto
         password = _mac_password(_CONFIG[platform]["keychain_service"])
-        return codearts_crypto.electron_safe_storage_decrypt(blob, [password])
+        return local_crypto.electron_safe_storage_decrypt(blob, [password])
     if os.name == "nt" and blob[:3] == b"v10":
         key = _windows_aes_key(db_path)
         nonce, ciphertext = blob[3:15], blob[15:]
@@ -273,38 +315,132 @@ def _is_current(session: dict | None, account: dict) -> bool:
             and refresh == _text(account.get("refresh_token")))
 
 
-def _profile(account: dict, base_session: dict | None) -> dict:
+def _adopt_newer_client_login(platform: str, account: dict, session: dict | None) -> bool:
+    """客户端刚轮换过同一账号的登录态时，先采纳并回写账号库。
+
+    对齐 Cockpit ``adopt_newer_login``：只接受同一账号、同一租户且完整的新凭据，
+    避免切回当前账号时用账号库里的旧 refresh token 覆盖客户端刚轮换好的登录态。
+    """
+    if not isinstance(session, dict) or not _same_identity(session, account):
+        return False
+    try:
+        fields = wb._desktop_auth_fields(session, platform=platform)
+    except Exception:
+        fields = {}
+    access = _text(fields.get("access_token"))
+    refresh = _text(fields.get("refresh_token"))
+    if not access or not refresh:
+        return False
+    exp = _millis(fields.get("expires_at"))
+    if not exp or exp <= int(time.time() * 1000):
+        return False
+    if access == _text(account.get("access_token")) and refresh == _text(account.get("refresh_token")):
+        return False
+    acc_last = _millis(account.get("last_refresh_time"))
+    cli_last = _millis(fields.get("last_refresh_time"))
+    if acc_last and cli_last:
+        newer = cli_last > acc_last
+    else:
+        newer = exp > _millis(account.get("expires_at"))
+    if not newer:
+        return False
+    account["access_token"] = access
+    account["refresh_token"] = refresh
+    account["token_type"] = _text(fields.get("token_type")) or _text(account.get("token_type")) or "Bearer"
+    account["expires_at"] = exp // 1000 if exp >= 10 ** 11 else exp
+    if fields.get("refresh_expires_at"):
+        account["refresh_expires_at"] = int(fields.get("refresh_expires_at") or 0)
+    if _text(fields.get("domain")):
+        account["domain"] = _text(fields.get("domain"))
+    if _text(fields.get("last_refresh_time")) or fields.get("last_refresh_time"):
+        account["last_refresh_time"] = int(fields.get("last_refresh_time") or 0)
+    account["auth_raw"] = copy.deepcopy(session)
+    if isinstance(session.get("account"), dict):
+        account["profile_raw"] = copy.deepcopy(session["account"])
+    wb._persist_imported(platform, account)
+    wb.clear_cache(platform)
+    return True
+
+
+def _profile(account: dict, base_session: dict | None,
+             raw_profile: dict | None = None) -> dict:
     uid = _text(account.get("uid"))
     name = _text(account.get("name")) or _text(account.get("email")) or uid
     email = _text(account.get("email"))
     enterprise_id = _text(account.get("enterprise_id"))
     enterprise_name = _text(account.get("enterprise_name"))
-    profile = {}
+    profile = copy.deepcopy(raw_profile) if isinstance(raw_profile, dict) else {}
     base_account = (base_session or {}).get("account") if isinstance((base_session or {}).get("account"), dict) else {}
-    if _same_identity(base_session, account):
+    if not profile and _same_identity(base_session, account):
         profile = copy.deepcopy(base_account)
     profile.update({
         "id": uid,
         "uid": uid,
         "label": name,
         "nickname": name,
-        "pluginEnabled": True,
         "lastLogin": True,
     })
+    if "pluginEnabled" not in profile:
+        profile["pluginEnabled"] = True
     if email:
         profile["email"] = email
     if enterprise_id:
         profile["enterpriseId"] = enterprise_id
     if enterprise_name:
         profile["enterpriseName"] = enterprise_name
-    profile["type"] = _text(account.get("profile_type")) or _text(profile.get("type")) or "personal"
+    ptype = _text(account.get("profile_type")) or _text(profile.get("type"))
+    if not ptype:
+        ptype = "enterprise" if enterprise_id else "personal"
+    profile["type"] = ptype
     return profile
 
 
-def _auth_fields(account: dict, domain: str, now_ms: int) -> dict:
+def _snapshot_item(platform: str, session: dict | None, uid: str) -> dict | None:
+    """把切号前客户端当前登录态整理成可写回账号库的本机快照。"""
+    if not uid or not isinstance(session, dict):
+        return None
+    try:
+        fields = wb._desktop_auth_fields(session, platform=platform)
+    except Exception:
+        fields = {}
+    access = _text(fields.get("access_token"))
+    if not access:
+        return None
+    item = {
+        "id": wb.local_account_id(platform, uid, _text(fields.get("enterprise_id"))),
+        "uid": uid,
+        "name": _text(fields.get("name")) or uid,
+        "email": _text(fields.get("email")),
+        "access_token": access,
+        "refresh_token": _text(fields.get("refresh_token")),
+        "token_type": _text(fields.get("token_type")) or "Bearer",
+        "expires_at": int(fields.get("expires_at") or 0),
+        "refresh_expires_at": int(fields.get("refresh_expires_at") or 0),
+        "domain": _text(fields.get("domain")),
+        "profile_type": _text(fields.get("profile_type")),
+        "plan_type": _text(fields.get("plan_type")),
+        "payment_type": _text(fields.get("payment_type")),
+        "enterprise_id": _text(fields.get("enterprise_id")),
+        "enterprise_name": _text(fields.get("enterprise_name")),
+        "last_refresh_time": int(fields.get("last_refresh_time") or 0),
+        "auth_raw": copy.deepcopy(session),
+    }
+    if isinstance(session.get("account"), dict):
+        item["profile_raw"] = copy.deepcopy(session["account"])
+    return item
+
+
+def _auth_fields(account: dict, domain: str, now_ms: int,
+                 base_auth: dict | None = None) -> dict:
     expiry = _millis(account.get("expires_at"))
     refresh_expiry = _millis(account.get("refresh_expires_at"))
-    last_refresh = _millis(account.get("last_refresh_time")) or now_ms
+    if not refresh_expiry and isinstance(base_auth, dict):
+        refresh_expiry = _millis(base_auth.get("refreshExpiresAt")
+                                 or base_auth.get("refresh_expires_at"))
+    last_refresh = _millis(account.get("last_refresh_time"))
+    if not last_refresh and isinstance(base_auth, dict):
+        last_refresh = _millis(base_auth.get("lastRefreshTime"))
+    last_refresh = last_refresh or now_ms
     fields = {
         "accessToken": _text(account.get("access_token")),
         "refreshToken": _text(account.get("refresh_token")),
@@ -320,12 +456,19 @@ def _auth_fields(account: dict, domain: str, now_ms: int) -> dict:
     return fields
 
 
-def _auth(account: dict, base_session: dict | None, domain: str, now_ms: int) -> dict:
+def _auth(account: dict, base_session: dict | None, domain: str, now_ms: int,
+          raw_auth: dict | None = None) -> dict:
     auth = {}
     base_auth = (base_session or {}).get("auth") if isinstance((base_session or {}).get("auth"), dict) else {}
-    if _same_identity(base_session, account):
+    if isinstance(raw_auth, dict):
+        auth = copy.deepcopy(raw_auth)
+    elif _same_identity(base_session, account):
         auth = copy.deepcopy(base_auth)
-    auth.update(_auth_fields(account, domain, now_ms))
+    for key in _AUTH_ALIAS_KEYS:
+        auth.pop(key, None)
+    fallback = raw_auth if isinstance(raw_auth, dict) else (
+        base_auth if _same_identity(base_session, account) else None)
+    auth.update(_auth_fields(account, domain, now_ms, fallback))
     return auth
 
 
@@ -336,6 +479,43 @@ def _native_layout(session: dict | None) -> bool:
             and isinstance(session.get("auth"), dict))
 
 
+def _raw_identity(obj) -> tuple[str, str]:
+    if not isinstance(obj, dict):
+        return "", ""
+    return (_text(obj.get("uid") or obj.get("id")),
+            _text(obj.get("enterpriseId") or obj.get("enterprise_id")))
+
+
+def _profile_matches_target(profile, account: dict) -> bool:
+    """对齐 Cockpit same_profile：uid 必须存在且匹配，企业标识（含空/非空）严格一致。"""
+    if not isinstance(profile, dict):
+        return False
+    uid = _text(account.get("uid"))
+    eid = _text(account.get("enterprise_id"))
+    puid, pent = _raw_identity(profile)
+    return bool(uid and puid and puid == uid and pent == eid)
+
+
+def _target_raw_session(account: dict) -> dict | None:
+    """只接受属于目标账号（同 UID + 同租户）的原始会话快照。"""
+    raw = account.get("auth_raw")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    if "account" in raw and raw.get("account") is not None:
+        if not _profile_matches_target(raw.get("account"), account):
+            return None
+    elif any(k in raw for k in ("uid", "enterpriseId", "enterprise_id")):
+        if not _profile_matches_target(raw, account):
+            return None
+    elif raw.get("auth") is not None:
+        # 无身份字段的扁平快照只能提供过期时间提示，不能带 auth 对象。
+        return None
+    auth_obj = raw.get("auth")
+    if auth_obj is not None and not isinstance(auth_obj, dict):
+        return None
+    return raw
+
+
 def _build_session(platform: str, account: dict, base_session: dict | None,
                    now_ms: int | None = None) -> dict:
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
@@ -343,27 +523,36 @@ def _build_session(platform: str, account: dict, base_session: dict | None,
     access = _text(account.get("access_token"))
     refresh = _text(account.get("refresh_token"))
     expiry = _millis(account.get("expires_at"))
-    base_auth = (base_session or {}).get("auth") if isinstance((base_session or {}).get("auth"), dict) else {}
-    domain = account.get("domain") or base_auth.get("domain") or wb.DEFAULT_HOST.get(platform, "")
-    profile = _profile(account, base_session)
-    accounts = [profile]
-    base_accounts = (base_session or {}).get("accounts") \
-        if isinstance((base_session or {}).get("accounts"), list) else []
-    for row in base_accounts:
-        if isinstance(row, dict) and wb_switch._same_profile(row, profile):
-            merged = copy.deepcopy(row)
-            merged.update(profile)
-            accounts = [merged]
-            break
-    if platform == "codebuddy_cn" and _native_layout(base_session):
-        # 保留当前 auth 上的 scope / sessionState 等授权字段，只替换令牌与有效期，
+    raw = _target_raw_session(account)
+    layout_source = raw if raw is not None else base_session
+    raw_auth = None
+    raw_profile = None
+    if raw is not None:
+        raw_auth = raw.get("auth") if isinstance(raw.get("auth"), dict) else {}
+        raw_profile = raw.get("account") if isinstance(raw.get("account"), dict) else None
+    candidate_profile = account.get("profile_raw")
+    if (isinstance(candidate_profile, dict) and candidate_profile
+            and _profile_matches_target(candidate_profile, account)):
+        raw_profile = candidate_profile
+    base_auth = (layout_source or {}).get("auth") if isinstance((layout_source or {}).get("auth"), dict) else {}
+    domain = (account.get("domain") or (raw_auth or {}).get("domain")
+              or base_auth.get("domain") or wb.DEFAULT_HOST.get(platform, ""))
+    profile = _profile(account, base_session, raw_profile=raw_profile)
+    profile_source = raw if raw is not None else base_session
+    accounts = wb_switch._profiles(profile_source, "accounts", profile)
+    if platform == "codebuddy_cn" and (
+            (raw is not None and _native_layout(raw))
+            or (raw is None and _native_layout(base_session))):
+        # 保留目标账号/当前 auth 上的 scope / sessionState 等授权字段，只替换令牌与有效期，
         # 与 Cockpit build_default_client_session_json 的 native 分支一致。
         auth = copy.deepcopy(base_auth)
         for key in _AUTH_ALIAS_KEYS:
             auth.pop(key, None)
-        auth.update(_auth_fields(account, domain, now_ms))
+        fallback = raw_auth if isinstance(raw_auth, dict) else (
+            base_auth if _same_identity(base_session, account) else None)
+        auth.update(_auth_fields(account, domain, now_ms, fallback))
         return {"account": profile, "auth": auth, "accounts": accounts}
-    auth = _auth(account, base_session, domain, now_ms)
+    auth = _auth(account, base_session, domain, now_ms, raw_auth=raw_auth)
     return {
         "id": _CONFIG[platform]["session_id"],
         "token": access,
@@ -464,14 +653,15 @@ def _prune_backups(platform: str, keep: int = 5) -> None:
 
 
 def _update_fingerprint_uid(con: sqlite3.Connection, platform: str, old_uid: str, new_uid: str) -> None:
-    if not old_uid or not new_uid or old_uid == new_uid:
+    if not new_uid:
         return
     key = _CONFIG[platform]["fingerprint_key"]
     row = con.execute("SELECT value FROM ItemTable WHERE key = ?", (key,)).fetchone()
     if not row or not row[0]:
         return
     parts = str(row[0]).split("\x1f")
-    if len(parts) >= 4 and parts[2] == old_uid:
+    # 指纹第三段是当前登录 uid；即使此前已被其他工具写成旧值，也应校正为目标账号。
+    if len(parts) >= 4 and parts[2] != new_uid:
         parts[2] = new_uid
         con.execute("UPDATE ItemTable SET value = ? WHERE key = ?", ("\x1f".join(parts), key))
 
@@ -498,8 +688,81 @@ def _write_state_db(db_path: str, platform: str, secret_value: str,
         con.close()
 
 
+def sync_refreshed_login(platform: str, before: dict, after: dict) -> bool:
+    """本工具刷新出新令牌后，若客户端当前仍使用旧凭据则回写 state.vscdb / 共享登录文件。
+
+    对齐 Cockpit ``sync_account_to_default_client``：只有客户端当前登录仍是同一账号且
+    仍是刷新前的旧令牌时才覆盖，避免顶掉客户端自行轮换的新登录态。
+    """
+    plat = _text(platform)
+    if plat not in PLATFORMS:
+        return False
+    ext_written = False
+    if plat == "codebuddy_cn":
+        try:
+            ext_result = codebuddy_ext.sync_refreshed(after, before)
+            ext_written = bool(isinstance(ext_result, dict) and ext_result.get("written"))
+        except Exception:
+            ext_written = False
+    db_path = _db_path(plat)
+    if not db_path or not os.path.isfile(db_path):
+        return ext_written
+    try:
+        current = _read_session(db_path, plat)
+    except Exception:
+        return ext_written
+    if not isinstance(current, dict) or not _same_identity(current, before):
+        return ext_written
+    try:
+        fields = wb._desktop_auth_fields(current, platform=plat)
+    except Exception:
+        return ext_written
+    b_access = _text(before.get("access_token"))
+    b_refresh = _text(before.get("refresh_token"))
+    if not b_access or _text(fields.get("access_token")) != b_access:
+        return ext_written
+    if b_refresh and _text(fields.get("refresh_token")) != b_refresh:
+        return ext_written
+    if not b_refresh and _text(fields.get("refresh_token")):
+        return ext_written
+    try:
+        session = _build_session(plat, after, current)
+        plaintext = json.dumps(session, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        secret_value = _encode_stored_value(plaintext, db_path, plat)
+    except Exception:
+        return ext_written
+    shared_paths = _shared_auth_paths(plat)
+    try:
+        db_snapshot = _read_file_set(db_path)
+        shared_snapshot = {path: _read_file_set(path)
+                           for path in shared_paths if os.path.isfile(path)}
+    except Exception:
+        return ext_written
+    try:
+        old_uid = _session_uid(current)
+        new_uid = _text(after.get("uid")) or old_uid
+        _write_state_db(db_path, plat, secret_value, old_uid, new_uid)
+        written = _read_session(db_path, plat)
+        if not _is_current(written, after):
+            raise SwitchError("回写刷新后的 WorkBuddy Code 登录态校验失败")
+        for path in shared_paths:
+            if os.path.isfile(path):
+                _write_private(path, plaintext)
+        return True
+    except Exception:
+        try:
+            _restore_file_set(db_path, db_snapshot)
+            for path in shared_paths:
+                if path in shared_snapshot:
+                    _write_private(path, shared_snapshot[path].get("", b""))
+        except Exception:
+            pass
+        return ext_written
+
+
 def switch_account(platform: str, account_id: str, *, app_override: str | None = None,
-                   launch: bool = True, stop_client: bool = True) -> dict:
+                   launch: bool = True, stop_client: bool = True,
+                   user_data_dir: str | None = None, sync_sessions: bool = True) -> dict:
     plat = _text(platform)
     if plat not in PLATFORMS:
         return {"ok": False, "error": "该平台暂不支持直接切换账号"}
@@ -507,13 +770,15 @@ def switch_account(platform: str, account_id: str, *, app_override: str | None =
         return {"ok": False, "error": "正在切换 WorkBuddy Code 账号，请稍后重试"}
     try:
         return _switch_locked(plat, account_id, app_override=app_override,
-                              launch=launch, stop_client=stop_client)
+                              launch=launch, stop_client=stop_client,
+                              user_data_dir=user_data_dir, sync_sessions=sync_sessions)
     finally:
         _SWITCH_LOCK.release()
 
 
 def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
-                   launch: bool, stop_client: bool) -> dict:
+                   launch: bool, stop_client: bool,
+                   user_data_dir: str | None = None, sync_sessions: bool = True) -> dict:
     acc_id = _text(account_id)
     if not acc_id:
         return {"ok": False, "error": "缺少账号 ID"}
@@ -531,24 +796,46 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
     except Exception as exc:
         return {"ok": False, "error": f"刷新目标账号登录凭据失败：{exc}"}
     failure = account.get("_wb_refresh_failure") or {}
-    if failure.get("kind") == "auth" or _text(account.get("quota_error")) == "WORKBUDDY_REAUTH_REQUIRED":
-        reason = _text(failure.get("message")) or _text(account.get("quota_error")) or "登录已失效"
+    quota_error = _text(account.get("quota_error"))
+    status_text = _text(account.get("cockpit_status")).lower()
+    if (failure.get("kind") == "auth"
+            or quota_error in (wb.REAUTH_REQUIRED, "REAUTH_REQUIRED")
+            or status_text in ("reauth", "reauth_required")):
+        reason = _text(failure.get("message")) or quota_error or status_text or "登录已失效"
         return {"ok": False, "error": f"目标账号登录凭据已失效，请先重新登录或重新授权后再切换（{reason}）"}
     if not _text(account.get("access_token")):
         return {"ok": False, "error": "目标账号缺少可用的 access_token，请先重新登录"}
 
-    db_path = _db_path(platform)
+    db_path = _db_path(platform, user_data_dir)
     if not os.path.isfile(db_path):
         return {"ok": False, "error": "未找到 WorkBuddy Code 客户端登录态，请先打开客户端并登录一次"}
     try:
         current = _read_session(db_path, platform)
     except SwitchError as exc:
         return {"ok": False, "error": str(exc)}
+    _adopt_newer_client_login(platform, account, current)
     if _is_current(current, account):
+        wb.save_account_raw_snapshot(
+            platform, account, current,
+            current.get("account") if isinstance(current.get("account"), dict) else None)
+        ext_res = _inject_extensions(platform, account, user_data_dir=user_data_dir)
+        if user_data_dir is None:
+            wb_switch._bind_default_instance(platform, account.get("id") or acc_id)
+        try:
+            conn = store.connect()
+            try:
+                store.touch_account_recency(conn, platform, account.get("id") or acc_id,
+                                            switched=True)
+            finally:
+                conn.close()
+        except Exception:
+            pass
         return {
             "ok": True, "platform": platform, "account_id": acc_id, "uid": uid,
             "name": _text(account.get("name")) or uid,
             "already_current": True, "stopped": False, "launched": False,
+            "extension_sync": ext_res,
+            "warning": "；".join(_extension_errors(ext_res)),
             "message": f"当前已是「{_text(account.get('name')) or uid}」",
         }
 
@@ -567,7 +854,7 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
             data["backup"] = backup
         return data
 
-    shared_paths = _shared_auth_paths(platform)
+    shared_paths = _shared_auth_paths(platform, user_data_dir)
     db_snapshot = {}
     shared_snapshot = {}
     try:
@@ -593,18 +880,31 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
         backup_dir = _backup(platform, db_path, shared_paths)
     except Exception as exc:
         return _abort(f"备份 WorkBuddy Code 登录态失败：{exc}")
-
     try:
         current = _read_session(db_path, platform)
     except SwitchError as exc:
         return _abort(str(exc), backup_dir)
-    session = _build_session(platform, account, current)
-    plaintext = json.dumps(session, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        session = _build_session(platform, account, current)
+        plaintext = json.dumps(session, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except Exception as exc:
+        return _abort(f"构建 WorkBuddy Code 登录态失败：{exc}", backup_dir)
     old_uid = _session_uid(current)
+    old_enterprise = _session_enterprise(current)
+    if old_uid and (old_uid, old_enterprise) != (uid, raw_enterprise):
+        snapshot = _snapshot_item(platform, current, old_uid)
+        if snapshot:
+            wb_switch._save_local_snapshot(platform, snapshot)
     try:
         secret_value = _encode_stored_value(plaintext, db_path, platform)
     except Exception as exc:
         return _abort(f"加密 WorkBuddy Code 登录态失败：{exc}", backup_dir)
+
+    journal_files = [db_path, db_path + "-wal", db_path + "-shm", *shared_paths]
+    try:
+        switch_journal = wb_session_sync.begin_switch_journal(platform, journal_files)
+    except Exception as exc:
+        return _abort(f"创建切号事务日志失败：{exc}", backup_dir)
 
     try:
         _write_state_db(db_path, platform, secret_value, old_uid, uid)
@@ -622,23 +922,41 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
             if _session_uid(obj) != uid:
                 raise SwitchError("写入共享登录文件后 UID 校验失败")
     except Exception as exc:
-        rollback_ok = _restore_login()
+        rollback_ok = switch_journal.rollback()
+        if not rollback_ok:
+            rollback_ok = _restore_login()
         message = str(exc) if isinstance(exc, SwitchError) else f"校验 WorkBuddy Code 登录态失败：{exc}"
         if not rollback_ok:
             message += "；恢复原登录态失败，请从备份恢复"
         return _abort(message, backup_dir)
 
-    session_sync = wb_session_sync.sync_after_switch(platform, uid, old_uid)
+    if sync_sessions:
+        try:
+            with wb_session_sync.activate_backup(switch_journal):
+                session_sync = wb_session_sync.sync_after_switch(
+                    platform, uid, old_uid,
+                    target_enterprise_id=raw_enterprise, source_enterprise_id=old_enterprise,
+                    user_data_dir=user_data_dir)
+        except Exception as exc:
+            session_sync = {"ok": False, "error": str(exc)}
+    else:
+        session_sync = None
     if session_sync is not None and (
             not isinstance(session_sync, dict) or not session_sync.get("ok")):
         err = (session_sync or {}).get("error") if isinstance(session_sync, dict) else "未知错误"
-        rollback_ok = _restore_login()
+        rollback_ok = switch_journal.rollback()
+        if not rollback_ok:
+            rollback_ok = _restore_login()
         message = f"切换已中止：本地会话同步失败：{err or '未知错误'}"
         if not rollback_ok:
             message += "；恢复原登录态失败，请从备份恢复"
         return _abort(message, backup_dir)
+    switch_journal.commit()
 
     _prune_backups(platform)
+    wb.save_account_raw_snapshot(
+        platform, account, session,
+        session.get("account") if isinstance(session.get("account"), dict) else None)
     wb.clear_cache(platform)
     try:
         report.clear_current_accounts_cache()
@@ -648,7 +966,30 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
         sessions._ACCT_CACHE.pop(platform, None)
     except Exception:
         pass
+    # 切换后共享登录文件会生成 <platform>_local_<uid> 卡片；把原导入 ID 的备注/
+    # 标签/额度/签到状态迁移过去，并把旧账号的本地 ID 迁回其导入 ID。
+    try:
+        target_local_id = wb.local_account_id(platform, uid, raw_enterprise)
+        wb_switch._migrate_account_identity(platform, account.get("id"), target_local_id)
+        if old_uid and (old_uid, old_enterprise) != (uid, raw_enterprise):
+            source_old_id = wb.local_account_id(platform, old_uid, old_enterprise)
+            source_future_id = wb_switch._find_imported_account_id(
+                platform, old_uid, old_enterprise)
+            if source_future_id and source_future_id != source_old_id:
+                wb_switch._migrate_account_identity(platform, source_old_id, source_future_id)
+    except Exception:
+        pass
+    try:
+        conn = store.connect()
+        try:
+            store.touch_account_recency(conn, platform, account.get("id") or acc_id, switched=True)
+        finally:
+            conn.close()
+    except Exception:
+        pass
     warnings: list[str] = []
+    ext_res = _inject_extensions(platform, account, user_data_dir=user_data_dir)
+    warnings.extend(_extension_errors(ext_res))
     try:
         conn = store.connect()
         try:
@@ -657,6 +998,10 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
             conn.close()
     except Exception as exc:
         warnings.append(f"刷新账号列表失败：{exc}")
+    if user_data_dir is None:
+        bind_warning = wb_switch._bind_default_instance(platform, account.get("id") or acc_id)
+        if bind_warning:
+            warnings.append(bind_warning)
 
     launched = False
     if launch:
@@ -679,6 +1024,7 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
         "launched": launched,
         "backup": backup_dir,
         "session_sync": wb_switch._session_sync_summary(session_sync, uid),
+        "extension_sync": ext_res,
         "warning": "；".join(warnings),
         "message": f"已切换到「{name}」并重启客户端" if launched else f"已切换到「{name}」",
     }

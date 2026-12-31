@@ -49,32 +49,44 @@ def _codebuddy_config_dir(h: str) -> str:
     return os.path.expanduser(os.environ.get("CODEBUDDY_CONFIG_DIR") or os.path.join(h, ".codebuddy"))
 
 
-def _plat_cfg(plat: str) -> dict:
+def _plat_cfg(plat: str, config_dir: str | None = None) -> dict:
     """按平台返回本机路径配置（每次按当前 HOME / CODEBUDDY_CONFIG_DIR 计算，便于测试隔离）。"""
     from . import ospaths
     h = _home()
     support = ospaths.app_support_base(h)
     if plat == "workbuddy":
+        cfg_root = os.path.expanduser(config_dir) if config_dir else os.path.join(h, ".workbuddy")
         return {
             "kind": "sqlite",
-            "db": os.path.join(h, ".workbuddy", "workbuddy.db"),
+            "db": os.path.join(cfg_root, "workbuddy.db"),
             "table": "sessions",
-            "root": os.path.join(h, ".workbuddy", "projects"),
-            "vscdb": os.path.join(support, "WorkBuddy", "codebuddy-sessions.vscdb"),
-            "uid_dirs": os.path.join(h, ".workbuddy"),
+            "root": os.path.join(cfg_root, "projects"),
+            "vscdb": (os.path.join(cfg_root, "codebuddy-sessions.vscdb")
+                      if config_dir else os.path.join(support, "WorkBuddy", "codebuddy-sessions.vscdb")),
+            "uid_dirs": cfg_root,
         }
     if plat == "workbuddy_ai":
+        cfg_root = os.path.expanduser(config_dir) if config_dir else os.path.join(h, ".workbuddy-ai")
         return {
             "kind": "sqlite",
-            "db": os.path.join(h, ".workbuddy-ai", "workbuddy.db"),
+            "db": os.path.join(cfg_root, "workbuddy.db"),
             "table": "sessions",
-            "root": os.path.join(h, ".workbuddy-ai", "projects"),
-            "vscdb": os.path.join(support, "WorkBuddy AI", "codebuddy-sessions.vscdb"),
-            "uid_dirs": os.path.join(h, ".workbuddy-ai"),
+            "root": os.path.join(cfg_root, "projects"),
+            "vscdb": (os.path.join(cfg_root, "codebuddy-sessions.vscdb")
+                      if config_dir else os.path.join(support, "WorkBuddy AI", "codebuddy-sessions.vscdb")),
+            "uid_dirs": cfg_root,
         }
     cb_dir = _codebuddy_config_dir(h)
     catalog_db = os.path.join(cb_dir, "codebuddy.db")
     if plat == "codebuddy_cn":
+        if config_dir:
+            root = os.path.abspath(os.path.expanduser(config_dir))
+            return {
+                "kind": "sqlite", "db": "", "table": "conversations",
+                "root": os.path.join(root, "projects"),
+                "vscdb": os.path.join(root, "codebuddy-sessions.vscdb"),
+                "history": os.path.join(root, "history.jsonl"), "uid_dirs": None,
+            }
         return {
             "kind": "sqlite",
             "db": catalog_db,
@@ -83,6 +95,14 @@ def _plat_cfg(plat: str) -> dict:
             "vscdb": os.path.join(support, "CodeBuddy CN", "codebuddy-sessions.vscdb"),
             "history": os.path.join(cb_dir, "history.jsonl"),
             "uid_dirs": None,
+        }
+    if config_dir:
+        root = os.path.abspath(os.path.expanduser(config_dir))
+        return {
+            "kind": "sqlite", "db": "", "table": "conversations",
+            "root": os.path.join(root, "projects"),
+            "vscdb": os.path.join(root, "codebuddy-sessions.vscdb"),
+            "history": os.path.join(root, "history.jsonl"), "uid_dirs": None,
         }
     return {
         "kind": "sqlite",
@@ -800,73 +820,159 @@ def _cleanup_empty_project_slug(file_path: str) -> bool:
         return False
 
 
+def _db_quick_readable(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return True
+    try:
+        con = sqlite3.connect(_sqlite_uri(path), uri=True, timeout=2)
+        try:
+            con.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            return True
+        finally:
+            con.close()
+    except Exception:
+        return False
+
+
+def _session_sources(plat: str, warnings: list[str]) -> list[tuple[dict, dict, int]]:
+    """返回 (location, cfg, priority)；扫描默认目录与多实例目录，按真实路径去重。"""
+    default_loc = ({"instanceId": "workbuddy", "instanceName": "WorkBuddy", "local": None}
+                   if plat == "workbuddy" else
+                   {"instanceId": "default", "instanceName": "Default", "local": None})
+    default_cfg = _plat_cfg(plat)
+    out: list[tuple[dict, dict, int]] = [(default_loc, default_cfg, 0)]
+    seen = {os.path.realpath(str(default_cfg.get("root") or ""))}
+    try:
+        from . import instances
+        if plat not in instances.PLATFORMS:
+            return out
+        data = instances.list_instances(plat)
+    except Exception as exc:
+        warnings.append(f"读取 {LABELS.get(plat, plat)} 实例失败：{exc}")
+        return out
+    for idx, inst in enumerate(data.get("instances") or []):
+        if inst.get("isDefault"):
+            continue
+        try:
+            root, _ = instances.resolve_runtime_dirs(inst.get("userDataDir") or "", plat)
+        except Exception as exc:
+            warnings.append(f"{inst.get('name') or '实例'}: {exc}")
+            continue
+        real = os.path.realpath(root)
+        if real in seen:
+            continue
+        seen.add(real)
+        out.append(({
+            "instanceId": str(inst.get("id") or ""),
+            "instanceName": str(inst.get("name") or "实例"),
+            "local": None,
+        }, _plat_cfg(plat, root), idx + 1))
+    return out
+
+
 def list_sessions() -> dict:
-    """汇总三个平台的本地会话（只读，不触发同步写入）。"""
+    """汇总各平台的本地会话（只读，不触发同步写入）。"""
     try:
         sync_info = get_sync_config()
     except Exception as exc:
         sync_info = {"ok": False, "error": str(exc), "platforms": {}}
-    items: list[dict] = []
+    aggregated: dict[tuple, dict] = {}
+    warnings: list[str] = []
     plat_counts: dict[str, int] = {}
     generated = time.time()
     for plat in ORDER:
-        cfg = _plat_cfg(plat)
         amap = _account_map(plat)
-        files = _session_files(cfg.get("root") or "")
-        rows = _read_sqlite_sessions(plat, cfg)
-        seen = {r["id"] for r in rows}
-        for r in _read_vscdb_sessions(cfg):
-            if r["id"] not in seen:
-                rows.append(r)
-                seen.add(r["id"])
-        pcount = 0
-        for r in rows:
-            sid = r["id"]
-            f = files.get(sid) or {}
-            blank = _is_blank_session(r, f)
-            cwd = r.get("cwd") or ""
-            st, st_label = _norm_status(r.get("status_raw"))
-            acct = amap.get(r.get("user_id") or "") or {}
-            disp_user = acct.get("alias") or acct.get("name") or ""
-            item = {
-                "platform": plat,
-                "platform_label": LABELS.get(plat, plat),
-                "id": sid,
-                "title": r.get("title") or "",
-                "cwd": cwd,
-                "workspace_name": os.path.basename(cwd.rstrip("/\\")) if cwd else "未知目录",
-                "user_id": r.get("user_id") or "",
-                "user_name": disp_user,
-                "user": disp_user or (str(r.get("user_id") or "")[:8] or "未知用户"),
-                "status": st,
-                "status_label": st_label,
-                "status_raw": str(r.get("status_raw") or ""),
-                "created_at": r.get("created_ms") or 0,
-                "updated_at": r.get("updated_ms") or 0,
-                "created_iso": _ms_to_iso(r.get("created_ms")),
-                "updated_iso": _ms_to_iso(r.get("updated_ms")),
-                "model": r.get("model") or "",
-                "transport": r.get("transport") or "",
-                "is_playground": bool(r.get("is_playground")),
-                "legacy": bool(r.get("legacy")),
-                "has_file": bool(f.get("file")),
-                "file_path": f.get("file") or "",
-                "file_size": f.get("size") or 0,
-                "has_dir": bool(f.get("has_dir")),
-                "context_used": r.get("context_used"),
-                "context_size": r.get("context_size"),
-                "credit_used": r.get("credit_used"),
-                "blank": bool(blank),
-                "blank_dir": bool(blank and _is_auto_blank_workspace_dir(cwd, plat) and _removable_empty_dir(cwd)),
-            }
-            if not item["title"]:
-                item["title"] = "（无标题）"
-            item["untitled"] = item["title"] == "（无标题）"
-            items.append(item)
-            pcount += 1
-        plat_counts[plat] = pcount
+        sources = _session_sources(plat, warnings)
+        for loc, cfg, _priority in sources:
+            db = str(cfg.get("db") or "")
+            if not _db_quick_readable(db):
+                warnings.append(f"{loc.get('instanceName')}: 无法读取会话数据库")
+            files = _session_files(cfg.get("root") or "")
+            rows = _read_sqlite_sessions(plat, cfg)
+            seen = {r["id"] for r in rows}
+            for r in _read_vscdb_sessions(cfg):
+                if r["id"] not in seen:
+                    rows.append(r)
+                    seen.add(r["id"])
+            for r in rows:
+                sid = r["id"]
+                f = files.get(sid) or {}
+                blank = _is_blank_session(r, f)
+                cwd = r.get("cwd") or ""
+                st, st_label = _norm_status(r.get("status_raw"))
+                acct = amap.get(r.get("user_id") or "") or {}
+                disp_user = acct.get("alias") or acct.get("name") or ""
+                is_local = None
+                if plat == "workbuddy":
+                    is_local = str(r.get("transport") or "local").lower() == "local"
+                location = dict(loc)
+                location["local"] = is_local
+                item = {
+                    "platform": plat,
+                    "platform_label": LABELS.get(plat, plat),
+                    "id": sid,
+                    "title": r.get("title") or "",
+                    "cwd": cwd,
+                    "workspace_name": os.path.basename(cwd.rstrip("/\\")) if cwd else "未知目录",
+                    "user_id": r.get("user_id") or "",
+                    "user_name": disp_user,
+                    "user": disp_user or (str(r.get("user_id") or "")[:8] or "未知用户"),
+                    "status": st,
+                    "status_label": st_label,
+                    "status_raw": str(r.get("status_raw") or ""),
+                    "created_at": r.get("created_ms") or 0,
+                    "updated_at": r.get("updated_ms") or 0,
+                    "created_iso": _ms_to_iso(r.get("created_ms")),
+                    "updated_iso": _ms_to_iso(r.get("updated_ms")),
+                    "model": r.get("model") or "",
+                    "transport": r.get("transport") or "",
+                    "is_playground": bool(r.get("is_playground")),
+                    "legacy": bool(r.get("legacy")),
+                    "has_file": bool(f.get("file")),
+                    "file_path": f.get("file") or "",
+                    "file_size": f.get("size") or 0,
+                    "has_dir": bool(f.get("has_dir")),
+                    "context_used": r.get("context_used"),
+                    "context_size": r.get("context_size"),
+                    "credit_used": r.get("credit_used"),
+                    "blank": bool(blank),
+                    "blank_dir": bool(blank and _is_auto_blank_workspace_dir(cwd, plat)
+                                      and _removable_empty_dir(cwd)),
+                    "locations": [location],
+                    "warnings": [],
+                }
+                if not item["title"]:
+                    item["title"] = "（无标题）"
+                item["untitled"] = item["title"] == "（无标题）"
+                key = (plat, sid, cwd if is_local else None)
+                cur = aggregated.get(key)
+                if cur is None:
+                    aggregated[key] = item
+                    continue
+                # 同一会话可能在多个实例出现：折叠为一条并记录全部来源。
+                cur["updated_at"] = max(int(cur.get("updated_at") or 0),
+                                        int(item.get("updated_at") or 0))
+                cur["updated_iso"] = _ms_to_iso(cur["updated_at"])
+                ids = {x.get("instanceId") for x in cur.get("locations") or []}
+                if location.get("instanceId") not in ids:
+                    cur.setdefault("locations", []).append(location)
+                for field in ("has_file", "has_dir"):
+                    if item.get(field):
+                        cur[field] = True
+                if item.get("context_used") is not None:
+                    cur["context_used"] = item["context_used"]
+                if item.get("context_size") is not None:
+                    cur["context_size"] = item["context_size"]
+                if item.get("credit_used") is not None:
+                    cur["credit_used"] = item["credit_used"]
+    items = list(aggregated.values())
+    for it in items:
+        if len(it.get("locations") or []) > 1:
+            it["warnings"].append("该会话同时存在于多个 WorkBuddy 实例")
     # 最近活跃的排前面
     items.sort(key=lambda x: (-(x.get("updated_at") or 0), -(x.get("created_at") or 0), x.get("id") or ""))
+    for plat in ORDER:
+        plat_counts[plat] = sum(1 for it in items if it["platform"] == plat)
     workspaces = {it["cwd"] for it in items if it.get("cwd")}
     stats = {
         "total": len(items),
@@ -887,6 +993,7 @@ def list_sessions() -> dict:
         ],
         "stats": stats,
         "items": items,
+        "warnings": warnings,
         "workbuddy_sync": sync_info,
         "sync_by_platform": sync_info.get("platforms") if isinstance(sync_info, dict) else {},
     }
@@ -1604,13 +1711,11 @@ def rebind_workspace(plat: str, old_dir: str, new_dir: str) -> dict:
         return {"ok": False, "error": "新旧工作目录相同，无需更换"}
     if plat not in ("workbuddy", "workbuddy_ai", "codebuddy_cn"):
         return {"ok": False, "error": "WorkBuddy Code 国际版暂不支持更换工作区目录"}
-    cfg = _plat_cfg(plat)
-    for label, path in (("数据库", cfg.get("db")), ("消息根目录", cfg.get("root")), ("旧版索引", cfg.get("vscdb"))):
-        if path and os.path.islink(path):
-            return {"ok": False, "error": f"{label}不能是符号链接：{path}"}
     try:
         with _SESSION_SYNC_LOCK:
             _ensure_client_idle(plat)
+            source_warnings: list[str] = []
+            sources = _session_sources(plat, source_warnings)
             all_items = list_sessions()["items"]
             targets = [
                 it for it in all_items
@@ -1621,46 +1726,81 @@ def rebind_workspace(plat: str, old_dir: str, new_dir: str) -> dict:
             ]
             if not targets:
                 return {"ok": False, "error": "此目录已没有待重绑的本地会话，请刷新列表后重试"}
-            backups = []
-            db = cfg.get("db")
+            involved = {str(loc.get("instanceId") or "")
+                        for it in targets for loc in (it.get("locations") or [])}
+            picked = [(loc, scfg) for loc, scfg, _prio in sources
+                      if str(loc.get("instanceId") or "") in involved]
+            if not picked:
+                picked = [(sources[0][0], sources[0][1])]
+            for _loc, scfg in picked:
+                for label, path in (("数据库", scfg.get("db")), ("消息根目录", scfg.get("root")),
+                                    ("旧版索引", scfg.get("vscdb"))):
+                    if path and os.path.islink(path):
+                        return {"ok": False, "error": f"{label}不能是符号链接：{path}"}
+            backups: list[str] = []
             try:
-                if db and os.path.isfile(db):
-                    b = _backup_file(db, plat)
-                    if b:
-                        backups.append(b)
-                if cfg.get("vscdb") and os.path.isfile(cfg["vscdb"]):
-                    b = _backup_file(cfg["vscdb"], plat + "-vscdb")
-                    if b:
-                        backups.append(b)
-            except Exception as exc:
-                return {"ok": False, "error": f"备份失败：{exc}"}
-            ensure_idle = lambda: _ensure_client_idle(plat)
-            try:
-                if plat in ("workbuddy", "workbuddy_ai"):
-                    res = _rebind_workbuddy(cfg, old, new, ensure_idle=ensure_idle)
-                else:
-                    sids = {it["id"] for it in targets if _safe_session_id(it["id"])}
-                    other_shared = any(
-                        it["platform"] != plat
-                        and _same_dir(it.get("cwd") or "", old)
-                        and str(it.get("transport") or "").lower() != "cloud"
-                        for it in all_items
-                    )
-                    res = _rebind_codebuddy(cfg, old, new, sids=sids, update_history=not other_shared,
-                                            ensure_idle=ensure_idle)
+                for _loc, scfg in picked:
+                    db = scfg.get("db")
+                    if db and os.path.isfile(db):
+                        b = _backup_file(db, plat)
+                        if b:
+                            backups.append(b)
+                    vscdb = scfg.get("vscdb")
+                    if vscdb and os.path.isfile(vscdb):
+                        b = _backup_file(vscdb, plat + "-vscdb")
+                        if b:
+                            backups.append(b)
             except Exception as exc:
                 # 失败不清理备份，保留操作前恢复点
-                return {"ok": False, "error": f"重绑失败：{exc}", "backups": backups}
+                return {"ok": False, "error": f"备份失败：{exc}", "backups": backups}
+            ensure_idle = lambda: _ensure_client_idle(plat)
+            sids = {it["id"] for it in targets if _safe_session_id(it["id"])}
+            other_shared = any(
+                it["platform"] != plat
+                and _same_dir(it.get("cwd") or "", old)
+                and str(it.get("transport") or "").lower() != "cloud"
+                for it in all_items
+            )
+            totals = {"db_rows": 0, "moved_files": 0, "jsonl_updated": 0,
+                      "history_updated": 0, "legacy_rows": 0, "workspace_json": 0}
+            done = 0
+            for loc, scfg in picked:
+                try:
+                    if plat in ("workbuddy", "workbuddy_ai"):
+                        try:
+                            part = _rebind_workbuddy(scfg, old, new, ensure_idle=ensure_idle)
+                        except Exception as exc:
+                            if "此目录已没有可重绑的活跃本地会话记录" in str(exc):
+                                continue
+                            raise
+                    else:
+                        is_default_source = str(loc.get("instanceId") or "") in ("", "default")
+                        part = _rebind_codebuddy(
+                            scfg, old, new, sids=sids,
+                            update_history=(not other_shared) or not is_default_source,
+                            ensure_idle=ensure_idle)
+                except Exception as exc:
+                    prefix = f"重绑失败（已处理 {done} 个来源，备份已保留）" if done else "重绑失败"
+                    return {"ok": False, "error": f"{prefix}：{exc}", "backups": backups}
+                for key in totals:
+                    if key in part:
+                        totals[key] += int(part.get(key) or 0)
+                done += 1
+            if done == 0:
+                return {"ok": False, "error": "此目录已没有待重绑的本地会话，请刷新列表后重试"}
+            res = dict(totals)
             res.update({
                 "ok": True,
                 "platform": plat,
                 "platform_label": LABELS[plat],
                 "old_dir": old,
                 "new_dir": new,
-                "rebound": int(res.get("db_rows") or 0),
+                "rebound": int(totals.get("db_rows") or 0),
                 "targets": len(targets),
                 "backups": backups,
             })
+            if source_warnings:
+                res["warnings"] = list(source_warnings)
             if backups:
                 try:
                     prune_session_backups()
@@ -1817,12 +1957,29 @@ def _delete_vscdb_rows(cfg: dict, sids: set[str]) -> tuple[int, set[str]]:
         con.close()
 
 
+def _source_roots(plat: str) -> list[str]:
+    """平台所有会话来源（默认实例 + 多实例）的项目消息根目录，按真实路径去重。"""
+    warnings: list[str] = []
+    roots: list[str] = []
+    seen: set[str] = set()
+    for _loc, cfg, _prio in _session_sources(plat, warnings):
+        root = str(cfg.get("root") or "")
+        if not root:
+            continue
+        real = os.path.realpath(root)
+        if real in seen:
+            continue
+        seen.add(real)
+        roots.append(root)
+    return roots
+
+
 def _archive_session_files(plat: str, sids: set[str]) -> dict:
     """把被删除会话在 projects 目录下的消息文件/附属目录移入备份区（可恢复，不直接永久删除）。"""
-    cfg = _plat_cfg(plat)
-    root = cfg.get("root") or ""
     out = {"files_moved": 0, "dirs_moved": 0, "backup_dir": "", "errors": []}
-    if not root or os.path.islink(root) or not os.path.isdir(root) or not sids:
+    roots = [r for r in _source_roots(plat)
+             if r and not os.path.islink(r) and os.path.isdir(r)]
+    if not roots or not sids:
         return out
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     base = os.path.join(_delete_backup_base(), "deleted", f"{ts}-{plat}")
@@ -1834,124 +1991,151 @@ def _archive_session_files(plat: str, sids: set[str]) -> dict:
         cand = f"{base}-{n}"
     base = cand
     moved_any = False
-    try:
-        slugs = os.listdir(root)
-    except OSError as exc:
-        out["errors"].append(str(exc))
-        return out
-    for slug in slugs:
-        sd = os.path.join(root, slug)
-        if os.path.islink(sd) or not os.path.isdir(sd):
-            continue
+
+    def _unique_dst(root_slug: str, name: str) -> str:
+        cand_path = os.path.join(base, root_slug, name)
+        if not os.path.lexists(cand_path):
+            return cand_path
+        suffix = 2
+        while True:
+            cand_path = os.path.join(base, f"{root_slug}~{suffix}", name)
+            if not os.path.lexists(cand_path):
+                return cand_path
+            suffix += 1
+
+    for root in roots:
         try:
-            names = os.listdir(sd)
-        except OSError:
+            slugs = os.listdir(root)
+        except OSError as exc:
+            out["errors"].append(str(exc))
             continue
-        for name in names:
-            p = os.path.join(sd, name)
-            if os.path.islink(p):
+        for slug in slugs:
+            sd = os.path.join(root, slug)
+            if os.path.islink(sd) or not os.path.isdir(sd):
                 continue
-            is_file = os.path.isfile(p)
-            is_dir = os.path.isdir(p)
-            match = False
-            if is_file and _session_name_matches(name, sids):
-                match = True
-            elif is_dir and name in sids:
-                match = True
-            if not match:
-                continue
-            dst = os.path.join(base, slug, name)
             try:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.move(p, dst)
-                moved_any = True
-                if is_dir:
-                    out["dirs_moved"] += 1
-                else:
-                    out["files_moved"] += 1
-            except Exception as exc:
-                out["errors"].append(f"{p}: {exc}")
+                names = os.listdir(sd)
+            except OSError:
+                continue
+            for name in names:
+                p = os.path.join(sd, name)
+                if os.path.islink(p):
+                    continue
+                is_file = os.path.isfile(p)
+                is_dir = os.path.isdir(p)
+                match = False
+                if is_file and _session_name_matches(name, sids):
+                    match = True
+                elif is_dir and name in sids:
+                    match = True
+                if not match:
+                    continue
+                dst = _unique_dst(slug, name)
+                try:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.move(p, dst)
+                    moved_any = True
+                    if is_dir:
+                        out["dirs_moved"] += 1
+                    else:
+                        out["files_moved"] += 1
+                except Exception as exc:
+                    out["errors"].append(f"{p}: {exc}")
     if moved_any:
         out["backup_dir"] = base
     return out
 
 
 def _delete_sessions_impl(plat: str, sids: set[str]) -> dict:
-    cfg = _plat_cfg(plat)
     with _SESSION_SYNC_LOCK:
-        backups = []
-        db = cfg.get("db")
-        vscdb = cfg.get("vscdb")
-        try:
-            if db and os.path.isfile(db):
-                b = _backup_file(db, plat)
-                if b:
-                    backups.append(b)
-            if vscdb and os.path.isfile(vscdb):
-                b = _backup_file(vscdb, plat + "-vscdb")
-                if b:
-                    backups.append(b)
-        except Exception as exc:
-            return {"ok": False, "error": f"备份失败：{exc}"}
-        table = cfg.get("table")
-        has_main = bool(db and table and os.path.isfile(db))
-        has_legacy = bool(vscdb and os.path.isfile(vscdb))
-        both = has_main and has_legacy
-        no_match = "未能在本地数据库中找到该会话记录，已取消删除"
-        if not (has_main or has_legacy):
-            return {"ok": False, "error": no_match, "backups": backups}
-        conn = None
-        restore_wal = []
-        warnings = []
+        source_warnings: list[str] = []
+        sources = _session_sources(plat, source_warnings)
+        backups: list[str] = []
+        warnings = list(source_warnings)
         db_deleted = vsc_deleted = 0
-        db_ids: set[str] = set()
-        vsc_ids: set[str] = set()
-        try:
-            _reject_symlink(db, "数据库")
-            _reject_symlink(vscdb, "旧版索引")
-            conn = sqlite3.connect(_sqlite_uri(db if has_main else vscdb, "rw"), uri=True, timeout=8)
-            conn.isolation_level = None
-            if both:
-                conn.execute("ATTACH DATABASE ? AS legacy", (_sqlite_uri(vscdb, "rw"),))
-                # SQLite 只有在两个文件都用持久回滚日志时才保证跨库原子提交。
-                for schema in ("main", "legacy"):
-                    original = conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0]
-                    mode = conn.execute(f"PRAGMA {schema}.journal_mode = DELETE").fetchone()[0]
-                    if mode != "delete":
-                        raise RuntimeError("无法取得两处数据库的写入权限，请退出对应客户端后重试")
-                    if original == "wal":
-                        restore_wal.append(schema)
-                    conn.execute(f"PRAGMA {schema}.synchronous = FULL")
-            conn.execute("BEGIN IMMEDIATE")
-            if both and any(conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete"
-                            for schema in ("main", "legacy")):
-                raise RuntimeError("会话数据库日志模式已变化，请退出对应客户端后重试")
-            if has_main:
-                db_deleted, db_ids = _delete_rows_in_conn(conn, table, sids)
-            if has_legacy:
-                vsc_deleted, vsc_ids = _vsc_delete_in_conn(conn, sids, attached=both)
-            removed_ids = db_ids | vsc_ids
-            if not removed_ids:
-                conn.rollback()
-                return {"ok": False, "error": no_match, "backups": backups, "warnings": warnings}
-            conn.commit()
-        except Exception as exc:
-            if conn is not None:
-                try:
+        removed_ids: set[str] = set()
+        no_match = "未能在本地数据库中找到该会话记录，已取消删除"
+        for _loc, cfg, _prio in sources:
+            db = cfg.get("db")
+            vscdb = cfg.get("vscdb")
+            table = cfg.get("table")
+            has_main = bool(db and table and os.path.isfile(db))
+            has_legacy = bool(vscdb and os.path.isfile(vscdb))
+            if not (has_main or has_legacy):
+                continue
+            try:
+                if has_main:
+                    b = _backup_file(db, plat)
+                    if b:
+                        backups.append(b)
+                if has_legacy:
+                    b = _backup_file(vscdb, plat + "-vscdb")
+                    if b:
+                        backups.append(b)
+            except Exception as exc:
+                return {"ok": False, "error": f"备份失败：{exc}", "backups": backups}
+            both = has_main and has_legacy
+            conn = None
+            restore_wal: list[str] = []
+            try:
+                _reject_symlink(db, "数据库")
+                _reject_symlink(vscdb, "旧版索引")
+                conn = sqlite3.connect(_sqlite_uri(db if has_main else vscdb, "rw"), uri=True, timeout=8)
+                conn.isolation_level = None
+                if both:
+                    conn.execute("ATTACH DATABASE ? AS legacy", (_sqlite_uri(vscdb, "rw"),))
+                    # SQLite 只有在两个文件都用持久回滚日志时才保证跨库原子提交。
+                    for schema in ("main", "legacy"):
+                        original = conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0]
+                        mode = conn.execute(f"PRAGMA {schema}.journal_mode = DELETE").fetchone()[0]
+                        if mode != "delete":
+                            raise RuntimeError("无法取得两处数据库的写入权限，请退出对应客户端后重试")
+                        if original == "wal":
+                            restore_wal.append(schema)
+                        conn.execute(f"PRAGMA {schema}.synchronous = FULL")
+                conn.execute("BEGIN IMMEDIATE")
+                if both and any(conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete"
+                                for schema in ("main", "legacy")):
+                    raise RuntimeError("会话数据库日志模式已变化，请退出对应客户端后重试")
+                src_db_deleted = src_vsc_deleted = 0
+                src_db_ids: set[str] = set()
+                src_vsc_ids: set[str] = set()
+                if has_main:
+                    src_db_deleted, src_db_ids = _delete_rows_in_conn(conn, table, sids)
+                if has_legacy:
+                    src_vsc_deleted, src_vsc_ids = _vsc_delete_in_conn(conn, sids, attached=both)
+                src_removed = src_db_ids | src_vsc_ids
+                if not src_removed:
                     conn.rollback()
-                except sqlite3.Error as rollback_error:
-                    warnings.append(f"无法回滚会话数据库事务：{rollback_error}")
-            return {"ok": False, "error": f"删除失败：{exc}", "backups": backups, "warnings": warnings}
-        finally:
-            if conn is not None:
-                for schema in restore_wal:
+                    continue
+                conn.commit()
+                db_deleted += src_db_deleted
+                vsc_deleted += src_vsc_deleted
+                removed_ids |= src_removed
+            except Exception as exc:
+                if conn is not None:
                     try:
-                        mode = conn.execute(f"PRAGMA {schema}.journal_mode = WAL").fetchone()[0]
-                        if mode != "wal":
-                            raise RuntimeError(f"journal_mode={mode}")
-                    except Exception as exc:
-                        warnings.append(f"无法恢复会话数据库的 WAL 模式（{schema}）：{exc}")
-                conn.close()
+                        conn.rollback()
+                    except sqlite3.Error as rollback_error:
+                        warnings.append(f"无法回滚会话数据库事务：{rollback_error}")
+                partial = f"（此前已删除 {len(removed_ids)} 条）" if removed_ids else ""
+                return {"ok": False, "error": f"删除失败：{exc}{partial}",
+                        "backups": backups, "warnings": warnings}
+            finally:
+                if conn is not None:
+                    for schema in restore_wal:
+                        try:
+                            mode = conn.execute(f"PRAGMA {schema}.journal_mode = WAL").fetchone()[0]
+                            if mode != "wal":
+                                raise RuntimeError(f"journal_mode={mode}")
+                        except Exception as exc:
+                            warnings.append(f"无法恢复会话数据库的 WAL 模式（{schema}）：{exc}")
+                    conn.close()
+        if not removed_ids:
+            res = {"ok": False, "error": no_match, "backups": backups}
+            if warnings:
+                res["warnings"] = warnings
+            return res
         archived = _archive_session_files(plat, removed_ids)
         # 账号缓存/列表缓存无需特殊清理，list_sessions 直接读本地库
         res = {

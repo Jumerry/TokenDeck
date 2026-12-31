@@ -148,6 +148,50 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
         with open(path, "rb") as fh:
             return fh.read()
 
+    def test_switch_preserves_target_raw_session_fields(self) -> None:
+        platform = "codebuddy_cn"
+        old_uid = "old-raw"
+        new_uid = "new-raw"
+        self._write_state_db(platform, self._native_session(old_uid, "old-tok", "old-ref"), old_uid)
+        raw_target = {
+            "account": {"uid": new_uid, "nickname": "Raw Nick", "type": "team",
+                        "pluginEnabled": True, "lastLogin": False,
+                        "customProfile": "keep-profile"},
+            "auth": {
+                "accessToken": "old-raw-tok", "refreshToken": "old-raw-ref",
+                "tokenType": "Bearer", "domain": "www.workbuddy.cn",
+                "expiresAt": self.future * 1000, "lastRefreshTime": self.now * 1000,
+                "scope": "custom-scope", "sessionState": "target-session-state",
+                "customGrant": "keep-grant",
+            },
+            "accounts": [{"uid": new_uid, "nickname": "Raw Nick", "type": "team",
+                          "pluginEnabled": True, "lastLogin": False}],
+        }
+        acc_id = self._save_account(
+            platform, new_uid, name="Raw Nick", access_token="new-raw-tok",
+            refresh_token="new-raw-ref", profile_type="team",
+            extra={"source": "json", "domain": "www.workbuddy.cn",
+                   "auth_raw": raw_target, "profile_raw": raw_target["account"]},
+        )
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        session = codebuddy_switch._read_session(self._db_path(platform), platform)
+        self.assertEqual(session["auth"]["accessToken"], "new-raw-tok")
+        self.assertEqual(session["auth"]["refreshToken"], "new-raw-ref")
+        self.assertEqual(session["auth"]["scope"], "custom-scope")
+        self.assertEqual(session["auth"]["sessionState"], "target-session-state")
+        self.assertEqual(session["auth"]["customGrant"], "keep-grant")
+        self.assertEqual(session["account"]["customProfile"], "keep-profile")
+        # 切换后原始会话快照写回账号库（token 同步更新）
+        conn = store.connect()
+        try:
+            rows = store.imported_accounts(conn, platform)
+        finally:
+            conn.close()
+        row = next(r for r in rows if r.get("uid") == new_uid)
+        self.assertEqual(row["extra"]["auth_raw"]["auth"]["accessToken"], "new-raw-tok")
+        self.assertEqual(row["extra"]["auth_raw"]["auth"]["sessionState"], "target-session-state")
+
     def test_codebuddy_cn_switch_keeps_native_nested_layout(self) -> None:
         platform = "codebuddy_cn"
         old_uid = "old-uid-1"
@@ -213,6 +257,162 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
         self.assertTrue(res.get("ok"), res)
         self.assertTrue(res.get("already_current"))
         self.assertEqual(self._read_bytes(self._db_path(platform)), before)
+
+    def test_switch_preserves_source_account_and_migrates_target_metadata(self) -> None:
+        platform = "codebuddy_cn"
+        old_uid = "old-local-only"
+        new_uid = "new-target-uid"
+        self._write_state_db(platform, self._native_session(old_uid, "old-tok", "old-ref"), old_uid)
+        new_id = self._save_account(platform, new_uid, name="新账号")
+        conn = store.connect()
+        try:
+            store.set_account_meta(conn, platform, new_id, alias="目标别名", tag="主力")
+            store.save_accounts(
+                conn, platform,
+                [{"id": new_id, "name": "新账号", "plan": "免费版", "tags": []}],
+                {new_id: {"status": "available", "remaining": 88, "total": 100}},
+            )
+        finally:
+            conn.close()
+
+        res = codebuddy_switch.switch_account(platform, new_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        rows = wb.read_accounts(platform, force=True)
+        by_uid = {r["uid"]: r for r in rows}
+        self.assertIn(old_uid, by_uid)
+        self.assertEqual(by_uid[old_uid]["id"], f"{platform}_local_{old_uid}")
+        self.assertEqual(by_uid[old_uid]["access_token"], "old-tok")
+        self.assertEqual(by_uid[old_uid]["refresh_token"], "old-ref")
+        target = by_uid[new_uid]
+        self.assertEqual(target["id"], f"{platform}_local_{new_uid}")
+        conn = store.connect()
+        try:
+            meta = store.account_meta(conn)
+            self.assertEqual(meta[f"{platform}::{target['id']}"]["alias"], "目标别名")
+            self.assertEqual(meta[f"{platform}::{target['id']}"]["tag"], "主力")
+            cached = {r["account_id"]: r for r in store.load_accounts(conn).get(platform, [])}
+            self.assertEqual(cached[target["id"]]["quota"]["remaining"], 88)
+        finally:
+            conn.close()
+
+    def test_switch_migrates_old_local_metadata_back_to_imported_source(self) -> None:
+        platform = "codebuddy_cn"
+        old_uid = "old-imported-source"
+        new_uid = "new-target-source"
+        self._write_state_db(platform, self._native_session(old_uid, "old-tok", "old-ref"), old_uid)
+        old_id = self._save_account(platform, old_uid)
+        new_id = self._save_account(platform, new_uid)
+        conn = store.connect()
+        try:
+            store.set_account_meta(conn, platform, f"{platform}_local_{old_uid}", alias="旧别名", tag="旧标")
+        finally:
+            conn.close()
+
+        res = codebuddy_switch.switch_account(platform, new_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        rows = wb.read_accounts(platform, force=True)
+        by_uid = {r["uid"]: r for r in rows}
+        self.assertEqual(by_uid[old_uid]["id"], old_id)
+        conn = store.connect()
+        try:
+            meta = store.account_meta(conn)
+            self.assertEqual(meta[f"{platform}::{old_id}"]["alias"], "旧别名")
+            self.assertEqual(meta[f"{platform}::{old_id}"]["tag"], "旧标")
+        finally:
+            conn.close()
+
+    def test_switch_adopts_newer_same_account_client_login(self) -> None:
+        platform = "codebuddy_cn"
+        uid = "same-uid-adopt"
+        client_session = self._native_session(uid, "client-new-tok", "client-new-ref")
+        client_session["auth"]["expiresAt"] = (self.future + 500) * 1000
+        client_session["auth"]["lastRefreshTime"] = (self.now + 100) * 1000
+        db_path = self._write_state_db(platform, client_session, uid)
+        before = self._read_bytes(db_path)
+        acc_id = self._save_account(platform, uid, access_token="lib-old-tok",
+                                    refresh_token="lib-old-ref", expires_at=self.future)
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(res.get("already_current"))
+        self.assertEqual(self._read_bytes(db_path), before)
+        conn = store.connect()
+        try:
+            rows = store.imported_accounts(conn, platform)
+        finally:
+            conn.close()
+        row = next(r for r in rows if r.get("uid") == uid)
+        self.assertEqual(row["access_token"], "client-new-tok")
+        self.assertEqual(row["refresh_token"], "client-new-ref")
+        self.assertEqual(int(row["expires_at"]), self.future + 500)
+
+    def test_switch_rewrites_older_client_token_when_library_is_newer(self) -> None:
+        platform = "codebuddy_cn"
+        uid = "same-uid-lib-newer"
+        self._write_state_db(platform, self._native_session(uid, "client-old-tok", "client-old-ref"), uid)
+        acc_id = self._save_account(
+            platform, uid,
+            access_token=f"tok-{uid}", refresh_token=f"ref-{uid}",
+            expires_at=self.future, refresh_expires_at=self.future + 86400,
+        )
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertFalse(res.get("already_current"))
+        written = codebuddy_switch._read_session(self._db_path(platform), platform)
+        self.assertEqual(written["auth"]["accessToken"], f"tok-{uid}")
+        self.assertEqual(written["auth"]["refreshToken"], f"ref-{uid}")
+
+    def test_switch_corrects_stale_fingerprint_uid(self) -> None:
+        platform = "codebuddy_cn"
+        old_uid = "old-fp"
+        new_uid = "new-fp"
+        db_path = self._write_state_db(platform, self._native_session(old_uid, "old-tok", "old-ref"), old_uid)
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "UPDATE ItemTable SET value = ? WHERE key = ?",
+                ("fp\x1fmac\x1fstale-other-uid\x1f", codebuddy_switch._CONFIG[platform]["fingerprint_key"]),
+            )
+            con.commit()
+        finally:
+            con.close()
+        acc_id = self._save_account(platform, new_uid)
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        con = sqlite3.connect(db_path)
+        try:
+            fp = con.execute(
+                "SELECT value FROM ItemTable WHERE key = ?",
+                (codebuddy_switch._CONFIG[platform]["fingerprint_key"],),
+            ).fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(fp.split("\x1f")[2], new_uid)
+
+    def test_switch_corrects_stale_fingerprint_uid_even_same_uid(self) -> None:
+        platform = "codebuddy_cn"
+        uid = "same-fp"
+        db_path = self._write_state_db(platform, self._native_session(uid, "old-tok", "old-ref"), uid)
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "UPDATE ItemTable SET value = ? WHERE key = ?",
+                ("fp\x1fmac\x1fstale-other-uid\x1f", codebuddy_switch._CONFIG[platform]["fingerprint_key"]),
+            )
+            con.commit()
+        finally:
+            con.close()
+        acc_id = self._save_account(platform, uid)
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        con = sqlite3.connect(db_path)
+        try:
+            fp = con.execute(
+                "SELECT value FROM ItemTable WHERE key = ?",
+                (codebuddy_switch._CONFIG[platform]["fingerprint_key"],),
+            ).fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(fp.split("\x1f")[2], uid)
 
     def test_invalid_target_account_is_rejected(self) -> None:
         platform = "codebuddy_cn"
@@ -326,6 +526,20 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
         self.assertEqual(res.get("session_sync"), {})
         self.assertEqual(self._catalog_owner(catalog), old_uid)
 
+    def test_switch_binds_default_instance_account(self) -> None:
+        from wooldash import instances
+        platform = "codebuddy_cn"
+        old_uid = "old-uid-bind"
+        new_uid = "new-uid-bind"
+        self._write_state_db(platform, self._native_session(old_uid, "o", "r"), old_uid)
+        self._save_account(platform, old_uid)
+        acc_id = self._save_account(platform, new_uid)
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        settings = instances.list_instances(platform)["defaultSettings"]
+        self.assertEqual(settings.get("bindAccountId"), acc_id)
+        self.assertFalse(settings.get("followLocalAccount"))
+
     def test_switch_aborts_and_rolls_back_when_session_sync_fails(self) -> None:
         platform = "codebuddy_cn"
         old_uid = "old-uid-sync-fail"
@@ -365,6 +579,83 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
         self.assertTrue(res["ok"])
         fn.assert_called_once_with("codebuddy_cn", "acc-1", app_override=None, launch=False)
         self.assertIn("codebuddy_cn", account_switch.SUPPORTED)
+
+
+    def test_target_raw_session_rejects_other_profile_or_missing_tenant(self) -> None:
+        account = {"uid": "u1", "enterprise_id": "team"}
+        good = {"account": {"uid": "u1", "enterpriseId": "team"}, "auth": {}}
+        self.assertIs(codebuddy_switch._target_raw_session(
+            {**account, "auth_raw": good}), good)
+        for bad in (
+            {"account": {"uid": "other", "enterpriseId": "team"}, "auth": {}},
+            {"account": {"uid": "u1", "enterpriseId": "other"}, "auth": {}},
+            {"account": {"uid": "u1"}, "auth": {}},
+            {"uid": "u1", "enterprise_id": "other"},
+            {"auth": {"scope": "foreign"}},
+        ):
+            self.assertIsNone(codebuddy_switch._target_raw_session(
+                {**account, "auth_raw": bad}), bad)
+        hints = {"expiresAt": 1, "refreshExpiresAt": 2}
+        self.assertIs(codebuddy_switch._target_raw_session(
+            {**account, "auth_raw": hints}), hints)
+
+    def test_switch_ignores_profile_raw_from_other_account(self) -> None:
+        platform = "codebuddy_cn"
+        old_uid = "old-profile"
+        new_uid = "new-profile"
+        self._write_state_db(platform, self._native_session(old_uid, "o", "r"), old_uid)
+        acc_id = self._save_account(
+            platform, new_uid, name="Correct Name",
+            extra={"source": "json", "domain": "www.workbuddy.cn",
+                   "profile_raw": {"uid": "stranger", "enterpriseId": "",
+                                   "nickname": "Stranger", "customProfile": "leak"}},
+        )
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        session = codebuddy_switch._read_session(self._db_path(platform), platform)
+        self.assertEqual(session["account"]["uid"], new_uid)
+        self.assertNotEqual(session["account"].get("nickname"), "Stranger")
+        self.assertNotIn("customProfile", session["account"])
+
+    def test_sync_refreshed_login_updates_state_db_and_shared_file(self) -> None:
+        platform = "codebuddy_cn"
+        uid = "same-refresh"
+        session = self._native_session(uid, "old-tok", "old-ref")
+        self._write_state_db(platform, session, uid)
+        shared = codebuddy_switch._shared_auth_paths(platform)[0]
+        os.makedirs(os.path.dirname(shared), exist_ok=True)
+        with open(shared, "w", encoding="utf-8") as fh:
+            json.dump(session, fh)
+        before = {"uid": uid, "enterprise_id": "", "access_token": "old-tok",
+                  "refresh_token": "old-ref"}
+        after = {"uid": uid, "enterprise_id": "", "access_token": "new-tok",
+                 "refresh_token": "new-ref", "expires_at": self.future,
+                 "refresh_expires_at": self.future + 100, "token_type": "Bearer",
+                 "domain": "www.workbuddy.cn"}
+        self.assertTrue(codebuddy_switch.sync_refreshed_login(platform, before, after))
+        current = codebuddy_switch._read_session(self._db_path(platform), platform)
+        self.assertEqual(current["auth"]["accessToken"], "new-tok")
+        self.assertEqual(current["auth"]["refreshToken"], "new-ref")
+        with open(shared, "r", encoding="utf-8") as fh:
+            shared_session = json.load(fh)
+        self.assertEqual(shared_session["auth"]["accessToken"], "new-tok")
+        before_db = self._read_bytes(self._db_path(platform))
+        stale = {**before, "access_token": "other-tok", "refresh_token": "other-ref"}
+        self.assertFalse(codebuddy_switch.sync_refreshed_login(platform, stale, after))
+        self.assertEqual(self._read_bytes(self._db_path(platform)), before_db)
+
+    def test_adopt_newer_login_rejects_other_tenant(self) -> None:
+        account = {"uid": "u1", "enterprise_id": "team-b", "access_token": "lib",
+                   "refresh_token": "lib-r", "expires_at": self.future}
+        session = {
+            "account": {"uid": "u1", "enterpriseId": "team-a"},
+            "auth": {"accessToken": "cli", "refreshToken": "cli-r",
+                     "expiresAt": (self.future + 600) * 1000,
+                     "lastRefreshTime": (self.now + 100) * 1000},
+        }
+        self.assertFalse(codebuddy_switch._adopt_newer_client_login(
+            "codebuddy_cn", account, session))
+        self.assertEqual(account["access_token"], "lib")
 
 
 if __name__ == "__main__":

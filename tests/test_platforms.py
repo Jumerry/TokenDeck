@@ -681,6 +681,325 @@ class WorkBuddyTests(_support.IsolatedCase):
         self.assertEqual(
             wb_desktop_crypto._windows_versioned_node(launcher, "Missing-app.exe"), launcher)
 
+    def test_checkin_status_parsing_and_ai_special_codes(self) -> None:
+        acc = {"id": "wb", "uid": "u1", "name": "WB", "access_token": "tok",
+               "expires_at": _future()}
+        with mock.patch.object(wb, "_ensure_token", return_value=False), \
+                mock.patch.object(wb, "_post", return_value=(200, {"code": 0, "data": {
+                    "active": 0, "todayCheckedIn": "true", "dailyCredit": 20,
+                    "todayCredit": 5, "streakDays": 4, "isStreakDay": "1",
+                }})):
+            st = wb.status_for("workbuddy", acc)
+        self.assertTrue(st["ok"])
+        self.assertFalse(st["active"])
+        self.assertTrue(st["today_checked_in"])
+        self.assertEqual(st["daily_credit"], 20)
+        self.assertEqual(st["today_credit"], 5)
+        self.assertEqual(st["streak_days"], 4)
+        self.assertTrue(st["is_streak_day"])
+
+        with mock.patch.object(wb, "_ensure_token", return_value=False), \
+                mock.patch.object(wb, "_post", return_value=(200, {"code": 1001, "message": "已签到"})):
+            st = wb.status_for("workbuddy_ai", acc)
+        self.assertTrue(st["ok"])
+        self.assertTrue(st["today_checked_in"])
+
+        with mock.patch.object(wb, "_ensure_token", return_value=False), \
+                mock.patch.object(wb, "_post", return_value=(200, {
+                    "code": 1002, "message": "denied bearer secret-token"})):
+            st = wb.status_for("workbuddy_ai", {**acc, "access_token": "secret-token"})
+        self.assertFalse(st["ok"])
+        self.assertTrue(st.get("terminal"))
+        self.assertFalse(st.get("auth"))
+        self.assertNotIn("secret-token", st.get("message") or "")
+
+    def test_checkin_ai_already_terminal_and_client_probe(self) -> None:
+        acc = {"id": "ai", "uid": "u1", "name": "AI", "access_token": "secret-token",
+               "expires_at": _future()}
+        pending = {"ok": True, "active": True, "today_checked_in": False}
+        with mock.patch.object(wb, "_ensure_token", return_value=False), \
+                mock.patch.object(wb, "status_for", return_value=pending), \
+                mock.patch.object(wb, "_post", return_value=(200, {"code": 1001, "message": "今日已签到"})):
+            res = wb.checkin_account("workbuddy_ai", acc)
+        self.assertEqual(res["status"], "already_checked")
+
+        with mock.patch.object(wb, "_ensure_token", return_value=False), \
+                mock.patch.object(wb, "status_for", return_value=pending), \
+                mock.patch.object(wb, "_post", return_value=(200, {"code": 1002, "message": "活动不可用"})):
+            res = wb.checkin_account("workbuddy_ai", acc)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("terminal"))
+
+        # 401 且资源汇总仍可用：判定为需要官方客户端，不标登录失效
+        with mock.patch.object(wb, "_ensure_token", return_value=False), \
+                mock.patch.object(wb, "status_for", return_value=pending), \
+                mock.patch.object(wb, "_post", return_value=(401, {"message": "unauthorized"})), \
+                mock.patch.object(wb, "_raw_post", return_value=(200, {"code": 0, "data": {}})):
+            res = wb.checkin_account("workbuddy_ai", acc)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("terminal"))
+        self.assertIn("官方客户端", res.get("message") or "")
+        self.assertFalse(res.get("auth"))
+
+        with mock.patch.object(wb, "_ensure_token", return_value=False), \
+                mock.patch.object(wb, "status_for", return_value=pending), \
+                mock.patch.object(wb, "_post", return_value=(401, {"message": "unauthorized"})), \
+                mock.patch.object(wb, "_raw_post", return_value=(500, {})):
+            res = wb.checkin_account("workbuddy_ai", acc)
+        self.assertEqual(res["status"], "invalid")
+        self.assertTrue(res.get("auth"))
+
+    def test_runtime_api_base_and_ai_checkin_origin(self) -> None:
+        captured = []
+
+        class _Resp:
+            status = 200
+
+            def __init__(self):
+                self._body = json.dumps({"code": 0, "data": {}}).encode("utf-8")
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=20, context=None):
+            captured.append(req)
+            return _Resp()
+
+        with mock.patch.object(wb.urllib.request, "urlopen", side_effect=fake_urlopen):
+            wb._raw_post({"access_token": "t"}, "workbuddy",
+                         "/v2/billing/meter/checkin-activity-status")
+            wb._raw_post({"access_token": "t"}, "workbuddy",
+                         "/v2/billing/meter/get-user-resource")
+            wb._raw_post({"access_token": "t"}, "codebuddy_cn",
+                         "/v2/billing/meter/get-user-resource")
+            wb._raw_post({"access_token": "t", "domain": "mycorp.sso.copilot.tencent.com"},
+                         "workbuddy_ai", "/v2/billing/meter/checkin-activity-status")
+            wb._raw_post({"access_token": "t", "domain": "tencent.sso.copilot.tencent.com"},
+                         "workbuddy_ai", "/v2/billing/meter/checkin-activity-status")
+            wb._raw_post({"access_token": "t", "domain": "mycorp.sso.copilot.tencent.com"},
+                         "workbuddy_ai", "/v2/billing/meter/get-user-resource")
+        urls = [req.full_url for req in captured]
+        self.assertEqual(urls, [
+            "https://www.codebuddy.cn/v2/billing/meter/checkin-activity-status",
+            "https://copilot.tencent.com/v2/billing/meter/get-user-resource",
+            "https://www.codebuddy.cn/v2/billing/meter/get-user-resource",
+            "https://mycorp.sso.copilot.tencent.com/v2/billing/meter/checkin-activity-status",
+            "https://www.workbuddy.ai/v2/billing/meter/checkin-activity-status",
+            "https://www.workbuddy.ai/v2/billing/meter/get-user-resource",
+        ])
+        hdr = {k.lower(): v for k, v in captured[0].header_items()}
+        self.assertEqual(hdr.get("x-domain"), "www.workbuddy.cn")
+
+    def test_bare_token_file_and_state_db_local_discovery(self) -> None:
+        from wooldash import codebuddy_switch
+        bare_path = wb.LOCAL_AUTH_PATHS["workbuddy"][0]
+        os.makedirs(os.path.dirname(bare_path), exist_ok=True)
+        with open(bare_path, "w", encoding="utf-8") as fh:
+            fh.write("uid-bare+opaque-token")
+        rows = wb._local_client_accounts("workbuddy")
+        self.assertEqual([(r["uid"], r["access_token"]) for r in rows],
+                         [("uid-bare", "opaque-token")])
+        os.remove(bare_path)
+        wb.clear_cache("workbuddy")
+
+        db_path = os.path.join(self.root, "cb-state.vscdb")
+        with open(db_path, "w", encoding="utf-8") as fh:
+            fh.write("")
+        session = {
+            "account": {"uid": "u-cb", "nickname": "CB Local", "type": "team",
+                        "enterpriseId": "team"},
+            "auth": {"accessToken": "opaque+token", "refreshToken": "cb-ref",
+                     "expiresAt": _future() * 1000, "domain": "www.codebuddy.cn"},
+            "accounts": [],
+        }
+        wb.STATE_DB_OVERRIDE = {"codebuddy_cn": (db_path,)}
+        with mock.patch.object(codebuddy_switch, "_read_session", return_value=session):
+            rows = wb._local_client_accounts("codebuddy_cn")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["uid"], "u-cb")
+        # 同 UID 多企业租户需要可区分的本地卡片 ID（对齐 Cockpit 的 subject+tenant 身份）。
+        self.assertEqual(row["id"], "codebuddy_cn_local_u-cb@team")
+        self.assertEqual(row["access_token"], "opaque+token")
+        self.assertEqual(row["enterprise_id"], "team")
+        self.assertEqual(row["auth_raw"]["auth"]["refreshToken"], "cb-ref")
+        self.assertEqual(row["profile_raw"]["uid"], "u-cb")
+        wb.STATE_DB_OVERRIDE = {}
+
+    def test_local_import_persists_workbuddy_account_and_raw_fields(self) -> None:
+        future = _future()
+        local_acc = {
+            "id": "workbuddy_local_u-imp", "uid": "u-imp", "name": "Imp Local",
+            "email": "imp@example.com", "access_token": "tok-imp",
+            "refresh_token": "ref-imp", "token_type": "Bearer",
+            "expires_at": future, "refresh_expires_at": future + 1000,
+            "source": "local", "domain": "www.workbuddy.cn",
+            "enterprise_id": "team", "enterprise_name": "Team", "profile_type": "team",
+            "auth_raw": {"account": {"uid": "u-imp", "enterpriseId": "team"},
+                         "auth": {"accessToken": "tok-imp", "refreshToken": "ref-imp",
+                                  "expiresAt": future * 1000}},
+            "profile_raw": {"uid": "u-imp", "enterpriseId": "team", "type": "team"},
+        }
+
+        def fake_refresh(conn, platform):
+            rows = store.imported_accounts(conn, platform)
+            store.save_accounts(
+                conn, platform,
+                [{"id": r["account_id"], "name": r["name"], "plan": "免费版", "tags": []}
+                 for r in rows],
+                {r["account_id"]: {"status": "available", "remaining": 10} for r in rows},
+            )
+            return {"refreshed": False, "accounts": len(rows)}
+
+        conn = store.connect()
+        try:
+            with mock.patch.object(wb, "read_local_accounts", return_value=[local_acc]), \
+                    mock.patch.object(wb, "build_login_from_token", return_value={}), \
+                    mock.patch.object(transfer, "_refresh_direct_after_import", side_effect=fake_refresh):
+                res = transfer.import_from_cockpit(conn, "workbuddy", source="local")
+            self.assertTrue(res.get("ok"), res)
+            self.assertEqual(res.get("imported"), 1, res)
+            rows = store.imported_accounts(conn, "workbuddy")
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["uid"], "u-imp")
+            self.assertEqual(row["access_token"], "tok-imp")
+            self.assertEqual(row["refresh_token"], "ref-imp")
+            extra = row["extra"]
+            self.assertEqual(extra.get("source"), "local_import")
+            self.assertEqual(extra.get("enterprise_id"), "team")
+            self.assertEqual(extra.get("profile_type"), "team")
+            self.assertEqual(extra["auth_raw"]["auth"]["accessToken"], "tok-imp")
+            self.assertEqual(extra["profile_raw"]["uid"], "u-imp")
+        finally:
+            conn.close()
+        wb.clear_cache("workbuddy")
+        with mock.patch.object(wb, "read_local_accounts", return_value=[]):
+            accounts_after = wb.read_accounts("workbuddy", force=True)
+        kept = next((a for a in accounts_after if a.get("uid") == "u-imp"), None)
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept["access_token"], "tok-imp")
+        self.assertEqual(kept["source"], "local_import")
+
+    def test_json_import_export_raw_session_and_masked_redaction(self) -> None:
+        future = _future()
+        session = {
+            "account": {"uid": "u-json-raw", "enterpriseId": "team", "type": "team",
+                        "nickname": "Raw Nick"},
+            "auth": {
+                "accessToken": "secret-raw-at", "refreshToken": "secret-raw-rt",
+                "tokenType": "Bearer", "domain": "www.workbuddy.cn",
+                "expiresAt": future * 1000, "refreshExpiresAt": (future + 999) * 1000,
+                "lastRefreshTime": int(time.time()) * 1000, "scope": "custom-scope",
+            },
+        }
+        conn = store.connect()
+        try:
+            with mock.patch.object(transfer, "_refresh_direct_after_import", return_value={}):
+                res = transfer.import_payload(conn, "workbuddy", [
+                    {"uid": "u-json-raw", "name": "Raw Nick", "auth_raw": session},
+                ])
+            self.assertTrue(res.get("ok"), res)
+            row = store.imported_accounts(conn, "workbuddy")[0]
+            self.assertEqual(row["access_token"], "secret-raw-at")
+            self.assertEqual(row["refresh_token"], "secret-raw-rt")
+            self.assertEqual(row["uid"], "u-json-raw")
+            self.assertEqual(row["expires_at"], future)
+            self.assertEqual(row["refresh_expires_at"], future + 999)
+            extra = row["extra"]
+            self.assertEqual(extra.get("domain"), "www.workbuddy.cn")
+            self.assertEqual(extra.get("enterprise_id"), "team")
+            self.assertEqual(extra.get("profile_type"), "team")
+            self.assertEqual(extra["auth_raw"]["auth"]["scope"], "custom-scope")
+            self.assertEqual(extra["profile_raw"]["uid"], "u-json-raw")
+            exported = transfer.export_accounts(conn, "workbuddy")
+            doc = json.loads(exported["json"])
+            item = doc["accounts"][0]
+            self.assertEqual(item["auth_raw"]["auth"]["accessToken"], "secret-raw-at")
+            self.assertEqual(item["profile_raw"]["uid"], "u-json-raw")
+            self.assertEqual(item["profile_type"], "team")
+            masked = transfer.save_export(conn, "workbuddy", masked=True)
+            self.assertTrue(masked.get("ok"), masked)
+            with open(masked["path"], "r", encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertNotIn("secret-raw-at", text)
+            self.assertNotIn("secret-raw-rt", text)
+            masked_doc = json.loads(text)
+            self.assertEqual(masked_doc["accounts"][0]["auth_raw"]["auth"]["accessToken"], "")
+        finally:
+            conn.close()
+
+    def test_oauth_finish_login_saves_raw_snapshot_and_strict_tenant(self) -> None:
+        from wooldash import oauth_login, report
+        future = _future()
+        profile = {"uid": "u-oauth", "nickname": "OAuth Nick",
+                   "email": "oauth@example.com", "enterpriseId": "team",
+                   "enterpriseName": "Team"}
+        token = {
+            "access_token": "oa-at", "refresh_token": "oa-rt", "token_type": "Bearer",
+            "expires_at": future, "refresh_expires_at": future + 1000,
+            "domain": "www.workbuddy.cn",
+            "raw": {"accessToken": "oa-at", "refreshToken": "oa-rt",
+                    "tokenType": "Bearer", "scope": "scope-x"},
+        }
+        bad = oauth_login._finish_login(
+            {"platform": "workbuddy", "target": {"id": "acc", "uid": "u-oauth",
+                                                 "enterprise_id": "team"}},
+            {"uid": "u-oauth", "nickname": "OAuth Nick"}, token)
+        self.assertEqual(bad.get("status"), "error")
+        self.assertIn("企业", bad.get("error") or "")
+
+        with mock.patch.object(report, "sync_platform", return_value={"accounts": 1}), \
+                mock.patch.object(oauth_login, "_refresh_quota",
+                                  return_value={"ok": False, "error": "skip"}), \
+                mock.patch.object(oauth_login, "_mirror_accounts", return_value=[]):
+            res = oauth_login._finish_login({"platform": "workbuddy"}, profile, token)
+        self.assertEqual(res.get("status"), "done", res)
+        row = next(r for r in wb._imported("workbuddy") if r.get("uid") == "u-oauth")
+        self.assertEqual(row.get("enterprise_id"), "team")
+        self.assertEqual(row["auth_raw"]["auth"]["accessToken"], "oa-at")
+        self.assertEqual(row["auth_raw"]["auth"]["scope"], "scope-x")
+        self.assertEqual(row["auth_raw"]["account"]["uid"], "u-oauth")
+        self.assertEqual(row["profile_raw"]["enterpriseId"], "team")
+        self.assertEqual(row["refresh_expires_at"], future + 1000)
+
+    def test_convert_copies_raw_session_fields(self) -> None:
+        from wooldash import convert, report
+        future = _future()
+        source_acc = {
+            "id": "wb-src", "uid": "u-conv", "name": "Conv", "email": "conv@example.com",
+            "access_token": "conv-at", "refresh_token": "conv-rt",
+            "expires_at": future, "refresh_expires_at": future + 100, "token_type": "Bearer",
+            "domain": "www.workbuddy.cn", "enterprise_id": "team",
+            "enterprise_name": "Team", "profile_type": "team",
+            "auth_raw": {"account": {"uid": "u-conv", "enterpriseId": "team"},
+                         "auth": {"accessToken": "conv-at", "refreshToken": "conv-rt"}},
+            "profile_raw": {"uid": "u-conv", "enterpriseId": "team", "type": "team"},
+        }
+        conn = store.connect()
+        try:
+            with mock.patch.object(wb, "read_accounts",
+                                   side_effect=lambda plat, **kw: [source_acc] if plat == "workbuddy" else []), \
+                    mock.patch.object(report, "sync_platform",
+                                      return_value={"ok": True, "accounts": 1}):
+                res = convert.sync_accounts(conn, "workbuddy", with_quota=False)
+            self.assertTrue(res.get("ok"), res)
+            self.assertEqual(res.get("synced"), 1)
+            row = store.imported_accounts(conn, "codebuddy_cn")[0]
+            extra = row["extra"]
+            self.assertEqual(extra["auth_raw"]["auth"]["accessToken"], "conv-at")
+            self.assertEqual(extra["profile_raw"]["uid"], "u-conv")
+            self.assertEqual(extra.get("profile_type"), "team")
+            self.assertEqual(extra.get("enterprise_id"), "team")
+        finally:
+            conn.close()
+
 
 class MiniMaxTests(_support.IsolatedCase):
     def test_local_accounts_and_current_selection(self) -> None:

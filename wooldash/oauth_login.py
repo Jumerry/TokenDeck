@@ -6,8 +6,12 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -63,6 +67,8 @@ _FLOWS = {
 
 _PENDING: dict[str, dict] = {}
 _LOCK = threading.RLock()
+_VERSION_CACHE: dict[str, tuple[float, str]] = {}
+_VERSION_TTL = 600.0
 
 
 class OAuthError(Exception):
@@ -127,6 +133,26 @@ def _request_json(method: str, url: str, headers: dict | None = None,
     return status, data_obj
 
 
+def _request_json_retry(method: str, url: str, headers: dict | None = None,
+                        body: dict | None = None, timeout: int = 25, attempts: int = 3):
+    """瞬时网络错误 / 408 / 429 / 5xx 自动重试（对齐 Cockpit WorkBuddy AI OAuth）。"""
+    last_exc: Exception | None = None
+    status, data = 0, {}
+    for attempt in range(max(1, attempts)):
+        try:
+            status, data = _request_json(method, url, headers, body, timeout=timeout)
+        except OAuthError as exc:
+            last_exc = exc
+        else:
+            if status not in (408, 429, 500, 502, 503, 504) or attempt >= attempts - 1:
+                return status, data
+            last_exc = None
+        time.sleep(min(1.0 * (attempt + 1), 2.0))
+    if last_exc is not None:
+        raise last_exc
+    return status, data
+
+
 def _code(body: dict):
     if not isinstance(body, dict):
         return None
@@ -154,7 +180,7 @@ def _message(body: dict) -> str:
     return ""
 
 
-def _decorate_url(raw_url: str, flow: str, cfg: dict) -> str:
+def _decorate_url(raw_url: str, flow: str, cfg: dict, version: str = "") -> str:
     try:
         parts = urllib.parse.urlsplit(raw_url)
         scheme = parts.scheme
@@ -163,10 +189,45 @@ def _decorate_url(raw_url: str, flow: str, cfg: dict) -> str:
         query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k != "loginSessionId"]
         if flow == "workbuddy" and scheme == "https" and host == "copilot.tencent.com" and path in ("/login", "/login/"):
             host = "www.workbuddy.cn"
-        query.append(("loginSessionId", uuid.uuid4().hex))
+        if flow in ("workbuddy", "codebuddy") and version:
+            query = [(k, v) for k, v in query if k != "version"]
+            query.append(("version", str(version)))
+        query.append(("loginSessionId", str(uuid.uuid4())))
         return urllib.parse.urlunsplit((scheme, host, path, urllib.parse.urlencode(query), parts.fragment))
     except Exception:
         return raw_url
+
+
+def _detect_client_version(platform: str) -> str:
+    """读取已安装官方客户端版本号（供 WorkBuddy OAuth 链接的 version 参数）。"""
+    now = time.time()
+    hit = _VERSION_CACHE.get(platform)
+    if hit and now - hit[0] < _VERSION_TTL:
+        return hit[1]
+    version = ""
+    try:
+        from . import apps
+        app = apps.detect_app(platform)
+        if not app and platform == "codebuddy_cn":
+            app = apps._find_app(["CodeBuddy CN.app"])
+        if app:
+            if sys.platform == "darwin" and app.endswith(".app"):
+                import plistlib
+                with open(os.path.join(app, "Contents", "Info.plist"), "rb") as fh:
+                    info = plistlib.load(fh)
+                version = str(info.get("CFBundleShortVersionString") or "").strip()
+            elif os.name == "nt" and app.lower().endswith(".exe"):
+                script = (f"(Get-Item -LiteralPath '{app}').VersionInfo.ProductVersion")
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", script],
+                    capture_output=True, text=True, timeout=4,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                version = (proc.stdout or "").strip().split()[0] if proc.stdout else ""
+    except Exception:
+        version = ""
+    _VERSION_CACHE[platform] = (now, version)
+    return version
 
 
 def _norm_ts(value) -> int:
@@ -231,7 +292,10 @@ def _profile_request(cfg: dict, state: str, token: dict):
         headers["X-No-Tenant-Id"] = "true"
     else:
         url = f"https://{cfg['profile_host']}/v2/plugin/login/account?state={urllib.parse.quote(state)}"
-    status, body = _request_json("GET", url, headers, timeout=20)
+    if flow == "workbuddy_ai":
+        status, body = _request_json_retry("GET", url, headers, timeout=20)
+    else:
+        status, body = _request_json("GET", url, headers, timeout=20)
     code = _code(body)
     if code == 12151:
         return None, "pending"
@@ -256,8 +320,10 @@ def _identity(profile: dict, target: dict | None) -> tuple[str, str, str]:
     return uid, name, email
 
 
-def _new_account_id(platform: str, uid: str, name: str) -> str:
-    seed = (uid or name or uuid.uuid4().hex).strip().lower()
+def _new_account_id(platform: str, uid: str, name: str, enterprise_id: str = "") -> str:
+    eid = str(enterprise_id or "").strip()
+    base = (uid or name or uuid.uuid4().hex).strip().lower()
+    seed = f"{base}@{eid.lower()}" if (eid and uid) else base
     return f"{platform}_{hashlib.md5(seed.encode('utf-8')).hexdigest()}"
 
 
@@ -276,9 +342,76 @@ def _profile_enterprise(profile: dict) -> tuple[str, str]:
     return "", ""
 
 
+def _oauth_auth_raw(platform: str, token: dict, profile: dict | None) -> dict | None:
+    """按 Cockpit 登录快照结构构造 auth_raw，供切号保留完整授权字段。"""
+    if not isinstance(profile, dict) or not profile:
+        return None
+    now_ms = int(time.time() * 1000)
+    auth = {}
+    raw = token.get("raw") if isinstance(token.get("raw"), dict) else {}
+    if isinstance(raw, dict):
+        auth.update(copy.deepcopy(raw))
+    auth["accessToken"] = token.get("access_token") or ""
+    if token.get("refresh_token"):
+        auth["refreshToken"] = token.get("refresh_token")
+    auth["tokenType"] = token.get("token_type") or "Bearer"
+    if token.get("domain"):
+        auth["domain"] = token.get("domain")
+    exp = int(token.get("expires_at") or 0)
+    if exp > 0:
+        exp_ms = exp * 1000 if exp < 10 ** 11 else exp
+        auth["expiresAt"] = exp_ms
+        auth["expiresIn"] = max(0, (exp_ms - now_ms) // 1000)
+    rexp = int(token.get("refresh_expires_at") or 0)
+    if rexp > 0:
+        rexp_ms = rexp * 1000 if rexp < 10 ** 11 else rexp
+        auth["refreshExpiresAt"] = rexp_ms
+        auth["refreshExpiresIn"] = max(0, (rexp_ms - now_ms) // 1000)
+    auth["lastRefreshTime"] = now_ms
+    profile_copy = copy.deepcopy(profile)
+    accounts: list[dict] = []
+    try:
+        profiles = wb.fetch_account_profiles(
+            platform, str(token.get("access_token") or ""),
+            domain=str(token.get("domain") or ""),
+            enterprise_id=_profile_enterprise(profile)[0])
+        if isinstance(profiles, list) and profiles:
+            accounts = [copy.deepcopy(p) for p in profiles if isinstance(p, dict)]
+    except Exception:
+        accounts = []
+    selected = None
+    if accounts:
+        puid = str(profile_copy.get("uid") or profile_copy.get("oneidAccountId") or "").strip()
+        p_ent, _ = _profile_enterprise(profile_copy)
+        if puid:
+            selected = next((
+                a for a in accounts
+                if str(a.get("uid") or "").strip() == puid
+                and (str(a.get("enterpriseId") or a.get("enterprise_id") or "").strip() == p_ent)
+            ), None)
+        if selected is None:
+            selected = next((a for a in accounts if a.get("lastLogin") is True), None)
+        if selected is None:
+            selected = accounts[0]
+        for key, value in profile_copy.items():
+            selected.setdefault(key, copy.deepcopy(value))
+        profile_copy = copy.deepcopy(selected)
+    else:
+        accounts = [copy.deepcopy(profile_copy)]
+    return {
+        "auth": auth,
+        "account": profile_copy,
+        "accounts": accounts,
+        "allAccounts": copy.deepcopy(accounts),
+    }
+
+
 def _save_overlay(conn, platform: str, *, uid: str, account_id: str, name: str, email: str,
                   token: dict, target: dict | None = None, mirror_of: str = "",
-                  enterprise_id: str = "", enterprise_name: str = "") -> dict:
+                  enterprise_id: str = "", enterprise_name: str = "",
+                  auth_raw: dict | None = None, profile_raw: dict | None = None,
+                  plan_type: str = "", payment_type: str = "",
+                  extra_fields: dict | None = None) -> dict:
     extra = {
         "domain": token.get("domain") or "",
         "source": "oauth",
@@ -289,12 +422,27 @@ def _save_overlay(conn, platform: str, *, uid: str, account_id: str, name: str, 
         extra["enterprise_id"] = str(enterprise_id)
     if enterprise_name:
         extra["enterprise_name"] = str(enterprise_name)
+    if plan_type:
+        extra["plan_type"] = str(plan_type)
+    if payment_type:
+        extra["payment_type"] = str(payment_type)
+    if isinstance(extra_fields, dict):
+        for key, value in extra_fields.items():
+            if value not in (None, "", {}, []):
+                extra[key] = copy.deepcopy(value)
+    if isinstance(auth_raw, dict) and auth_raw:
+        extra["auth_raw"] = copy.deepcopy(auth_raw)
+    if isinstance(profile_raw, dict) and profile_raw:
+        extra["profile_raw"] = copy.deepcopy(profile_raw)
+    if token.get("refresh_expires_at"):
+        extra["refresh_expires_at"] = int(token.get("refresh_expires_at") or 0)
+    extra["last_refresh_time"] = int(token.get("last_refresh_time") or int(time.time()))
     if target:
         extra["reauth_for"] = str(target.get("id") or "")
     if mirror_of:
         extra["mirror_of"] = mirror_of
     item = {
-        "dedupe_key": uid,
+        "dedupe_key": wb.identity_dedupe_key(uid, enterprise_id),
         "account_id": account_id,
         "uid": uid,
         "name": name,
@@ -307,8 +455,98 @@ def _save_overlay(conn, platform: str, *, uid: str, account_id: str, name: str, 
         "extra": extra,
     }
     store.save_imported_account(conn, platform, item)
+    try:
+        store.touch_account_recency(conn, platform, account_id)
+    except Exception:
+        pass
     wb.clear_cache()
     return item
+
+
+def add_with_token(conn, platform: str, access_token: str) -> dict:
+    """粘贴 access token 直接新增账号（对齐 Cockpit add_workbuddy_account_with_token）。"""
+    if platform not in OAUTH_PLATFORMS:
+        return {"status": "error", "error": "该平台不支持使用 access token 添加账号"}
+    token_text = str(access_token or "").strip()
+    if token_text.lower().startswith("bearer "):
+        token_text = token_text[7:].strip()
+    if not token_text:
+        return {"status": "error", "error": "请输入 access token"}
+    try:
+        payload = wb.build_payload_from_token(platform, token_text)
+    except Exception as exc:
+        return {"status": "error", "error": str(exc) or "解析 access token 失败"}
+    uid = str(payload.get("uid") or "")
+    name = str(payload.get("name") or "")
+    email = str(payload.get("email") or "")
+    enterprise_id = str(payload.get("enterprise_id") or "")
+    enterprise_name = str(payload.get("enterprise_name") or "")
+    account_id = ""
+    try:
+        existing = wb.find_matching_account(wb.read_accounts(platform, force=True),
+                                            uid, enterprise_id)
+        if existing is None and not uid:
+            existing = next((a for a in wb.read_accounts(platform, force=True)
+                             if str(a.get("name") or "") == name
+                             and str(a.get("enterprise_id") or "") == enterprise_id), None)
+        if existing:
+            account_id = str(existing.get("id") or "")
+            if existing.get("name"):
+                name = str(existing["name"])
+            if not email and existing.get("email"):
+                email = str(existing["email"])
+    except Exception:
+        pass
+    if not account_id:
+        account_id = _new_account_id(platform, uid or name, name, enterprise_id)
+    token = {
+        "access_token": payload.get("access_token") or token_text,
+        "refresh_token": "",
+        "token_type": "Bearer",
+        "expires_at": int(payload.get("expires_at") or 0),
+        "refresh_expires_at": 0,
+        "domain": "",
+        "last_refresh_time": int(time.time()),
+    }
+    auth_raw = _oauth_auth_raw(platform, token, payload.get("profile_raw"))
+    dosage = payload.get("dosage_notify") if isinstance(payload.get("dosage_notify"), dict) else {}
+    _save_overlay(conn, platform, uid=uid or account_id, account_id=account_id,
+                  name=name or email or uid or account_id, email=email, token=token,
+                  enterprise_id=enterprise_id, enterprise_name=enterprise_name,
+                  auth_raw=auth_raw, profile_raw=payload.get("profile_raw"),
+                  payment_type=str(payload.get("payment_type") or ""),
+                  extra_fields={
+                      "source": "token",
+                      "dosage_notify": dosage or None,
+                      "quota_raw": payload.get("quota_raw"),
+                      "usage_raw": payload.get("usage_raw"),
+                  })
+    try:
+        report.sync_platform(conn, platform, with_quota=False)
+    except Exception:
+        pass
+    try:
+        acc_now = wb.find_account(platform, account_id, force=False)
+    except Exception:
+        acc_now = None
+    quota = _refresh_quota(conn, platform, account_id, acc=acc_now)
+    if dosage:
+        wb.record_dosage_notify(conn, platform, account_id, {"data": {
+            "dosageNotifyCode": dosage.get("code"),
+            "dosageNotifyZh": dosage.get("zh"),
+            "dosageNotifyEn": dosage.get("en"),
+        }})
+    return {
+        "status": "done",
+        "platform": platform,
+        "account_id": account_id,
+        "uid": uid,
+        "name": name or email or uid,
+        "remaining": quota.get("remaining"),
+        "total": quota.get("total"),
+        "quota_ok": bool(quota.get("ok")),
+        "warning": "" if quota.get("ok") else f"已添加账号，但额度刷新失败：{quota.get('error') or '未知错误'}",
+    }
 
 
 def _update_checkin(conn, platform: str, account_id: str, acc: dict | None = None):
@@ -382,7 +620,7 @@ def _mirror_accounts(conn, base_platform: str, uid: str, token: dict,
             if str(a.get("uid") or "") != uid:
                 return False
             a_ent = str(a.get("enterprise_id") or "").strip()
-            return not (enterprise_id and a_ent and a_ent != enterprise_id)
+            return a_ent == str(enterprise_id or "").strip()
         acc = next((a for a in accs if _same_account(a)), None)
         if not acc or not acc.get("id"):
             continue
@@ -403,12 +641,8 @@ def _mirror_accounts(conn, base_platform: str, uid: str, token: dict,
         })
         try:
             # 只用原始请求验证，不触发自动刷新，避免误轮换刚拿到的 refresh_token
-            code, body = wb._raw_post(temp, plat, "/v2/billing/meter/get-user-resource", timeout=25)
-            try:
-                acode = int((body or {}).get("code", -1)) if isinstance(body, dict) else -1
-            except (TypeError, ValueError):
-                acode = -1
-            recs = cockpit._wb_extract_resource_records(body) if code == 200 and acode == 0 else None
+            body, _err = cockpit._wb_resource_request(plat, temp)
+            recs = cockpit._wb_extract_resource_records(body) if isinstance(body, dict) else None
             if not isinstance(recs, list):
                 continue
         except Exception:
@@ -417,13 +651,17 @@ def _mirror_accounts(conn, base_platform: str, uid: str, token: dict,
                       name=str(acc.get("name") or acc["id"]),
                       email=str(acc.get("email") or ""),
                       token=token, mirror_of=base_platform,
-                      enterprise_id=mirror_ent, enterprise_name=mirror_ent_name)
+                      enterprise_id=mirror_ent, enterprise_name=mirror_ent_name,
+                      auth_raw=acc.get("auth_raw") if isinstance(acc.get("auth_raw"), dict) else None,
+                      profile_raw=acc.get("profile_raw") if isinstance(acc.get("profile_raw"), dict) else None,
+                      plan_type=str(acc.get("plan_type") or ""))
         try:
             report.sync_platform(conn, plat, with_quota=False)
         except Exception:
             pass
         try:
-            sq = cockpit.summarize_quota(plat, cockpit._wb_resource_wrap(plat, temp, recs))
+            sq = cockpit.summarize_quota(
+                plat, cockpit._wb_resource_wrap(plat, temp, recs, raw_body=body))
             store.update_account_quota(conn, plat, str(acc["id"]), sq)
             _update_checkin(conn, plat, str(acc["id"]), acc=temp)
             out.append({"platform": plat, "account_id": str(acc["id"]),
@@ -448,7 +686,8 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
             return {"status": "error",
                     "error": f"授权账号与目标账号不一致（授权的是 {auth_label}，目标是 {target_label}）。请使用原账号重新授权。"}
         t_ent = str(target.get("enterprise_id") or "").strip()
-        if t_ent and enterprise_id and t_ent != enterprise_id:
+        # 对齐 Cockpit matches_reauthorization_target：账号与所属企业/租户都必须一致（含空与非空）。
+        if t_ent != str(enterprise_id or "").strip():
             return {"status": "error",
                     "error": "授权账号与目标账号所属企业不一致，请确认选择了同一企业/租户后重新授权。"}
         if not uid:
@@ -463,13 +702,14 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
                 if not (same_uid or same_name):
                     continue
                 a_ent = str(a.get("enterprise_id") or "").strip()
-                if enterprise_id and a_ent and a_ent != enterprise_id:
+                if a_ent != str(enterprise_id or "").strip():
                     continue
                 existing = a
                 break
         except Exception:
             pass
-        account_id = str((existing or {}).get("id") or _new_account_id(platform, uid, name))
+        account_id = str((existing or {}).get("id")
+                         or _new_account_id(platform, uid, name, enterprise_id))
         if existing and existing.get("name"):
             name = str(existing["name"])
             email = str(existing.get("email") or email)
@@ -481,9 +721,15 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
 
     conn = store.connect()
     try:
+        auth_raw = _oauth_auth_raw(platform, token, profile)
+        profile_raw = copy.deepcopy(profile) if isinstance(profile, dict) and profile else None
+        plan_type = ""
+        if isinstance(profile, dict):
+            plan_type = str(profile.get("editionType") or profile.get("planType") or "").strip()
         _save_overlay(conn, platform, uid=uid, account_id=account_id, name=name, email=email,
                       token=token, target=target,
-                      enterprise_id=enterprise_id, enterprise_name=enterprise_name)
+                      enterprise_id=enterprise_id, enterprise_name=enterprise_name,
+                      auth_raw=auth_raw, profile_raw=profile_raw, plan_type=plan_type)
         try:
             report.sync_platform(conn, platform, with_quota=False)
         except Exception:
@@ -526,7 +772,10 @@ def start_login(platform: str, reauth_account_id: str | None = None) -> dict:
             raise OAuthError("目标账号缺少账号 ID")
     flow = cfg["flow"]
     url = f"{cfg['auth_base']}/v2/plugin/auth/state?platform={cfg['state_platform']}"
-    status, body = _request_json("POST", url, _no_auth_headers(flow, cfg), {})
+    if flow == "workbuddy_ai":
+        status, body = _request_json_retry("POST", url, _no_auth_headers(flow, cfg), {})
+    else:
+        status, body = _request_json("POST", url, _no_auth_headers(flow, cfg), {})
     code = _code(body)
     data = body.get("data") if isinstance(body, dict) else None
     if status != 200 or code not in (0, 200) or not isinstance(data, dict):
@@ -536,17 +785,29 @@ def start_login(platform: str, reauth_account_id: str | None = None) -> dict:
         raise OAuthError("授权响应缺少 state")
     auth_url = str(data.get("authUrl") or data.get("auth_url") or data.get("url") or "").strip()
     if not auth_url:
-        auth_url = f"{cfg['login_origin']}/login?state={urllib.parse.quote(state)}"
-    auth_url = _decorate_url(auth_url, flow, cfg)
+        if flow == "workbuddy":
+            auth_url = (f"{cfg['login_origin']}/login?state={urllib.parse.quote(state)}"
+                        f"&platform={urllib.parse.quote(str(cfg['state_platform']))}")
+        else:
+            auth_url = f"{cfg['login_origin']}/login?state={urllib.parse.quote(state)}"
+    if flow == "workbuddy_ai":
+        parts = urllib.parse.urlsplit(auth_url)
+        if parts.scheme != "https" or parts.hostname != cfg["login_host"]:
+            raise OAuthError("授权链接来源不受信任，已拒绝打开")
+    version = _detect_client_version(platform) if flow in ("workbuddy", "codebuddy") else ""
+    auth_url = _decorate_url(auth_url, flow, cfg, version=version)
 
     login_id = f"{'wb' if flow == 'workbuddy' else 'cb'}_{uuid.uuid4().hex}"
+    # 对齐 Cockpit：WorkBuddy AI OAuth 超时 300s、轮询 1s，其余流 600s、2s
+    ttl = 300 if flow == "workbuddy_ai" else _LOGIN_TTL
+    interval = 1 if flow == "workbuddy_ai" else _POLL_INTERVAL
     pending = {
         "login_id": login_id,
         "platform": platform,
         "state": state,
         "auth_url": auth_url,
         "created_at": time.time(),
-        "expires_at": time.time() + _LOGIN_TTL,
+        "expires_at": time.time() + ttl,
         "target": dict(target) if target else None,
         "lock": threading.Lock(),
         "token": None,
@@ -564,8 +825,8 @@ def start_login(platform: str, reauth_account_id: str | None = None) -> dict:
         "login_id": login_id,
         "url": auth_url,
         "verification_uri": auth_url,
-        "expires_in": _LOGIN_TTL,
-        "interval_seconds": _POLL_INTERVAL,
+        "expires_in": ttl,
+        "interval_seconds": interval,
         "platform": platform,
         "reauth_account_id": str(target.get("id")) if target else "",
     }

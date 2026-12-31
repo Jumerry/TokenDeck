@@ -1,10 +1,12 @@
 """五平台注册表、SQLite 存储层、账号与总览视图测试。"""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
 import unittest
+from unittest import mock
 
 try:
     from . import _support
@@ -158,6 +160,171 @@ class StoreTests(_support.IsolatedCase):
             self.assertEqual(len(store.imported_accounts(conn, "xiaohuanxiong")), 1)
         finally:
             conn.close()
+
+    def test_imported_and_managed_secrets_are_encrypted_at_rest(self) -> None:
+        conn = store.connect()
+        try:
+            raw_session = {
+                "account": {"uid": "u-enc", "nickname": "Enc"},
+                "auth": {"accessToken": "secret-access", "refreshToken": "secret-refresh",
+                         "expiresAt": 1900000000000, "scope": "custom"},
+                "accounts": [], "allAccounts": [],
+            }
+            store.save_imported_account(conn, "workbuddy", {
+                "dedupe_key": "u-enc", "account_id": "wb-enc", "uid": "u-enc",
+                "name": "Enc", "access_token": "secret-access",
+                "refresh_token": "secret-refresh", "expires_at": 1900000000,
+                "extra": {"source": "json", "auth_raw": raw_session,
+                          "profile_raw": {"uid": "u-enc", "nickname": "Enc"}},
+            })
+            raw_con = sqlite3.connect(store.DB_PATH)
+            try:
+                row = raw_con.execute(
+                    "SELECT access_token, refresh_token, extra FROM imported_accounts "
+                    "WHERE platform='workbuddy' AND dedupe_key='u-enc'"
+                ).fetchone()
+            finally:
+                raw_con.close()
+            self.assertTrue(str(row[0]).startswith("enc:v1:"))
+            self.assertTrue(str(row[1]).startswith("enc:v1:"))
+            self.assertNotIn("secret-access", str(row[0]))
+            self.assertNotIn("secret-refresh", str(row[1]))
+            raw_extra = json.loads(row[2])
+            self.assertTrue(str(raw_extra.get("auth_raw", "")).startswith("enc:v1:"))
+            self.assertNotIn("secret-access", row[2])
+            rows = store.imported_accounts(conn, "workbuddy")
+            self.assertEqual(rows[0]["access_token"], "secret-access")
+            self.assertEqual(rows[0]["extra"]["auth_raw"]["auth"]["accessToken"], "secret-access")
+            self.assertEqual(rows[0]["extra"]["profile_raw"]["uid"], "u-enc")
+            # token 更新时同步刷新加密原始会话快照内的令牌
+            store.update_imported_token(
+                conn, "workbuddy",
+                {"access_token": "secret-access-2", "refresh_token": "secret-refresh-2",
+                 "expires_at": 1900000100}, dedupe_key="u-enc")
+            rows = store.imported_accounts(conn, "workbuddy")
+            self.assertEqual(rows[0]["extra"]["auth_raw"]["auth"]["accessToken"], "secret-access-2")
+            self.assertEqual(rows[0]["extra"]["auth_raw"]["auth"]["refreshToken"], "secret-refresh-2")
+
+            acc = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "trae-enc", "name": "Trae",
+                "access_token": "trae-access", "refresh_token": "trae-refresh",
+                "device_key": "trae-priv-key",
+            })
+            raw_con = sqlite3.connect(store.DB_PATH)
+            try:
+                mrow = raw_con.execute(
+                    "SELECT access_token, refresh_token, device_key FROM my_accounts WHERE id=?",
+                    (acc["id"],),
+                ).fetchone()
+            finally:
+                raw_con.close()
+            for value in mrow:
+                self.assertTrue(str(value).startswith("enc:v1:"))
+            self.assertNotIn("trae-access", str(mrow[0]))
+            self.assertEqual(accounts.get_account(conn, acc["id"])["access_token"], "trae-access")
+            accounts.update_account(conn, acc["id"], access_token="trae-access-2")
+            raw_con = sqlite3.connect(store.DB_PATH)
+            try:
+                stored = raw_con.execute("SELECT access_token FROM my_accounts WHERE id=?",
+                                         (acc["id"],)).fetchone()[0]
+            finally:
+                raw_con.close()
+            self.assertTrue(stored.startswith("enc:v1:"))
+            self.assertEqual(accounts.get_account(conn, acc["id"])["access_token"], "trae-access-2")
+            key_path = os.path.join(store.DATA_DIR, ".token_vault_key")
+            self.assertTrue(os.path.isfile(key_path))
+            if os.name != "nt":
+                self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+        finally:
+            conn.close()
+
+    def test_token_vault_warns_when_dpapi_unavailable_on_windows(self) -> None:
+        import contextlib
+        import io
+        from wooldash import token_vault, winapi
+        key = os.urandom(32)
+        path = os.path.join(self.root, "vault-key")
+        err = io.StringIO()
+        with mock.patch.object(token_vault.os, "name", "nt"), \
+                mock.patch.object(winapi, "dpapi_protect", return_value=None), \
+                contextlib.redirect_stderr(err):
+            token_vault._write_key_file(path, key)
+        self.assertIn("DPAPI", err.getvalue())
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        self.assertFalse(raw.startswith(b"dpapi:"))
+        self.assertEqual(token_vault._read_key_file(path), key)
+
+    def test_token_vault_key_creation_is_race_safe(self) -> None:
+        from wooldash import token_vault
+        path = os.path.join(self.root, "vault-race")
+        key_a = b"a" * 32
+        key_b = b"b" * 32
+        self.assertTrue(token_vault._create_key_file(path, key_a))
+        self.assertFalse(token_vault._create_key_file(path, key_b))
+        self.assertEqual(token_vault._read_key_file(path), key_a)
+        # 并发首启：另一进程在读取前落盘了主密钥时，应使用已落盘的那一把。
+        os.remove(path)
+        token_vault.clear_cache()
+
+        def _other_process_created(target: str, key: bytes) -> bool:
+            token_vault._write_key_file(target, key_b)
+            return False
+
+        with mock.patch.object(token_vault, "_key_path", return_value=path), \
+                mock.patch.object(token_vault, "_create_key_file", side_effect=_other_process_created):
+            self.assertEqual(token_vault._load_key(), key_b)
+        token_vault.clear_cache()
+
+    def test_legacy_plaintext_secrets_migrated_on_connect(self) -> None:
+        legacy = os.path.join(self.root, "legacy-secrets.db")
+        store.DB_PATH = legacy
+        store._INITIALIZED.discard(legacy)
+        conn = store.connect()
+        conn.close()
+        raw_con = sqlite3.connect(legacy)
+        try:
+            raw_con.execute(
+                "INSERT INTO imported_accounts (platform, dedupe_key, account_id, uid, name, "
+                "email, access_token, refresh_token, token_type, extra, expires_at, "
+                "refresh_expires_at, created_at, updated_at) VALUES "
+                "('workbuddy','u-legacy','wb-legacy','u-legacy','Legacy','',"
+                "'legacy-at','legacy-rt','Bearer','{\"auth_raw\":{\"auth\":{\"accessToken\":\"legacy-at\"}}}',"
+                "1900000000,0,'','')"
+            )
+            raw_con.execute(
+                "INSERT INTO my_accounts (id, platform, name, uid, access_token, refresh_token, "
+                "device_key, extra) VALUES ('trae-legacy','trae_cn','Legacy','u-t','t-at','t-rt','t-key','{}')"
+            )
+            raw_con.commit()
+        finally:
+            raw_con.close()
+        store._INITIALIZED.discard(legacy)
+        conn2 = store.connect()
+        try:
+            raw_con = sqlite3.connect(legacy)
+            try:
+                irow = raw_con.execute(
+                    "SELECT access_token, refresh_token, extra FROM imported_accounts WHERE dedupe_key='u-legacy'"
+                ).fetchone()
+                mrow = raw_con.execute(
+                    "SELECT access_token, refresh_token, device_key FROM my_accounts WHERE id='trae-legacy'"
+                ).fetchone()
+            finally:
+                raw_con.close()
+            self.assertTrue(str(irow[0]).startswith("enc:v1:"))
+            self.assertTrue(str(irow[1]).startswith("enc:v1:"))
+            self.assertTrue(str(json.loads(irow[2])["auth_raw"]).startswith("enc:v1:"))
+            for value in mrow:
+                self.assertTrue(str(value).startswith("enc:v1:"))
+            rows = store.imported_accounts(conn2, "workbuddy")
+            self.assertEqual(rows[0]["access_token"], "legacy-at")
+            self.assertEqual(rows[0]["extra"]["auth_raw"]["auth"]["accessToken"], "legacy-at")
+            acc = accounts.get_account(conn2, "trae-legacy")
+            self.assertEqual(acc["access_token"], "t-at")
+            self.assertEqual(acc["device_key"], "t-key")
+        finally:
+            conn2.close()
 
     def test_overview_covers_all_eight_platforms(self) -> None:
         conn = store.connect()

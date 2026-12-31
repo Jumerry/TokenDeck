@@ -160,7 +160,6 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
     if plat in cockpit.WB_RESOURCE_PLATFORMS:
         # WorkBuddy 系列完全脱离 Cockpit：账号只来自官方客户端本地共享登录（只读）
         # + 本工具账号库（官方 OAuth / 从 Cockpit 一次性导入副本 / JSON 导入 / 互转）。
-        existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(plat) or [])}
         try:
             wb_accs = wb.read_accounts(plat, force=True, strict=True)
         except Exception as exc:
@@ -168,6 +167,20 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
             info["ok"] = False
             info["error"] = f"读取账号失败：{exc}"
             return info
+        # 旧版本企业租户本地卡片 ID 为 <platform>_local_<uid>；升级后带 @enterprise_id，
+        # 这里把旧 ID 下的备注/标签/额度/签到状态/最近使用迁移到新 ID，避免升级后丢卡片信息。
+        try:
+            for a in wb_accs:
+                if str(a.get("source") or "") != "local":
+                    continue
+                aid_uid, aid_eid = wb.account_identity(a)
+                new_id = str(a.get("id") or "")
+                legacy_id = f"{plat}_local_{aid_uid}" if aid_uid else ""
+                if aid_eid and legacy_id and new_id and new_id != legacy_id:
+                    store.migrate_account_identity(conn, plat, legacy_id, new_id)
+        except Exception:
+            pass
+        existing = {a["account_id"]: a for a in (store.load_accounts(conn).get(plat) or [])}
         items = [{"id": a["id"], "name": a.get("name") or a["id"], "plan": None, "tags": []}
                  for a in wb_accs if a.get("id")]
         item_by_id = {it["id"]: it for it in items}
@@ -303,6 +316,11 @@ def _wb_account_uid_map() -> dict[tuple[str, str], str]:
     return wb.uid_map()
 
 
+def _wb_account_identity_map() -> dict[tuple[str, str], tuple[str, str]]:
+    """构建 (platform, account_id) -> (uid, enterprise_id)，同 UID 不同租户分别统计。"""
+    return wb.identity_map()
+
+
 def _compute_checkin_stats(managed: list[dict], accounts: dict[str, list[dict]], ro_state: dict) -> dict:
     """跨 TRAE 托管账号 / WorkBuddy 四端 / MiniMax Code 统计今日签到。
 
@@ -319,7 +337,7 @@ def _compute_checkin_stats(managed: list[dict], accounts: dict[str, list[dict]],
             ok += 1
         elif st in ("failed", "error", "invalid"):
             failed += 1
-    uid_map = _wb_account_uid_map()
+    uid_map = _wb_account_identity_map()
     groups: dict[tuple[str, str], list[str]] = {}
     for plat, rows in (accounts or {}).items():
         if plat == "trae_cn" or not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)):
@@ -327,9 +345,14 @@ def _compute_checkin_stats(managed: list[dict], accounts: dict[str, list[dict]],
         for r in rows:
             aid = str(r.get("account_id") or r.get("id") or "")
             uid = str(r.get("uid") or "")
-            if not uid and plat in wb.SUPPORTED:
-                uid = uid_map.get((plat, aid), "")
-            key = ("uid", uid) if (plat in wb.SUPPORTED and uid) else (plat, aid)
+            eid = ""
+            if plat in wb.SUPPORTED:
+                ident = uid_map.get((plat, aid))
+                if ident:
+                    uid, eid = ident
+                elif not uid:
+                    uid = ""
+            key = ("uid", uid, eid) if (plat in wb.SUPPORTED and uid) else (plat, aid)
             own = ro_state.get(f"{plat}::{aid}") or {}
             st = own.get("status") if own.get("date") == today else ""
             groups.setdefault(key, [])
@@ -351,7 +374,7 @@ def _linked_family_summaries(accounts: dict[str, list[dict]], managed: list[dict
     """首页平台联动数据：按 UID 去重后的账号数、今日签到进度、额度与异常提醒。"""
     today_s = today.isoformat()
     soon_s = (today + timedelta(days=3)).isoformat()
-    uid_map = _wb_account_uid_map()
+    uid_map = _wb_account_identity_map()
     managed_by_platform: dict[str, list[dict]] = {}
     managed_by_id: dict[str, dict] = {}
     for m in managed:
@@ -376,9 +399,12 @@ def _linked_family_summaries(accounts: dict[str, list[dict]], managed: list[dict
             for r in rows:
                 aid = str(r.get("account_id") or r.get("id") or "")
                 uid = str(r.get("uid") or "")
-                if is_wb and not uid:
-                    uid = uid_map.get((p, aid), "")
-                key = ("uid", uid) if (is_wb and uid) else ("acct", p, aid)
+                eid = ""
+                if is_wb:
+                    ident = uid_map.get((p, aid))
+                    if ident:
+                        uid, eid = ident
+                key = ("uid", uid, eid) if (is_wb and uid) else ("acct", p, aid)
                 q = r.get("quota") or {}
                 if not isinstance(q, dict):
                     q = {}
@@ -547,6 +573,26 @@ def current_account_uids(force: bool = False) -> dict[str, set[str]]:
     return out
 
 
+def current_account_identities(force: bool = False) -> dict[str, set[tuple[str, str]]]:
+    """各平台当前登录的 (uid, enterprise_id) 身份，用于区分同 UID 的不同企业租户。"""
+    uid_sets = current_account_uids(force=force)
+    out: dict[str, set[tuple[str, str]]] = {}
+    for plat, uids in uid_sets.items():
+        local_uid, local_eid = "", ""
+        if plat in wb.SUPPORTED:
+            try:
+                local_uid, local_eid = wb.current_local_identity(plat)
+            except Exception:
+                local_uid, local_eid = "", ""
+        idents: set[tuple[str, str]] = set()
+        for uid in uids:
+            eid = local_eid if (local_uid and uid == local_uid) else ""
+            idents.add((uid, eid))
+        if idents:
+            out[plat] = idents
+    return out
+
+
 def _account_uid_lookup(managed: list[dict]) -> dict[tuple[str, str], str]:
     """构建 (platform, account_id) -> uid，用于把本机当前登录 UID 匹配到账号记录。"""
     out: dict[tuple[str, str], str] = {}
@@ -560,13 +606,37 @@ def _account_uid_lookup(managed: list[dict]) -> dict[tuple[str, str], str]:
     return out
 
 
-def account_is_current(platform: str, account_id, uid, current_uids: dict[str, set[str]]) -> bool:
+def _account_identity_lookup(managed: list[dict]) -> dict[tuple[str, str], tuple[str, str]]:
+    """构建 (platform, account_id) -> (uid, enterprise_id)，用于按租户精确匹配当前账号。"""
+    out: dict[tuple[str, str], tuple[str, str]] = {}
+    for m in managed or []:
+        aid = str(m.get("id") or "")
+        uid = str(m.get("uid") or "")
+        if aid and uid:
+            out[(str(m.get("platform") or ""), aid)] = (
+                uid, str(m.get("enterprise_id") or "").strip())
+    for key, ident in wb.identity_map().items():
+        out.setdefault(key, ident)
+    return out
+
+
+def account_is_current(platform: str, account_id, uid, current_uids: dict[str, set[str]],
+                       enterprise_id=None, current_identities: dict | None = None) -> bool:
     """判断账号是否为本机客户端当前正在使用的账号。"""
+    aid = str(account_id or "").strip()
+    auid = str(uid or "").strip()
+    if current_identities is not None:
+        idents = current_identities.get(platform) or set()
+        if idents and auid:
+            eid = str(enterprise_id or "").strip()
+            if (auid, eid) in idents:
+                return True
+            if any(u == auid for u, _e in idents):
+                # 同 UID 不同企业租户：当前登录的是另一个租户，不能按 UID 宽松命中。
+                return False
     ids = current_uids.get(platform) or set()
     if not ids:
         return False
-    aid = str(account_id or "").strip()
-    auid = str(uid or "").strip()
     if aid and aid in ids:
         return True
     if auid and auid in ids:
@@ -575,7 +645,7 @@ def account_is_current(platform: str, account_id, uid, current_uids: dict[str, s
 
 
 def _ro_account_view(r: dict, scope, direct: bool, _ck, plat: str = "", acct_meta: dict | None = None,
-                     is_current: bool = False) -> dict:
+                     is_current: bool = False, recency: dict | None = None) -> dict:
     q = _account_quota(r)
     raw = q.get("raw")
     if not isinstance(raw, dict):
@@ -597,12 +667,20 @@ def _ro_account_view(r: dict, scope, direct: bool, _ck, plat: str = "", acct_met
     if monthly_reset and (not reset_at or len(str(monthly_reset)) > len(str(reset_at))):
         reset_at = monthly_reset
     return {"id": r["account_id"], "name": r["name"], "plan": r["plan"],
+            "plan_style": q.get("plan_style") or "",
             "current": bool(is_current),
-            "alias": m.get("alias") or "", "tag": m.get("tag") or "",
+            "last_used": int((recency or {}).get("last_used") or 0),
+            "last_switched_at": int((recency or {}).get("last_switched_at") or 0),
+            "alias": m.get("alias") or "",
+            "tag": m.get("tag") or "",
+            "tags": list(m.get("tags") or ([m["tag"]] if m.get("tag") else [])),
             "remaining": rem,
             "total": q.get("total"),
             "monthly": monthly,
             "next_expiry": q.get("next_expiry"),
+            "expiring_soon": q.get("expiring_soon") or 0,
+            "expiring_packages": q.get("expiring_packages") or [],
+            "credit_groups": q.get("credit_groups") or [],
             "status": status,
             "plan_note": str(raw.get("planNote") or "") if status not in ("invalid", "error", "failed") else "",
             "packages": pkgs,
@@ -638,13 +716,17 @@ def build_overview(conn) -> dict:
         today_logs[(d.get("platform"), d.get("account_id"))] = d
     linked_platforms = _linked_family_summaries(accounts, managed, ro_state, today)
     current_uids = current_account_uids()
-    uid_lookup = _account_uid_lookup(managed)
+    current_idents = current_account_identities()
+    ident_lookup = _account_identity_lookup(managed)
+    recency = store.account_recency(conn)
 
     acct_view = []
     acct_meta = store.account_meta(conn)
     for plat, rows in accounts.items():
         if not rows:
             continue
+        rows = sorted(rows, key=lambda r: -int(
+            (recency.get(f"{plat}::{r.get('account_id')}") or {}).get("last_used") or 0))
         scope = cockpit.scope_for(plat)
         scope_ev = evidence.get(scope) if scope else None
         today_ev = scope_ev if scope_ev and scope_ev.get("date") == today.isoformat() else None
@@ -695,9 +777,14 @@ def build_overview(conn) -> dict:
                 _ro_account_view(
                     r, scope, direct, _ck, plat, acct_meta,
                     is_current=account_is_current(
-                        plat, r.get("account_id"), uid_lookup.get((plat, str(r.get("account_id") or ""))),
+                        plat, r.get("account_id"),
+                        (ident_lookup.get((plat, str(r.get("account_id") or ""))) or ("", ""))[0],
                         current_uids,
+                        enterprise_id=(ident_lookup.get(
+                            (plat, str(r.get("account_id") or ""))) or ("", ""))[1],
+                        current_identities=current_idents,
                     ),
+                    recency=recency.get(f"{plat}::{r.get('account_id')}"),
                 )
                 for r in rows
             ],

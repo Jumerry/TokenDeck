@@ -350,6 +350,129 @@ class WorkBuddySwitchTests(_support.IsolatedCase):
         self.assertTrue(res.get("already_current"))
         self.assertEqual(self._read_bytes(), before)
 
+    def test_switch_records_last_used_and_last_switched(self) -> None:
+        source = self._plain_session("used-uid", "used-access", "used-refresh")
+        self._write_auth(source)
+        self._save_imported("wb-used", "used-uid", access_token="used-access")
+        res = wb_switch.switch_account("workbuddy", "workbuddy_local_used-uid",
+                                       launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        conn = store.connect()
+        try:
+            rec = store.account_recency(conn).get("workbuddy::workbuddy_local_used-uid") or {}
+        finally:
+            conn.close()
+        self.assertGreater(int(rec.get("last_used") or 0), 0)
+        self.assertGreater(int(rec.get("last_switched_at") or 0), 0)
+
+    def test_switch_same_identity_with_newer_token_rewrites(self) -> None:
+        source = self._plain_session("same-uid", "old-access", "old-refresh")
+        self._write_auth(source)
+        self._save_imported("wb-same", "same-uid", access_token="new-access",
+                            refresh_token="new-refresh")
+        res = wb_switch.switch_account("workbuddy", "workbuddy_local_same-uid",
+                                       launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertFalse(res.get("already_current"))
+        raw = _support.read_json(self.auth_path)
+        self.assertEqual(raw["auth"]["accessToken"], "new-access")
+        self.assertEqual(raw["auth"]["refreshToken"], "new-refresh")
+
+    def test_switch_same_identity_with_newer_local_token_is_noop(self) -> None:
+        source = self._plain_session("same-uid", "client-access", "client-refresh")
+        source["auth"]["expiresAt"] = (self.future + 5000) * 1000
+        source["auth"]["refreshExpiresAt"] = (self.future + 90000) * 1000
+        self._write_auth(source)
+        self._save_imported("wb-same", "same-uid", access_token="library-access",
+                            refresh_token="library-refresh", expires_at=self.future)
+        before = self._read_bytes()
+        res = wb_switch.switch_account("workbuddy", "workbuddy_local_same-uid",
+                                       launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(res.get("already_current"))
+        self.assertEqual(self._read_bytes(), before)
+        rows = self._imported_rows()
+        same = next(r for r in rows if r.get("uid") == "same-uid")
+        self.assertEqual(same["access_token"], "library-access")
+
+    def test_switch_preserves_target_raw_session_fields(self) -> None:
+        source = self._plain_session("source-uid", "source-access", "source-refresh")
+        self._write_auth(source)
+        raw_target = {
+            "account": {
+                "uid": "target-raw-uid", "nickname": "Target Raw", "type": "team",
+                "pluginEnabled": True, "lastLogin": False, "customProfile": "keep-profile",
+            },
+            "auth": {
+                "accessToken": "old-target-access", "refreshToken": "old-target-refresh",
+                "tokenType": "Bearer", "domain": "www.workbuddy.cn",
+                "expiresAt": self.future * 1000, "scope": "custom-scope",
+                "sessionState": "target-session-state", "customGrant": "keep-grant",
+            },
+            "accounts": [{"uid": "target-raw-uid", "nickname": "Target Raw",
+                          "type": "team", "lastLogin": False}],
+            "allAccounts": [{"uid": "target-raw-uid", "nickname": "Target Raw",
+                             "type": "team", "lastLogin": False}],
+        }
+        self._save_imported(
+            "wb-target-raw", "target-raw-uid", name="Target Raw",
+            access_token="new-target-access", refresh_token="new-target-refresh",
+            profile_type="team",
+            extra={"source": "json", "domain": "www.workbuddy.cn",
+                   "enterprise_id": "", "enterprise_name": "", "profile_type": "team",
+                   "auth_raw": raw_target, "profile_raw": raw_target["account"]},
+        )
+        res = wb_switch.switch_account("workbuddy", "wb-target-raw", launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        raw = _support.read_json(self.auth_path)
+        self.assertEqual(raw["auth"]["accessToken"], "new-target-access")
+        self.assertEqual(raw["auth"]["refreshToken"], "new-target-refresh")
+        self.assertEqual(raw["auth"]["scope"], "custom-scope")
+        self.assertEqual(raw["auth"]["sessionState"], "target-session-state")
+        self.assertEqual(raw["auth"]["customGrant"], "keep-grant")
+        self.assertEqual(raw["account"]["customProfile"], "keep-profile")
+        self.assertEqual(raw["accounts"][0]["lastLogin"], True)
+        # 切换成功后原始会话快照回写到账号库，并同步为新令牌
+        row = next(r for r in self._imported_rows() if r.get("uid") == "target-raw-uid")
+        self.assertEqual(row["extra"]["auth_raw"]["auth"]["accessToken"], "new-target-access")
+        self.assertEqual(row["extra"]["auth_raw"]["auth"]["sessionState"], "target-session-state")
+
+    def test_switch_refreshes_existing_imported_source_snapshot(self) -> None:
+        source = self._plain_session("source-uid", "fresh-access", "fresh-refresh")
+        self._write_auth(source)
+        self._save_imported("wb-source-imp", "source-uid", name="Old Source",
+                            access_token="stale-access", refresh_token="stale-refresh",
+                            expires_at=self.future - 100)
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="target-access", refresh_token="target-refresh")
+        res = wb_switch.switch_account("workbuddy", "wb-target", launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        rows = self._imported_rows()
+        snap = next(r for r in rows if r.get("uid") == "source-uid")
+        self.assertEqual(snap["account_id"], "wb-source-imp")
+        self.assertEqual(snap["name"], "Old Source")
+        self.assertEqual(snap["access_token"], "fresh-access")
+        self.assertEqual(snap["refresh_token"], "fresh-refresh")
+        self.assertEqual(snap["expires_at"], self.future)
+        self.assertEqual(snap["extra"]["auth_raw"]["auth"]["accessToken"], "fresh-access")
+        self.assertEqual(snap["extra"]["profile_raw"]["uid"], "source-uid")
+
+    def test_snapshot_does_not_overwrite_other_enterprise_same_uid(self) -> None:
+        source = self._plain_session("shared-uid", "org-a-access", "org-a-refresh",
+                                     enterprise="org-a")
+        self._write_auth(source)
+        self._save_imported("wb-shared", "shared-uid", access_token="org-b-access",
+                            refresh_token="org-b-refresh", enterprise_id="org-b",
+                            enterprise_name="Org B", name="Org B")
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="target-access", refresh_token="target-refresh")
+        res = wb_switch.switch_account("workbuddy", "wb-target", launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        row = next(r for r in self._imported_rows() if r.get("uid") == "shared-uid")
+        self.assertEqual(row["access_token"], "org-b-access")
+        self.assertEqual(row["refresh_token"], "org-b-refresh")
+        self.assertEqual((row.get("extra") or {}).get("enterprise_id"), "org-b")
+
     def test_switch_same_uid_other_enterprise_is_not_already_current(self) -> None:
         source = self._plain_session("shared-uid", "org-a-access", "org-a-refresh",
                                      enterprise="org-a")
@@ -640,10 +763,14 @@ class WorkBuddySwitchTests(_support.IsolatedCase):
         try:
             meta = store.account_meta(conn)
             target_new = "workbuddy_local_target-uid"
-            self.assertEqual(meta.get(f"workbuddy::{target_new}"),
-                             {"alias": "Target Alias", "tag": "tag-t"})
-            self.assertEqual(meta.get("workbuddy::wb-source-imp"),
-                             {"alias": "Source Alias", "tag": "tag-s"})
+            target_meta = meta.get(f"workbuddy::{target_new}") or {}
+            self.assertEqual(target_meta.get("alias"), "Target Alias")
+            self.assertEqual(target_meta.get("tag"), "tag-t")
+            self.assertEqual(target_meta.get("tags"), ["tag-t"])
+            source_meta = meta.get("workbuddy::wb-source-imp") or {}
+            self.assertEqual(source_meta.get("alias"), "Source Alias")
+            self.assertEqual(source_meta.get("tag"), "tag-s")
+            self.assertEqual(source_meta.get("tags"), ["tag-s"])
             rows = {r["account_id"]: r for r in (store.load_accounts(conn).get("workbuddy") or [])}
             self.assertEqual((rows.get(target_new) or {}).get("quota", {}).get("remaining"), 42)
             self.assertEqual((rows.get("wb-source-imp") or {}).get("quota", {}).get("remaining"), 7)
@@ -695,6 +822,18 @@ class WorkBuddySwitchTests(_support.IsolatedCase):
         # 并发修改的文件不被覆盖（回滚只恢复我们写入的内容）
         self.assertEqual(self._read_bytes(), b'{"changed": true}')
         self.assertNotEqual(before, b'{"changed": true}')
+
+    def test_switch_rolls_back_when_session_sync_raises(self) -> None:
+        self._write_auth(self._plain_session("source-uid", "source-access", "source-refresh"))
+        self._save_imported("wb-target", "target-uid", access_token="target-access")
+        before = self._read_bytes()
+        with mock.patch.object(wb_session_sync, "sync_after_switch",
+                               side_effect=RuntimeError("sync exploded")):
+            res = wb_switch.switch_account("workbuddy", "wb-target",
+                                           launch=False, stop_client=False)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("sync exploded", res.get("error") or "")
+        self.assertEqual(self._read_bytes(), before)
 
     def test_switch_does_not_migrate_sessions_when_login_write_conflicts(self) -> None:
         db_path = self._make_sessions_db()
@@ -796,6 +935,317 @@ class WorkBuddySwitchTests(_support.IsolatedCase):
         }
         bad = wb_switch._unknown_encrypted_paths(raw, "workbuddy")
         self.assertEqual(bad, ["account.secretExtra"])
+
+    # ---------------- Cookpit 对齐：掉线来源 / reauth / 续期回写 ----------------
+
+    def test_switch_uses_backup_identity_after_logout_without_main_file(self) -> None:
+        backup = self.auth_path + ".bak"
+        self._write_auth(self._plain_session("source-uid", "source-access", "source-refresh"),
+                         path=backup)
+        os.makedirs(os.path.dirname(self.auth_path), exist_ok=True)
+        with open(self.auth_path + ".logged-out", "w", encoding="utf-8") as fh:
+            fh.write("logged out")
+        db_path = self._make_sessions_db("source-uid")
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="target-access", refresh_token="target-refresh")
+        res = wb_switch.switch_account("workbuddy", "wb-target",
+                                       launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue((res.get("session_sync") or {}).get("moved_total", 0) >= 1, res)
+        with closing(sqlite3.connect(db_path)) as con:
+            rows = dict(con.execute("SELECT id, user_id FROM sessions").fetchall())
+        self.assertEqual(rows["s1"], "target-uid")
+        self.assertEqual(_support.read_json(self.auth_path)["account"]["uid"], "target-uid")
+
+    def test_switch_prefers_remembered_identity_over_stale_backup(self) -> None:
+        a = self._plain_session("uid-a", "tok-a", "ref-a")
+        self._write_auth(a)
+        backup = self.auth_path + ".bak"
+        self._write_auth(a, path=backup)
+        self._save_imported("wb-b", "uid-b", name="B",
+                            access_token="tok-b", refresh_token="ref-b")
+        res1 = wb_switch.switch_account("workbuddy", "wb-b",
+                                        launch=False, stop_client=False)
+        self.assertTrue(res1.get("ok"), res1)
+        # 第一次切号后记录的身份是 B，而 .info.bak 仍是切号前 A 的旧备份。
+        os.remove(self.auth_path)
+        with open(self.auth_path + ".logged-out", "w", encoding="utf-8") as fh:
+            fh.write("logged out")
+        db_path = os.path.join(self.cfg_dir, "workbuddy.db")
+        os.makedirs(self.cfg_dir, exist_ok=True)
+        with closing(sqlite3.connect(db_path)) as con:
+            con.executescript(
+                "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, user_id TEXT, "
+                "transport TEXT, deleted_at INTEGER, space_id TEXT);"
+                "DELETE FROM sessions;"
+                "INSERT INTO sessions VALUES ('a1', 'uid-a', 'local', -1, NULL);"
+                "INSERT INTO sessions VALUES ('b1', 'uid-b', 'local', -1, NULL);"
+            )
+            con.commit()
+        self._save_imported("wb-c", "uid-c", name="C",
+                            access_token="tok-c", refresh_token="ref-c")
+        res2 = wb_switch.switch_account("workbuddy", "wb-c",
+                                        launch=False, stop_client=False)
+        self.assertTrue(res2.get("ok"), res2)
+        sync = res2.get("session_sync") or {}
+        self.assertEqual(sync.get("from"), ["uid-b"])
+        with closing(sqlite3.connect(db_path)) as con:
+            rows = dict(con.execute("SELECT id, user_id FROM sessions").fetchall())
+        self.assertEqual(rows["a1"], "uid-a")
+        self.assertEqual(rows["b1"], "uid-c")
+
+    def test_switch_binds_default_instance_and_instance_switch_is_isolated(self) -> None:
+        from wooldash import instances
+        self._write_auth(self._plain_session("source-uid", "source-access", "source-refresh"))
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="target-access", refresh_token="target-refresh")
+        res = wb_switch.switch_account("workbuddy", "wb-target",
+                                       launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        settings = instances.list_instances("workbuddy")["defaultSettings"]
+        self.assertEqual(settings.get("bindAccountId"), "wb-target")
+        self.assertFalse(settings.get("followLocalAccount"))
+
+        # 带实例目录的切号（多实例绑定）不应改写默认实例的绑定账号
+        self._save_imported("wb-other", "other-uid", name="Other",
+                            access_token="other-access", refresh_token="other-refresh")
+        inst_dir = os.path.join(self.home, "wb-inst")
+        os.makedirs(inst_dir, exist_ok=True)
+        res2 = wb_switch.switch_account("workbuddy", "wb-other",
+                                        launch=False, stop_client=False,
+                                        config_dir=inst_dir, sync_sessions=False)
+        self.assertTrue(res2.get("ok"), res2)
+        settings2 = instances.list_instances("workbuddy")["defaultSettings"]
+        self.assertEqual(settings2.get("bindAccountId"), "wb-target")
+
+    def test_switch_workbuddy_ai_prefers_target_raw_session_layout(self) -> None:
+        source = self._plain_session("ai-source", "src-acc", "src-ref",
+                                     platform="workbuddy_ai")
+        source["sourceRootField"] = "source"
+        self._write_auth(source, path=self.ai_auth_path)
+        target_raw = {
+            "auth": {"accessToken": "old-acc", "refreshToken": "old-ref",
+                     "scope": "ai-scope", "customGrant": "keep-grant"},
+            "account": {"uid": "ai-target", "nickname": "Target AI", "type": "personal",
+                        "pluginEnabled": True, "lastLogin": False},
+            "accounts": [{"uid": "ai-target", "type": "personal", "pluginEnabled": True}],
+            "allAccounts": [{"uid": "ai-target", "type": "personal"}],
+            "targetRootField": "keep",
+        }
+        self._save_imported(
+            "wba-target", "ai-target", platform="workbuddy_ai", name="Target AI",
+            access_token="ai-acc", refresh_token="ai-ref",
+            extra={"source": "json", "domain": "www.workbuddy.ai",
+                   "enterprise_id": "", "enterprise_name": "",
+                   "auth_raw": target_raw, "profile_raw": target_raw["account"]},
+        )
+        res = wb_switch.switch_account("workbuddy_ai", "wba-target",
+                                       launch=False, stop_client=False)
+        self.assertTrue(res.get("ok"), res)
+        raw = _support.read_json(self.ai_auth_path)
+        self.assertEqual(raw.get("targetRootField"), "keep")
+        self.assertNotIn("sourceRootField", raw)
+        self.assertEqual(raw["auth"]["accessToken"], "ai-acc")
+        self.assertEqual(raw["auth"]["scope"], "ai-scope")
+        self.assertEqual(raw["auth"]["customGrant"], "keep-grant")
+        self.assertEqual(raw["account"]["uid"], "ai-target")
+
+    def test_switch_blocks_account_marked_reauth_required(self) -> None:
+        self._write_auth(self._plain_session("source-uid", "source-access", "source-refresh"))
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="target-access", refresh_token="target-refresh")
+        conn = store.connect()
+        try:
+            store.update_imported_extra(
+                conn, "workbuddy",
+                {"reauth_required": True, "quota_error": "WORKBUDDY_REAUTH_REQUIRED"},
+                dedupe_key="target-uid", account_id="wb-target")
+        finally:
+            conn.close()
+        wb.clear_cache("workbuddy")
+        before = self._read_bytes()
+        res = wb_switch.switch_account("workbuddy", "wb-target",
+                                       launch=False, stop_client=False)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("失效", res.get("error") or "")
+        self.assertEqual(self._read_bytes(), before)
+
+    def test_refresh_failure_marks_reauth_and_success_clears(self) -> None:
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="old-access", refresh_token="old-refresh",
+                            expires_at=self.now - 100)
+        acc = wb.find_account("workbuddy", "wb-target")
+        self.assertIsNotNone(acc)
+
+        def fake_fail(platform, a):
+            a["_wb_refresh_failure"] = {"kind": "auth", "message": "HTTP 401 revoked"}
+            return None
+
+        with mock.patch.object(wb, "_refresh_token", side_effect=fake_fail):
+            wb._ensure_token("workbuddy", acc)
+        self.assertEqual(acc.get("quota_error"), "WORKBUDDY_REAUTH_REQUIRED")
+        wb.clear_cache("workbuddy")
+        row = next(r for r in self._imported_rows() if r.get("uid") == "target-uid")
+        self.assertTrue((row.get("extra") or {}).get("reauth_required"))
+        self.assertEqual((row.get("extra") or {}).get("quota_error"), "WORKBUDDY_REAUTH_REQUIRED")
+        acc2 = wb.find_account("workbuddy", "wb-target")
+        self.assertEqual(acc2.get("quota_error"), "WORKBUDDY_REAUTH_REQUIRED")
+
+        new_tok = {
+            "access_token": "fresh-access", "refresh_token": "fresh-refresh",
+            "expires_at": self.future, "refresh_expires_at": self.future + 86400,
+            "token_type": "Bearer", "domain": "www.workbuddy.cn",
+        }
+        with mock.patch.object(wb, "_refresh_token", return_value=new_tok):
+            wb._ensure_token("workbuddy", acc2)
+        self.assertEqual(acc2.get("access_token"), "fresh-access")
+        row = next(r for r in self._imported_rows() if r.get("uid") == "target-uid")
+        extra = row.get("extra") or {}
+        self.assertFalse(extra.get("reauth_required"))
+        self.assertFalse(extra.get("quota_error"))
+
+    def test_successful_quota_query_clears_reauth_required(self) -> None:
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="good-access", refresh_token="good-refresh")
+        conn = store.connect()
+        try:
+            store.update_imported_extra(
+                conn, "workbuddy",
+                {"reauth_required": True, "quota_error": "WORKBUDDY_REAUTH_REQUIRED"},
+                dedupe_key="target-uid", account_id="wb-target")
+        finally:
+            conn.close()
+        wb.clear_cache("workbuddy")
+        acc = wb.find_account("workbuddy", "wb-target")
+        self.assertEqual(acc.get("quota_error"), "WORKBUDDY_REAUTH_REQUIRED")
+        with mock.patch.object(wb, "_raw_post", return_value=(200, {"code": 0, "data": {}})):
+            code, _body = wb._post(acc, "workbuddy", "/v2/billing/meter/get-user-resource")
+        self.assertEqual(code, 200)
+        self.assertEqual(acc.get("quota_error") or "", "")
+        row = next(r for r in self._imported_rows() if r.get("uid") == "target-uid")
+        extra = row.get("extra") or {}
+        self.assertFalse(extra.get("reauth_required"))
+        self.assertFalse(extra.get("quota_error"))
+
+    def test_refresh_account_token_rotates_imported_credentials(self) -> None:
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="old-access", refresh_token="old-refresh")
+        new_tok = {
+            "access_token": "fresh-access", "refresh_token": "fresh-refresh",
+            "expires_at": self.future + 100, "refresh_expires_at": self.future + 86400,
+            "token_type": "Bearer", "domain": "www.workbuddy.cn",
+        }
+        responses = [(401, {"code": 401, "message": "unauthorized"}),
+                     (200, {"code": 0, "data": {}})]
+        with mock.patch.object(wb, "_raw_post", side_effect=responses), \
+                mock.patch.object(wb, "_refresh_token", return_value=new_tok) as refresh:
+            res = wb.refresh_account_token("workbuddy", "wb-target")
+        refresh.assert_called_once()
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(res.get("refreshed"))
+        self.assertEqual(res.get("message"), "登录凭据已刷新")
+        row = next(r for r in self._imported_rows() if r.get("uid") == "target-uid")
+        self.assertEqual(row.get("access_token"), "fresh-access")
+
+    def test_refresh_account_token_keeps_valid_credentials_without_rotation(self) -> None:
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="good-access", refresh_token="good-refresh")
+        with mock.patch.object(wb, "_raw_post", return_value=(200, {"code": 0, "data": {}})), \
+                mock.patch.object(wb, "_refresh_token") as refresh:
+            res = wb.refresh_account_token("workbuddy", "wb-target")
+        refresh.assert_not_called()
+        self.assertTrue(res.get("ok"), res)
+        self.assertFalse(res.get("refreshed"))
+        self.assertEqual(res.get("message"), "登录凭据有效")
+        row = next(r for r in self._imported_rows() if r.get("uid") == "target-uid")
+        self.assertEqual(row.get("access_token"), "good-access")
+        self.assertEqual(row.get("refresh_token"), "good-refresh")
+
+    def test_refresh_account_token_recovers_reauth_when_credentials_still_valid(self) -> None:
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="good-access", refresh_token="good-refresh")
+        conn = store.connect()
+        try:
+            store.update_imported_extra(
+                conn, "workbuddy",
+                {"reauth_required": True, "quota_error": "WORKBUDDY_REAUTH_REQUIRED"},
+                dedupe_key="target-uid", account_id="wb-target")
+        finally:
+            conn.close()
+        wb.clear_cache("workbuddy")
+        with mock.patch.object(wb, "_raw_post", return_value=(200, {"code": 0, "data": {}})):
+            res = wb.refresh_account_token("workbuddy", "wb-target")
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(res.get("recovered"))
+        row = next(r for r in self._imported_rows() if r.get("uid") == "target-uid")
+        self.assertFalse((row.get("extra") or {}).get("reauth_required"))
+
+    def test_refresh_syncs_new_tokens_to_desktop_and_raw_session(self) -> None:
+        session = self._plain_session("same-uid", "old-access", "old-refresh")
+        session["auth"]["expiresAt"] = (self.now - 100) * 1000
+        session["auth"]["scope"] = "custom-scope"
+        self._write_auth(session)
+        raw = copy.deepcopy(session)
+        self._save_imported(
+            "wb-same", "same-uid", name="Same",
+            access_token="old-access", refresh_token="old-refresh",
+            expires_at=self.now - 100,
+            extra={"source": "json", "domain": "www.workbuddy.cn", "auth_raw": raw},
+        )
+        acc = next(a for a in wb._imported("workbuddy") if a.get("uid") == "same-uid")
+        new_tok = {
+            "access_token": "new-access", "refresh_token": "new-refresh",
+            "expires_at": self.future, "refresh_expires_at": self.future + 86400,
+            "token_type": "Bearer", "domain": "www.workbuddy.cn",
+            "last_refresh_time": self.now,
+        }
+        with mock.patch.object(wb, "_refresh_token", return_value=new_tok):
+            changed = wb._ensure_token("workbuddy", acc)
+        self.assertTrue(changed)
+        # 原始会话快照随刷新令牌一起更新，保留自定义授权字段。
+        self.assertEqual(acc["auth_raw"]["auth"]["accessToken"], "new-access")
+        self.assertEqual(acc["auth_raw"]["auth"]["refreshToken"], "new-refresh")
+        self.assertEqual(acc["auth_raw"]["auth"]["scope"], "custom-scope")
+        self.assertEqual(acc["auth_raw"]["auth"]["expiresAt"], self.future * 1000)
+        self.assertGreater(int(acc["auth_raw"]["auth"].get("lastRefreshTime") or 0), 0)
+        # 客户端登录文件仍使用旧凭据时，回写新的登录态避免客户端继续持有失效 refresh_token。
+        raw_file = _support.read_json(self.auth_path)
+        self.assertEqual(raw_file["auth"]["accessToken"], "new-access")
+        self.assertEqual(raw_file["auth"]["refreshToken"], "new-refresh")
+        self.assertEqual(raw_file["auth"]["scope"], "custom-scope")
+        self.assertEqual(raw_file["account"]["uid"], "same-uid")
+        row = next(r for r in self._imported_rows() if r.get("uid") == "same-uid")
+        self.assertEqual(row["extra"]["auth_raw"]["auth"]["accessToken"], "new-access")
+        self.assertEqual(row["extra"]["auth_raw"]["auth"]["refreshExpiresAt"],
+                         (self.future + 86400) * 1000)
+        wb.clear_cache("workbuddy")
+
+    def test_refresh_rotated_token_drops_stale_refresh_expiry(self) -> None:
+        raw = {
+            "account": {"uid": "u-rot"},
+            "auth": {"accessToken": "a0", "refreshToken": "r0",
+                     "refreshExpiresAt": 1, "refreshExpiresIn": 1},
+        }
+        self._save_imported("wb-rot", "u-rot", access_token="a0", refresh_token="r0",
+                            refresh_expires_at=self.future + 86400)
+        conn = store.connect()
+        try:
+            store.update_imported_extra(conn, "workbuddy", {"auth_raw": raw},
+                                        dedupe_key="u-rot", account_id="wb-rot")
+            store.update_imported_token(
+                conn, "workbuddy",
+                {"access_token": "a1", "refresh_token": "r1", "expires_at": self.future,
+                 "refresh_expires_at": 0},
+                dedupe_key="u-rot", account_id="wb-rot")
+            row = next(r for r in store.imported_accounts(conn, "workbuddy")
+                       if r.get("uid") == "u-rot")
+        finally:
+            conn.close()
+        auth = row["extra"]["auth_raw"]["auth"]
+        self.assertEqual(auth["accessToken"], "a1")
+        self.assertEqual(auth["refreshToken"], "r1")
+        self.assertNotIn("refreshExpiresAt", auth)
+        self.assertNotIn("refreshExpiresIn", auth)
 
 
 class WorkBuddySwitchApiTests(_support.IsolatedCase):

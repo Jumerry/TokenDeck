@@ -18,12 +18,22 @@ def make_id(platform: str, uid: str) -> str:
 
 
 DEFAULT_WINDOW = (510, 630)  # 08:30 – 10:30
+DEFAULT_TRAE_WINDOW = (360, 720)  # 06:00 – 12:00（对齐 Cockpit TRAE 自动签到默认窗口）
 CHECKIN_CONFIG_KEY = "checkin_config"
+CHECKIN_CONFIGS_KEY = "checkin_configs"
 RO_SCHEDULE_KEY = "ro_checkin_schedules"
 _RO_SCHED_LOCK = threading.RLock()
 DEFAULT_CHECKIN_CONFIG = {"enabled": True, "window_start": DEFAULT_WINDOW[0], "window_end": DEFAULT_WINDOW[1],
-                          "max_retries": 3, "retry_interval": 15,
+                          "max_retries": 0, "retry_interval": 5,
                           "xhx_claim_auto_open": True}
+DEFAULT_TRAE_CHECKIN_CONFIG = {"enabled": False, "window_start": DEFAULT_TRAE_WINDOW[0],
+                               "window_end": DEFAULT_TRAE_WINDOW[1],
+                               "max_retries": 0, "retry_interval": 5,
+                               "xhx_claim_auto_open": True}
+_CHECKIN_FAMILY_PLATFORMS = {
+    "workbuddy": ("workbuddy", "codebuddy_cn", "codebuddy"),
+    "trae_cn": ("trae_cn", "trae_solo_cn"),
+}
 
 
 def _parse_bool(value) -> bool:
@@ -40,24 +50,38 @@ def _parse_bool(value) -> bool:
     raise ValueError("invalid bool")
 
 
-def get_checkin_config(conn: sqlite3.Connection) -> dict:
-    """全局签到配置（参考 cockpit：一套开关 + 一个随机时间段，所有账号共用）。"""
-    raw = store.meta_get(conn, CHECKIN_CONFIG_KEY)
-    cfg = dict(DEFAULT_CHECKIN_CONFIG)
-    if raw:
-        try:
-            saved = json.loads(raw)
-            if isinstance(saved, dict):
-                cfg.update({k: saved[k] for k in cfg if k in saved})
-        except (TypeError, ValueError):
-            pass
+def _checkin_family(platform: str | None) -> str:
+    plat = str(platform or "").strip()
+    if not plat:
+        return ""
+    if plat in ("workbuddy", "codebuddy_cn", "codebuddy"):
+        return "workbuddy"
+    if plat in ("trae_cn", "trae_solo_cn"):
+        return "trae_cn"
+    return plat
+
+
+def _checkin_family_platforms(family: str) -> tuple[str, ...]:
+    return _CHECKIN_FAMILY_PLATFORMS.get(family, (family,))
+
+
+def _default_checkin_config_for(family: str) -> dict:
+    if family == "trae_cn":
+        return dict(DEFAULT_TRAE_CHECKIN_CONFIG)
+    return dict(DEFAULT_CHECKIN_CONFIG)
+
+
+def _normalize_checkin_config(raw, family: str = "") -> dict:
+    cfg = _default_checkin_config_for(family)
+    if isinstance(raw, dict):
+        cfg.update({k: raw[k] for k in cfg if k in raw})
     try:
         cfg["window_start"] = max(0, min(1439, int(cfg["window_start"])))
         cfg["window_end"] = max(1, min(1440, int(cfg["window_end"])))
         cfg["max_retries"] = max(0, min(10, int(cfg["max_retries"])))
-        cfg["retry_interval"] = max(1, min(240, int(cfg["retry_interval"])))
+        cfg["retry_interval"] = max(1, min(60, int(cfg["retry_interval"])))
     except (TypeError, ValueError):
-        cfg = dict(DEFAULT_CHECKIN_CONFIG)
+        cfg = _default_checkin_config_for(family)
     try:
         cfg["enabled"] = _parse_bool(cfg.get("enabled", True))
     except (TypeError, ValueError):
@@ -69,8 +93,46 @@ def get_checkin_config(conn: sqlite3.Connection) -> dict:
     return cfg
 
 
-def set_checkin_config(conn: sqlite3.Connection, patch: dict) -> tuple[dict | None, str | None]:
-    cfg = get_checkin_config(conn)
+def _checkin_configs(conn: sqlite3.Connection) -> dict:
+    raw = store.meta_get(conn, CHECKIN_CONFIGS_KEY)
+    try:
+        data = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def get_checkin_config(conn: sqlite3.Connection, platform: str | None = None) -> dict:
+    """签到配置；指定 platform 时优先返回该平台家族的独立配置。"""
+    family = _checkin_family(platform)
+    raw = store.meta_get(conn, CHECKIN_CONFIG_KEY)
+    try:
+        saved = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        saved = {}
+    if family == "trae_cn":
+        cfg = _normalize_checkin_config({}, family)
+        override = _checkin_configs(conn).get(family)
+        if isinstance(override, dict):
+            cfg.update({k: override[k] for k in cfg if k in override})
+            return _normalize_checkin_config(cfg, family)
+        return cfg
+    cfg = _normalize_checkin_config(saved, family)
+    if not family:
+        return cfg
+    override = _checkin_configs(conn).get(family)
+    if not isinstance(override, dict):
+        return cfg
+    merged = dict(cfg)
+    merged.update({k: override[k] for k in merged if k in override})
+    return _normalize_checkin_config(merged, family)
+
+
+def set_checkin_config(conn: sqlite3.Connection, patch: dict,
+                       platform: str | None = None) -> tuple[dict | None, str | None]:
+    family = _checkin_family(platform)
+    scope_platforms = _checkin_family_platforms(family) if family else None
+    cfg = get_checkin_config(conn, platform) if family else get_checkin_config(conn)
     if "enabled" in patch and patch["enabled"] is not None:
         try:
             cfg["enabled"] = _parse_bool(patch["enabled"])
@@ -92,28 +154,47 @@ def set_checkin_config(conn: sqlite3.Connection, patch: dict) -> tuple[dict | No
     if not (0 <= cfg["window_start"] < cfg["window_end"] <= 1440):
         return None, "结束时间必须晚于开始时间"
     cfg["max_retries"] = max(0, min(10, cfg["max_retries"]))
-    cfg["retry_interval"] = max(1, min(240, cfg["retry_interval"]))
-    store.meta_set(conn, CHECKIN_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
+    cfg["retry_interval"] = max(1, min(60, cfg["retry_interval"]))
+    if family:
+        configs = _checkin_configs(conn)
+        configs[family] = cfg
+        store.meta_set(conn, CHECKIN_CONFIGS_KEY, json.dumps(configs, ensure_ascii=False))
+    else:
+        store.meta_set(conn, CHECKIN_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
     conn.commit()
-    # 所有账号今天按新的时间段重新随机一次
+    # 本次配置范围内的账号今天按新的时间段重新随机一次
     today = date.today().isoformat()
-    for row in conn.execute("SELECT id FROM my_accounts").fetchall():
+    if scope_platforms:
+        placeholders = ",".join("?" for _ in scope_platforms)
+        rows = conn.execute(
+            f"SELECT id FROM my_accounts WHERE platform IN ({placeholders})", scope_platforms
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT id FROM my_accounts").fetchall()
+    for row in rows:
         minute = pick_minute(cfg["window_start"], cfg["window_end"])
         conn.execute("UPDATE my_accounts SET schedule_minute = ?, schedule_date = ? WHERE id = ?",
                      (minute, today, row["id"]))
     conn.commit()
-    # WorkBuddy / MiniMax 等非托管账号的当日计划也清空，下次读取时按新窗口重新随机
+    # 非托管账号的当日计划也清空（按平台范围保留其他平台的计划）
     with _RO_SCHED_LOCK:
-        store.meta_set(conn, RO_SCHEDULE_KEY, "{}")
+        if scope_platforms:
+            current = ro_schedule_map(conn)
+            kept = {k: v for k, v in current.items()
+                    if str(k).partition("::")[0] not in scope_platforms}
+            store.meta_set(conn, RO_SCHEDULE_KEY, json.dumps(kept, ensure_ascii=False))
+        else:
+            store.meta_set(conn, RO_SCHEDULE_KEY, "{}")
     return cfg, None
 
 
 def pick_minute(start: int, end: int) -> int:
-    """在 [start, end) 里随机挑一个分钟；非法范围就退化为 start。"""
+    """在 [start, end] 里随机挑一个分钟（含端点，对齐 Cockpit）；非法范围退化为 start。"""
     start, end = max(0, min(1439, int(start))), max(0, min(1440, int(end)))
     if end <= start:
         return start
-    return random.randrange(start, end)
+    upper = end if end >= 1440 else end + 1
+    return random.randrange(start, upper)
 
 
 def ensure_schedule(conn: sqlite3.Connection, d: dict, cfg: dict | None = None) -> bool:
@@ -170,9 +251,9 @@ def list_accounts(conn: sqlite3.Connection, platform: str | None = None) -> list
     rows = conn.execute(sql, args).fetchall()
     out = []
     dirty = False
-    cfg = get_checkin_config(conn)
     for r in rows:
-        d = dict(r)
+        d = store.decrypt_managed_row(dict(r))
+        cfg = get_checkin_config(conn, d.get("platform"))
         dirty = ensure_schedule(conn, d, cfg) or dirty
         # 窗口 / 重试策略统一取全局配置（不再按账号单独设置）
         d.update({k: cfg[k] for k in ("window_start", "window_end", "max_retries", "retry_interval")})
@@ -212,25 +293,30 @@ def _public(d: dict) -> dict:
     if d.get("window_end") is None:
         d["window_end"] = DEFAULT_WINDOW[1]
     if d.get("max_retries") is None:
-        d["max_retries"] = 3
+        d["max_retries"] = 0
     if d.get("retry_interval") is None:
-        d["retry_interval"] = 15
+        d["retry_interval"] = 5
     d.pop("extra", None)
     return d
 
 
 def get_account(conn: sqlite3.Connection, account_id: str) -> dict | None:
     r = conn.execute("SELECT * FROM my_accounts WHERE id = ?", (account_id,)).fetchone()
-    return dict(r) if r else None
+    return store.decrypt_managed_row(dict(r)) if r else None
 
 
 def get_by_uid(conn: sqlite3.Connection, platform: str, uid: str) -> dict | None:
     r = conn.execute("SELECT * FROM my_accounts WHERE platform = ? AND uid = ?", (platform, uid)).fetchone()
-    return dict(r) if r else None
+    return store.decrypt_managed_row(dict(r)) if r else None
 
 
 def upsert_account(conn: sqlite3.Connection, data: dict) -> dict:
     now = datetime.now().isoformat(timespec="seconds")
+    enc = store.encrypt_managed_fields({
+        "access_token": data.get("access_token"),
+        "refresh_token": data.get("refresh_token"),
+        "device_key": data.get("device_key"),
+    })
     existing = get_by_uid(conn, data["platform"], data["uid"])
     if existing:
         account_id = existing["id"]
@@ -238,8 +324,9 @@ def upsert_account(conn: sqlite3.Connection, data: dict) -> dict:
             """UPDATE my_accounts SET name=?, email=?, access_token=?, refresh_token=?, device_id=?,
                 machine_id=?, device_key=?, extra=?, status='ok', last_error=NULL, updated_at=?
                WHERE id=?""",
-            (data.get("name"), data.get("email"), data.get("access_token"), data.get("refresh_token"),
-             data.get("device_id"), data.get("machine_id"), data.get("device_key"),
+            (data.get("name"), data.get("email"), enc.get("access_token"),
+             enc.get("refresh_token"), data.get("device_id"), data.get("machine_id"),
+             enc.get("device_key"),
              json.dumps(data.get("extra") or {}, ensure_ascii=False), now, account_id),
         )
     else:
@@ -253,8 +340,8 @@ def upsert_account(conn: sqlite3.Connection, data: dict) -> dict:
                 created_at, updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,'ok',1,?,?,?,?)""",
             (account_id, data["platform"], data.get("name") or data.get("email") or data["uid"],
-             data["uid"], data.get("email"), data.get("access_token"), data.get("refresh_token"),
-             data.get("device_id"), data.get("machine_id"), data.get("device_key"),
+             data["uid"], data.get("email"), enc.get("access_token"), enc.get("refresh_token"),
+             data.get("device_id"), data.get("machine_id"), enc.get("device_key"),
              json.dumps(data.get("extra") or {}, ensure_ascii=False), minute, date.today().isoformat(),
              now, now),
         )
@@ -302,6 +389,7 @@ def update_account(conn: sqlite3.Connection, account_id: str, **fields):
     if not fields:
         return
     fields["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    fields = store.encrypt_managed_fields(fields)
     cols = ", ".join(f"{k} = ?" for k in fields)
     conn.execute(f"UPDATE my_accounts SET {cols} WHERE id = ?", (*fields.values(), account_id))
     conn.commit()

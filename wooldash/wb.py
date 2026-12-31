@@ -12,15 +12,17 @@
 """
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from . import aesgcm, ospaths, sslctx, transfer, wb_desktop_crypto
 
@@ -38,6 +40,26 @@ DEFAULT_HOST = {
     "codebuddy_cn": "www.codebuddy.cn",
     "codebuddy": "www.codebuddy.ai",
 }
+# 官方业务接口（额度 / 签到）域名：与 Cockpit 对齐。
+# 注意 WorkBuddy 国内版登录/续期在 www.workbuddy.cn，业务接口在 copilot.tencent.com；
+# WorkBuddy Code 国内版续期在 copilot.tencent.com，业务接口在 www.codebuddy.cn。
+API_BASE = {
+    "workbuddy": "https://copilot.tencent.com",
+    "workbuddy_ai": "https://www.workbuddy.ai",
+    "codebuddy_cn": "https://www.codebuddy.cn",
+    "codebuddy": "https://www.codebuddy.ai",
+}
+# 签到接口域名：Cockpit 的 WorkBuddy 国内版与 WorkBuddy Code 国内版共用
+# www.codebuddy.cn 的签到接口，国际版走 WorkBuddy AI 官方域名（或企业私有云域）。
+CHECKIN_API_BASE = {
+    "workbuddy": "https://www.codebuddy.cn",
+    "workbuddy_ai": "https://www.workbuddy.ai",
+    "codebuddy_cn": "https://www.codebuddy.cn",
+    "codebuddy": "https://www.codebuddy.ai",
+}
+REAUTH_REQUIRED = "WORKBUDDY_REAUTH_REQUIRED"
+# 测试隔离时由 tests/_support.py 置为 {}，避免读取真实客户端 state.vscdb。
+STATE_DB_OVERRIDE: dict[str, tuple[str, ...]] | None = None
 # 官方 token 刷新接口（对齐 Cockpit Tools 当前的刷新实现）
 REFRESH_CFG = {
     "workbuddy": ("https://www.workbuddy.cn/v2/plugin/auth/token/refresh", "plugin"),
@@ -47,6 +69,66 @@ REFRESH_CFG = {
 }
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def account_enterprise(acc: dict | None) -> str:
+    """账号所属企业租户（空字符串表示个人租户）。"""
+    if not isinstance(acc, dict):
+        return ""
+    extra = acc.get("extra") if isinstance(acc.get("extra"), dict) else {}
+    return str(acc.get("enterprise_id") or extra.get("enterprise_id") or "").strip()
+
+
+def account_identity(acc: dict | None) -> tuple[str, str]:
+    """账号身份 = (uid, enterprise_id)，对齐 Cockpit 的 subject + tenant 语义。"""
+    if not isinstance(acc, dict):
+        return "", ""
+    return str(acc.get("uid") or "").strip(), account_enterprise(acc)
+
+
+def identity_dedupe_key(uid: str, enterprise_id: str = "") -> str:
+    """账号库 dedupe_key：个人租户沿用 uid，企业租户为 ``uid@enterprise_id``。"""
+    uid = str(uid or "").strip()
+    eid = str(enterprise_id or "").strip()
+    if not uid:
+        return ""
+    return f"{uid}@{eid}" if eid else uid
+
+
+def local_account_id(platform: str, uid: str, enterprise_id: str = "") -> str:
+    """本机只读账号卡片 ID：个人租户沿用旧格式，企业租户追加 ``@enterprise_id``。"""
+    uid = str(uid or "").strip()
+    eid = str(enterprise_id or "").strip()
+    if not uid:
+        return ""
+    base = f"{platform}_local_{uid}"
+    return f"{base}@{eid}" if eid else base
+
+
+def find_matching_account(accounts, uid: str, enterprise_id: str = "", *,
+                          ids=(), dedupe_key: str = "") -> dict | None:
+    """按 uid + 企业租户精确匹配账号，避免同 UID 多租户互相串写。"""
+    uid = str(uid or "").strip()
+    eid = str(enterprise_id or "").strip()
+    wanted_ids = {str(i) for i in ids if str(i or "").strip()}
+    dk = str(dedupe_key or "").strip()
+    rows = [a for a in (accounts or []) if isinstance(a, dict)]
+    if uid:
+        for a in rows:
+            auid, aeid = account_identity(a)
+            if auid == uid and aeid == eid:
+                return a
+        # 明确提供了 uid 时只认 (uid, enterprise_id)：绝不按 ID / dedupe_key 猜测租户。
+        return None
+    if dk:
+        for a in rows:
+            if str(a.get("dedupe_key") or "") == dk:
+                return a
+    if wanted_ids:
+        for a in rows:
+            if str(a.get("id") or a.get("account_id") or "") in wanted_ids:
+                return a
+    return None
 
 
 def _clean_host(host: str) -> str:
@@ -71,6 +153,7 @@ _TOKEN_MARGIN = 120  # 距离过期不足 2 分钟即提前处理
 
 _FILE_CACHE: dict[str, tuple] = {}
 _LOCAL_AUTH_CACHE: dict[tuple[str, str], tuple] = {}
+_STATE_DB_CACHE: dict[tuple[str, str], tuple[tuple, dict]] = {}
 _DECRYPT_HELPER = r"""
 import sys, json, multiprocessing as mp
 payload = json.load(sys.stdin)
@@ -274,6 +357,8 @@ def _account_from_data(data: dict, path: str) -> dict | None:
         "enterprise_name": _account_enterprise(data, auth, auth_inner, profile_raw, "enterprise_name", "enterpriseName"),
         "last_refresh_time": _account_last_refresh(data, auth, auth_inner),
         "source": "cockpit",
+        "auth_raw": copy.deepcopy(auth) if auth else None,
+        "profile_raw": copy.deepcopy(profile_raw) if profile_raw else None,
     }
 
 
@@ -364,6 +449,7 @@ def read_accounts(platform: str, force: bool = False, strict: bool = False) -> l
     imported = _imported(platform, strict=strict)
     _resolve_convert_rows(platform, imported)
     out = _merge_accounts(local, imported, now)
+    _apply_account_context(platform, out)
     for a in out:
         a.pop("_mtime", None)
     with _LOCK:
@@ -380,6 +466,7 @@ def clear_cache(platform: str | None = None):
             _CACHE.clear()
     _LOCAL_AUTH_CACHE.clear()
     _FILE_CACHE.clear()
+    _STATE_DB_CACHE.clear()
     try:
         from . import ro_common
         ro_common.invalidate_ro_cache(platform)
@@ -407,11 +494,12 @@ def _imported(platform: str, strict: bool = False) -> list[dict]:
         if not token and not refresh:
             continue
         extra = r.get("extra") or {}
+        raw_reauth = bool(extra.get("reauth_required")) or str(extra.get("quota_error") or "") == REAUTH_REQUIRED
         out.append({
             "id": str(r.get("account_id") or r.get("uid") or r.get("dedupe_key") or ""),
             "dedupe_key": str(r.get("dedupe_key") or ""),
-            "name": str(r.get("name") or r.get("uid") or r.get("account_id") or "账号"),
-            "email": str(r.get("email") or ""),
+            "name": str(extra.get("name") or r.get("name") or r.get("uid") or r.get("account_id") or "账号"),
+            "email": str(extra.get("email") or r.get("email") or ""),
             "access_token": token,
             "refresh_token": refresh or None,
             "token_type": str(r.get("token_type") or "Bearer"),
@@ -430,8 +518,37 @@ def _imported(platform: str, strict: bool = False) -> list[dict]:
             "enterprise_id": str(extra.get("enterprise_id") or ""),
             "enterprise_name": str(extra.get("enterprise_name") or ""),
             "last_refresh_time": int(extra.get("last_refresh_time") or 0),
+            "quota_error": (REAUTH_REQUIRED if raw_reauth else str(extra.get("quota_error") or ""))[:400],
+            "cockpit_status": "reauth_required" if raw_reauth else str(extra.get("cockpit_status") or ""),
+            "auth_raw": copy.deepcopy(extra.get("auth_raw")) if isinstance(extra.get("auth_raw"), dict) else None,
+            "profile_raw": copy.deepcopy(extra.get("profile_raw")) if isinstance(extra.get("profile_raw"), dict) else None,
+            "quota_raw": copy.deepcopy(extra.get("quota_raw")) if isinstance(extra.get("quota_raw"), dict) else None,
+            "usage_raw": copy.deepcopy(extra.get("usage_raw")) if isinstance(extra.get("usage_raw"), dict) else None,
+            "dosage_notify": copy.deepcopy(extra.get("dosage_notify")) if isinstance(extra.get("dosage_notify"), dict) else None,
+            "last_checkin_time": extra.get("last_checkin_time"),
+            "checkin_streak": int(extra.get("checkin_streak") or 0),
+            "checkin_rewards": copy.deepcopy(extra.get("checkin_rewards")),
+            "checkin_dates": copy.deepcopy(extra.get("checkin_dates")),
+            "streak_bonus_days": _as_int(extra.get("streak_bonus_days")),
+            "streak_bonus_credit": _as_int(extra.get("streak_bonus_credit")),
         })
     return out
+
+
+def _sync_raw_tokens(raw, acc: dict):
+    """按账号最新令牌同步原始会话快照（auth_raw）内的令牌与有效期字段。"""
+    if not isinstance(raw, dict):
+        return raw
+    if not (acc.get("access_token") or acc.get("refresh_token")):
+        return raw
+    try:
+        from . import store
+        return store._refresh_raw_tokens(
+            raw, str(acc.get("access_token") or ""), str(acc.get("refresh_token") or ""),
+            int(acc.get("expires_at") or 0), int(acc.get("refresh_expires_at") or 0),
+            str(acc.get("token_type") or "Bearer"), str(acc.get("domain") or ""))
+    except Exception:
+        return raw
 
 
 def _copy_creds(dst: dict, src: dict):
@@ -452,6 +569,50 @@ def _copy_creds(dst: dict, src: dict):
     for k in ("profile_type", "plan_type", "payment_type"):
         if src.get(k) and not dst.get(k):
             dst[k] = src.get(k)
+    if isinstance(dst.get("auth_raw"), dict) and (src.get("access_token") or src.get("refresh_token")):
+        dst["auth_raw"] = _sync_raw_tokens(dst["auth_raw"], dst)
+
+
+def save_account_raw_snapshot(platform: str, account: dict | None,
+                              auth_raw: dict | None,
+                              profile_raw: dict | None = None) -> bool:
+    """把完整客户端会话快照保存到账号库，供后续切号保留目标账号原始字段。"""
+    if not isinstance(auth_raw, dict) or not auth_raw:
+        return False
+    acc = account if isinstance(account, dict) else {}
+    patch = {"auth_raw": copy.deepcopy(auth_raw)}
+    if isinstance(profile_raw, dict) and profile_raw:
+        patch["profile_raw"] = copy.deepcopy(profile_raw)
+    elif isinstance(auth_raw.get("account"), dict):
+        patch["profile_raw"] = copy.deepcopy(auth_raw["account"])
+    try:
+        from . import store
+        conn = store.connect()
+        try:
+            rows = store.imported_accounts(conn, platform)
+            aids = {str(acc.get("id") or ""), str(acc.get("account_id") or "")} - {""}
+            dk = str(acc.get("dedupe_key") or "")
+            uid, eid = account_identity(acc)
+            row = next((r for r in rows if dk and str(r.get("dedupe_key") or "") == dk), None)
+            if row is None and aids:
+                cands = [r for r in rows if str(r.get("account_id") or "") in aids]
+                if len(cands) == 1:
+                    row = cands[0]
+                elif cands:
+                    row = next((r for r in cands if account_identity(r) == (uid, eid)), None)
+            if row is None and uid:
+                row = find_matching_account(rows, uid, eid)
+            if row is None:
+                return False
+            return bool(store.update_imported_extra(
+                conn, platform, patch,
+                dedupe_key=str(row.get("dedupe_key") or "") or None,
+                account_id=str(row.get("account_id") or "") or None,
+            ))
+        finally:
+            conn.close()
+    except Exception:
+        return False
 
 
 def _persist_imported(platform: str, acc: dict):
@@ -471,17 +632,76 @@ def _persist_imported(platform: str, acc: dict):
                 "domain": acc.get("domain") or "",
                 "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            extra_patch = {}
+            extra_patch = {
+                # 成功更新凭据后清除“需重新授权”标记。
+                "reauth_required": False,
+                "quota_error": "",
+                "quota_error_message": "",
+            }
             if acc.get("enterprise_id"):
                 extra_patch["enterprise_id"] = str(acc.get("enterprise_id") or "")
             if acc.get("enterprise_name"):
                 extra_patch["enterprise_name"] = str(acc.get("enterprise_name") or "")
             if acc.get("last_refresh_time"):
                 extra_patch["last_refresh_time"] = int(acc.get("last_refresh_time") or 0)
-            if extra_patch:
-                payload["extra"] = extra_patch
+            for rk in ("auth_raw", "profile_raw"):
+                if isinstance(acc.get(rk), dict):
+                    extra_patch[rk] = copy.deepcopy(acc[rk])
+            payload["extra"] = extra_patch
             store.update_imported_token(conn, platform, payload,
                                         dedupe_key=acc.get("dedupe_key"), account_id=acc.get("id"))
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _mark_reauth_required(platform: str, acc: dict, message: str = "") -> None:
+    """记录凭据刷新被拒（Cockpit 口径：只有刷新被吊销才阻止切号）。"""
+    msg = str(message or "登录已失效")[:300]
+    acc["quota_error"] = REAUTH_REQUIRED
+    acc["cockpit_status"] = "reauth_required"
+    if not acc.get("dedupe_key"):
+        return
+    try:
+        from . import store
+        conn = store.connect()
+        try:
+            store.update_imported_extra(
+                conn, platform,
+                {"reauth_required": True, "quota_error": REAUTH_REQUIRED,
+                 "quota_error_message": msg},
+                dedupe_key=acc.get("dedupe_key"), account_id=acc.get("id"))
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _clear_reauth_required(platform: str, acc: dict) -> None:
+    """业务接口调用成功说明当前凭据仍可用：清除“需重新授权”标记。
+
+    对齐 Cockpit ``apply_refresh_result``：手动额度 / 状态查询成功后会把
+    ``quota_query_last_error`` 置空，账号即可重新参与切号与后台保活。
+    """
+    if not isinstance(acc, dict):
+        return
+    flagged = (str(acc.get("cockpit_status") or "").lower() in ("reauth", "reauth_required")
+               or str(acc.get("quota_error") or "") == REAUTH_REQUIRED)
+    if not flagged:
+        return
+    acc["quota_error"] = ""
+    acc["cockpit_status"] = ""
+    if not acc.get("dedupe_key"):
+        return
+    try:
+        from . import store
+        conn = store.connect()
+        try:
+            store.update_imported_extra(
+                conn, platform,
+                {"reauth_required": False, "quota_error": "", "quota_error_message": ""},
+                dedupe_key=acc.get("dedupe_key"), account_id=acc.get("id"))
         finally:
             conn.close()
     except Exception:
@@ -516,14 +736,15 @@ def _sync_convert_credentials(dst: dict, src: dict | None, src_platform: str = "
     return ""
 
 
-def _convert_source(src_plat: str, uid: str) -> dict | None:
+def _convert_source(src_plat: str, uid: str, enterprise_id: str = "") -> dict | None:
     """为一个互转账号挑选来源凭据：本地只读文件与工具内副本取更新鲜的一份。"""
     if not src_plat or not uid:
         return None
+    eid = str(enterprise_id or "").strip()
     local = next((a for a in _local_client_accounts(src_plat)
-                  if str(a.get("uid") or "") == uid and a.get("access_token")), None)
+                  if account_identity(a) == (uid, eid) and a.get("access_token")), None)
     imported = [a for a in _imported(src_plat)
-                if a.get("source") != "convert" and str(a.get("uid") or "") == uid
+                if a.get("source") != "convert" and account_identity(a) == (uid, eid)
                 and (a.get("access_token") or a.get("refresh_token"))]
     best_imported = max(imported, key=_cred_rank) if imported else None
     if isinstance(local, dict) and isinstance(best_imported, dict):
@@ -540,7 +761,7 @@ def _resolve_convert_rows(platform: str, rows: list[dict]):
         uid = str(r.get("uid") or r.get("from_uid") or "")
         if not src_plat or not uid:
             continue
-        src = _convert_source(src_plat, uid)
+        src = _convert_source(src_plat, uid, account_enterprise(r))
         if src is None:
             continue
         _sync_convert_credentials(r, src, src_plat, dst_platform=platform)
@@ -568,16 +789,22 @@ def _acct_score(a: dict, now: float):
 
 
 def _merge_accounts(local: list[dict], imported: list[dict], now: float) -> list[dict]:
-    """按 UID 去重；同一账号取登录态更新鲜的一条，并沿用本地（Cockpit）已有的账号 ID。"""
-    merged: dict[str, dict] = {}
+    """按 (UID, 企业租户) 去重；同一账号取登录态更新鲜的一条，并沿用本地已有的账号 ID。"""
+    def _key(a: dict):
+        uid, eid = account_identity(a)
+        if uid:
+            return ("uid", uid, eid)
+        return ("id", str(a.get("id") or ""), "")
+
+    merged: dict[tuple, dict] = {}
     for a in local:
-        key = str(a.get("uid") or a.get("id") or "")
-        if not key or not a.get("access_token"):
+        key = _key(a)
+        if not key[1] or not a.get("access_token"):
             continue
         merged[key] = dict(a)
     for a in imported:
-        key = str(a.get("uid") or a.get("id") or "")
-        if not key or not (a.get("access_token") or a.get("refresh_token")):
+        key = _key(a)
+        if not key[1] or not (a.get("access_token") or a.get("refresh_token")):
             continue
         cur = merged.get(key)
         if cur is None:
@@ -593,11 +820,19 @@ def _merge_accounts(local: list[dict], imported: list[dict], now: float) -> list
             for mk in ("name", "email"):
                 if not b.get(mk) and cur.get(mk):
                     b[mk] = cur.get(mk)
+            for rk in ("auth_raw", "profile_raw"):
+                if not b.get(rk) and isinstance(cur.get(rk), dict) and b.get("source") != "convert":
+                    b[rk] = copy.deepcopy(cur[rk])
+            _merge_supplemental_fields(b, cur)
             merged[key] = b
         else:
             for mk in ("profile_type", "plan_type", "payment_type", "enterprise_id", "enterprise_name"):
                 if not cur.get(mk) and a.get(mk):
                     cur[mk] = a.get(mk)
+            for rk in ("auth_raw", "profile_raw"):
+                if not cur.get(rk) and isinstance(a.get(rk), dict):
+                    cur[rk] = copy.deepcopy(a[rk])
+            _merge_supplemental_fields(cur, a)
             if not cur.get("refresh_token") and a.get("refresh_token"):
                 cur["refresh_token"] = a.get("refresh_token")
                 cur["refresh_expires_at"] = a.get("refresh_expires_at") or 0
@@ -609,6 +844,55 @@ def _merge_accounts(local: list[dict], imported: list[dict], now: float) -> list
                 if a.get("source"):
                     cur["source"] = a.get("source")
     return list(merged.values())
+
+
+_SUPPLEMENTAL_FIELDS = (
+    "quota_raw", "usage_raw", "dosage_notify", "payment_type", "plan_type",
+    "profile_type", "enterprise_name", "last_checkin_time", "checkin_streak",
+    "checkin_rewards", "checkin_dates", "streak_bonus_days", "streak_bonus_credit",
+)
+
+
+def _merge_supplemental_fields(dst: dict, src: dict) -> None:
+    """同账号合并资料/额度快照，凭据仍由调用方按新旧单独决定。"""
+    if not isinstance(dst, dict) or not isinstance(src, dict):
+        return
+    for key in _SUPPLEMENTAL_FIELDS:
+        value = src.get(key)
+        if value not in (None, "", {}, []) and dst.get(key) in (None, "", {}, []):
+            dst[key] = copy.deepcopy(value)
+    if isinstance(src.get("profile_raw"), dict) and not isinstance(dst.get("profile_raw"), dict):
+        dst["profile_raw"] = copy.deepcopy(src["profile_raw"])
+
+
+def _apply_account_context(platform: str, accounts: list[dict]) -> None:
+    """把最近一次额度刷新得到的资料/用量补回本地只读与导入账号。"""
+    if not accounts:
+        return
+    try:
+        from . import store
+        conn = store.connect()
+        try:
+            by_platform = store.wb_account_context(conn).get(platform) or {}
+        finally:
+            conn.close()
+    except Exception:
+        return
+    if not isinstance(by_platform, dict):
+        return
+    for acc in accounts:
+        uid, eid = account_identity(acc)
+        if not uid:
+            continue
+        patch = by_platform.get(store._wb_context_key(uid, eid))
+        if not isinstance(patch, dict):
+            patch = by_platform.get(store._wb_context_key(uid, "")) or {}
+        if not isinstance(patch, dict):
+            continue
+        _merge_supplemental_fields(acc, patch)
+        for key in ("name", "email"):
+            if patch.get(key):
+                acc[key] = str(patch[key])
 
 
 def find_account(platform: str, account_id: str, force: bool = True) -> dict | None:
@@ -634,10 +918,26 @@ def uid_map(force: bool = False) -> dict[tuple[str, str], str]:
     return out
 
 
+def identity_map(force: bool = False) -> dict[tuple[str, str], tuple[str, str]]:
+    """WorkBuddy 四端 (platform, account_id) -> (uid, enterprise_id) 映射。"""
+    out: dict[tuple[str, str], tuple[str, str]] = {}
+    for plat in SUPPORTED:
+        try:
+            rows = read_accounts(plat, force=force)
+        except Exception:
+            continue
+        for a in rows:
+            aid = str(a.get("id") or a.get("account_id") or "")
+            uid, eid = account_identity(a)
+            if aid and uid:
+                out[(plat, aid)] = (uid, eid)
+    return out
+
+
 def _refresh_convert_from_source(platform: str, acc: dict) -> bool:
     src_plat = str(acc.get("from_platform") or "")
     uid = str(acc.get("uid") or acc.get("from_uid") or "")
-    src = _convert_source(src_plat, uid)
+    src = _convert_source(src_plat, uid, account_enterprise(acc))
     if src is None:
         return False
     return _sync_convert_credentials(acc, src, src_plat, dst_platform=platform) == "forward"
@@ -645,17 +945,22 @@ def _refresh_convert_from_source(platform: str, acc: dict) -> bool:
 
 def _reload_local_account(platform: str, acc: dict) -> bool:
     """本地官方客户端账号：只读重新读取共享登录文件，绝不调用刷新接口。"""
-    uid = str(acc.get("uid") or "")
+    uid, eid = account_identity(acc)
     match = None
     for a in _local_client_accounts(platform, force=True):
-        if a.get("id") == acc.get("id") or (uid and str(a.get("uid") or "") == uid):
+        if a.get("id") == acc.get("id") or (uid and account_identity(a) == (uid, eid)):
             match = a
             break
     if not match:
         return False
     before = (acc.get("access_token"), acc.get("refresh_token"), int(acc.get("expires_at") or 0))
     _copy_creds(acc, match)
+    for rk in ("auth_raw", "profile_raw"):
+        if isinstance(match.get(rk), dict):
+            acc[rk] = copy.deepcopy(match[rk])
     acc["source"] = "local"
+    acc["quota_error"] = ""
+    acc["cockpit_status"] = ""
     return (acc.get("access_token"), acc.get("refresh_token"), int(acc.get("expires_at") or 0)) != before
 
 
@@ -913,8 +1218,12 @@ def _parse_shared_auth_file(path: str, platform: str = "") -> tuple[str, dict] |
     try:
         data = json.loads(raw)
     except Exception:
+        # 官方旧版/极简登录文件可能直接写入裸 token（含 ``uid+token``）；JSON 文件缺 token 时
+        # 仍由下方 _desktop_auth_fields 判定，不能把整段 JSON 当作凭据。
         tok = raw.strip()
-        data = {"access_token": tok} if tok.count(".") == 2 else None
+        if not tok:
+            return None
+        data = {"access_token": tok}
     if not isinstance(data, dict):
         return None
     if wb_desktop_crypto.contains_encrypted_wrapper(data):
@@ -951,6 +1260,8 @@ def _parse_shared_auth_file(path: str, platform: str = "") -> tuple[str, dict] |
         # 没有 uid/昵称时仍返回一个可展示名称
         name = uid or "账号"
     creds["name"] = name
+    creds["auth_raw"] = copy.deepcopy(data)
+    creds["profile_raw"] = copy.deepcopy(acct) if isinstance(acct, dict) and acct else None
     return uid, creds
 
 
@@ -976,13 +1287,104 @@ def _read_shared_auth_file(path: str, platform: str = "", *, force: bool = False
     return result
 
 
+def _codebuddy_state_db_candidates(platform: str) -> list[str]:
+    if STATE_DB_OVERRIDE is not None:
+        return list(STATE_DB_OVERRIDE.get(platform) or ())
+    try:
+        from . import codebuddy_switch
+        return list(codebuddy_switch._db_candidates(platform))
+    except Exception:
+        return []
+
+
+def _state_db_local_account(platform: str, now: float) -> dict | None:
+    """读取 WorkBuddy Code state.vscdb 里当前登录会话（对齐 Cockpit 本地登录来源）。"""
+    if platform not in ("codebuddy_cn", "codebuddy"):
+        return None
+    for db_path in _codebuddy_state_db_candidates(platform):
+        if not db_path or not os.path.isfile(db_path):
+            continue
+        try:
+            st = os.stat(db_path)
+            sig_parts = [st.st_mtime_ns, st.st_size]
+            for suffix in ("-wal", "-shm"):
+                try:
+                    st2 = os.stat(db_path + suffix)
+                    sig_parts.extend([st2.st_mtime_ns, st2.st_size])
+                except OSError:
+                    sig_parts.extend([0, 0])
+            sig = tuple(sig_parts)
+        except OSError:
+            continue
+        cache_key = (platform, db_path)
+        hit = _STATE_DB_CACHE.get(cache_key)
+        if hit and hit[0] == sig:
+            cached = copy.deepcopy(hit[1])
+            cached["_mtime"] = st.st_mtime
+            return cached
+        try:
+            from . import codebuddy_switch
+            session = codebuddy_switch._read_session(db_path, platform)
+        except Exception:
+            continue
+        if not isinstance(session, dict):
+            continue
+        try:
+            creds = _desktop_auth_fields(session, platform=platform)
+        except Exception:
+            continue
+        token = str(creds.get("access_token") or "").strip()
+        uid = str(creds.get("uid") or "").strip()
+        if not token or not uid:
+            continue
+        try:
+            mtime = os.path.getmtime(db_path)
+        except OSError:
+            mtime = 0
+        acct = session.get("account") if isinstance(session.get("account"), dict) else {}
+        name = (str(creds.get("name") or "").strip()
+                or str(acct.get("nickname") or acct.get("label") or acct.get("email") or "").strip()
+                or uid)
+        exp = int(creds.get("expires_at") or 0)
+        profile_type = str(creds.get("profile_type") or "").strip()
+        if not profile_type:
+            profile_type = "enterprise" if str(creds.get("enterprise_id") or "").strip() else "personal"
+        item = {
+            "id": local_account_id(platform, uid, str(creds.get("enterprise_id") or "")),
+            "name": name,
+            "email": str(creds.get("email") or ""),
+            "access_token": token,
+            "refresh_token": creds.get("refresh_token"),
+            "token_type": creds.get("token_type") or "Bearer",
+            "uid": uid,
+            "domain": creds.get("domain") or "",
+            "expires_at": exp,
+            "refresh_expires_at": int(creds.get("refresh_expires_at") or 0),
+            "cockpit_status": "expired" if (exp and exp <= now) else "",
+            "quota_error": "",
+            "profile_type": profile_type,
+            "plan_type": creds.get("plan_type") or "",
+            "payment_type": creds.get("payment_type") or "",
+            "enterprise_id": creds.get("enterprise_id") or "",
+            "enterprise_name": creds.get("enterprise_name") or "",
+            "last_refresh_time": int(creds.get("last_refresh_time") or 0),
+            "source": "local",
+            "_mtime": mtime,
+            "auth_raw": copy.deepcopy(session),
+            "profile_raw": copy.deepcopy(acct) if acct else None,
+        }
+        _STATE_DB_CACHE[cache_key] = (sig, copy.deepcopy(item))
+        return item
+    return None
+
+
 def _local_client_accounts(platform: str, force: bool = False) -> list[dict]:
     """默认账号来源：只读取官方客户端写出的本地共享登录文件（不读 Cockpit 文件）。
 
-    同一平台多个共享文件时按 UID 归并，保留过期时间更新的一条；只读，不改写文件。
+    同一平台多个共享文件时按 (UID, 企业租户) 归并，保留过期时间更新的一条；只读，不改写文件。
     """
     now = time.time()
-    picked: dict[str, dict] = {}
+    picked: dict[tuple[str, str], dict] = {}
     for path in _local_auth_paths(platform):
         parsed = _read_shared_auth_file(path, platform=platform, force=force)
         if not parsed:
@@ -991,15 +1393,17 @@ def _local_client_accounts(platform: str, force: bool = False) -> list[dict]:
         exp = int(creds.get("expires_at") or 0)
         if not uid or not creds.get("access_token"):
             continue
+        eid = str(creds.get("enterprise_id") or "").strip()
+        key = (uid, eid)
         try:
             mtime = os.path.getmtime(path)
         except OSError:
             mtime = 0
-        cur = picked.get(uid)
+        cur = picked.get(key)
         if cur and (int(cur.get("expires_at") or 0), cur.get("_mtime") or 0) >= (exp, mtime):
             continue
-        picked[uid] = {
-            "id": f"{platform}_local_{uid}",
+        picked[key] = {
+            "id": local_account_id(platform, uid, eid),
             "name": creds.get("name") or uid,
             "email": creds.get("email") or "",
             "access_token": creds.get("access_token"),
@@ -1020,6 +1424,23 @@ def _local_client_accounts(platform: str, force: bool = False) -> list[dict]:
             "source": "local",
             "_mtime": mtime,
         }
+        for rk in ("auth_raw", "profile_raw"):
+            if isinstance(creds.get(rk), dict):
+                picked[key][rk] = copy.deepcopy(creds[rk])
+    if platform in ("codebuddy_cn", "codebuddy"):
+        try:
+            state_acc = _state_db_local_account(platform, now)
+        except Exception:
+            state_acc = None
+        if state_acc:
+            uid = str(state_acc.get("uid") or "")
+            eid = str(state_acc.get("enterprise_id") or "").strip()
+            key = (uid, eid)
+            cur = picked.get(key)
+            if cur is None or (int(state_acc.get("expires_at") or 0),
+                               state_acc.get("_mtime") or 0) > (
+                                   int(cur.get("expires_at") or 0), cur.get("_mtime") or 0):
+                picked[key] = state_acc
     out = []
     for a in picked.values():
         out.append(a)
@@ -1042,6 +1463,76 @@ def local_client_uid(platform: str) -> str:
     return best_uid
 
 
+def current_local_identity(platform: str) -> tuple[str, str]:
+    """返回本机客户端当前登录的 (uid, enterprise_id)（只读，跳过已登出文件）。"""
+    best_uid, best_eid, best_mtime = "", "", -1.0
+    for path in _local_auth_paths(platform):
+        parsed = _read_shared_auth_file(path, platform=platform)
+        if not parsed:
+            continue
+        uid, creds = parsed
+        if not uid:
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0
+        if mtime > best_mtime:
+            best_uid, best_eid = uid, str(creds.get("enterprise_id") or "").strip()
+            best_mtime = mtime
+    if best_uid:
+        return best_uid, best_eid
+    if platform in ("codebuddy_cn", "codebuddy"):
+        try:
+            acc = _state_db_local_account(platform, time.time())
+        except Exception:
+            acc = None
+        if isinstance(acc, dict) and acc.get("uid"):
+            return str(acc["uid"]), str(acc.get("enterprise_id") or "").strip()
+    return "", ""
+
+
+def desktop_session_owned(platform: str, acc: dict, running=None) -> bool:
+    """桌面客户端是否持有该账号的共享会话（供 Token Keeper 跳过并发轮换）。
+
+    对齐 Cockpit ``desktop_owns_session``：客户端运行中、共享登录文件属于同一
+    账号且含 refresh_token 时，只有账号库存在独立且更晚的刷新时间才允许后台续期。
+    判断不了（未运行 / 无本机登录 / 读取异常）时返回 False，不阻塞正常保活。
+    """
+    if platform not in SUPPORTED or not isinstance(acc, dict):
+        return False
+    uid, eid = account_identity(acc)
+    if not uid:
+        return False
+    local = None
+    try:
+        for row in _local_client_accounts(platform, force=True):
+            if account_identity(row) == (uid, eid):
+                local = row
+                break
+    except Exception:
+        return False
+    if not local or not str(local.get("refresh_token") or "").strip():
+        return False
+    if running is None:
+        try:
+            from . import sessions
+            running = sessions._client_running(platform)
+        except Exception:
+            running = False
+    if not running:
+        return False
+    stored_last = _time_text_ts(acc.get("last_refresh_time"))
+    local_last = _time_text_ts(local.get("last_refresh_time"))
+    stored_is_newer = bool(stored_last and local_last and stored_last > local_last)
+    separate = (
+        str(acc.get("access_token") or "") != str(local.get("access_token") or "")
+        and bool(str(acc.get("refresh_token") or "").strip())
+        and str(acc.get("refresh_token") or "") != str(local.get("refresh_token") or "")
+    )
+    return not (stored_is_newer and separate)
+
+
 def _reload_imported_latest(platform: str, acc: dict) -> bool:
     if not acc.get("dedupe_key"):
         return False
@@ -1052,7 +1543,12 @@ def _reload_imported_latest(platform: str, acc: dict) -> bool:
         return False
     before = (acc.get("access_token"), acc.get("refresh_token"), acc.get("expires_at"))
     _copy_creds(acc, cur)
+    for rk in ("auth_raw", "profile_raw"):
+        if isinstance(cur.get(rk), dict):
+            acc[rk] = copy.deepcopy(cur[rk])
     acc["source"] = cur.get("source") or "json"
+    if cur.get("quota_error"):
+        acc["quota_error"] = cur.get("quota_error")
     return (acc.get("access_token"), acc.get("refresh_token"), acc.get("expires_at")) != before
 
 
@@ -1108,7 +1604,10 @@ def _refresh_token(platform: str, acc: dict) -> dict | None:
     data = body.get("data")
     if code not in (0, 200) or not isinstance(data, dict):
         msg = str(body.get("message") or body.get("msg") or body.get("error_msg") or body.get("error") or "").strip()
-        auth = http_status in (401, 403) or is_auth_message(msg)
+        lower = msg.lower().replace("_", " ")
+        rejected = (code == 12153 or "invalid grant" in lower
+                    or ("refresh" in lower and any(w in lower for w in ("revoked", "expired", "invalid"))))
+        auth = http_status in (401, 403) or is_auth_message(msg) or rejected
         acc["_wb_refresh_failure"] = {"kind": "auth" if auth else "transient",
                                       "message": msg or f"刷新接口返回异常（http={http_status} code={code}）"}
         return None
@@ -1118,6 +1617,7 @@ def _refresh_token(platform: str, acc: dict) -> dict | None:
         return None
     acc.pop("_wb_refresh_failure", None)
     new_refresh = str(data.get("refreshToken") or data.get("refresh_token") or refresh)
+    rotated = bool(new_refresh and refresh and new_refresh != refresh)
     exp = _norm_ts(data.get("expiresAt") or data.get("expires_at"))
     if not exp:
         try:
@@ -1138,7 +1638,7 @@ def _refresh_token(platform: str, acc: dict) -> dict | None:
                 rexp = int(time.time()) + inc
         except (TypeError, ValueError):
             rexp = 0
-    if not rexp:
+    if not rexp and not rotated:
         rexp = int(acc.get("refresh_expires_at") or 0)
     return {
         "access_token": access,
@@ -1175,8 +1675,8 @@ def _adopt_newer_local_login(platform: str, acc: dict) -> bool:
         if not c.get("refresh_token"):
             continue
         c_ent = str(c.get("enterprise_id") or "").strip()
-        # 同一 UID 在不同企业下是不同登录身份，不能互用凭据。
-        if cur_ent and c_ent and cur_ent != c_ent:
+        # 同一 UID 在不同企业下是不同登录身份，不能互用凭据（含空租户与非空租户不匹配）。
+        if cur_ent != c_ent:
             continue
         cexp = int(c.get("expires_at") or 0)
         crexp = int(c.get("refresh_expires_at") or 0)
@@ -1210,9 +1710,14 @@ def _adopt_newer_local_login(platform: str, acc: dict) -> bool:
               int(acc.get("expires_at") or 0), int(acc.get("refresh_expires_at") or 0))
     original_source = acc.get("source")
     _copy_creds(acc, best)
+    for rk in ("auth_raw", "profile_raw"):
+        if isinstance(best.get(rk), dict):
+            acc[rk] = copy.deepcopy(best[rk])
     # 内存里保留原账号来源；本地文件只读，不把它改成本地账号 ID。
     if original_source:
         acc["source"] = original_source
+    acc["quota_error"] = ""
+    acc["cockpit_status"] = ""
     if acc.get("dedupe_key"):
         _persist_imported(platform, acc)
     after = (acc.get("access_token"), acc.get("refresh_token"),
@@ -1228,7 +1733,8 @@ def _propagate_convert_refresh(platform: str, acc: dict, token: dict):
         return
     try:
         src = next((a for a in _imported(src_plat)
-                    if str(a.get("uid") or "") == uid and a.get("dedupe_key")
+                    if account_identity(a) == (uid, account_enterprise(acc))
+                    and a.get("dedupe_key")
                     and a.get("source") not in ("local", "convert")), None)
     except Exception:
         return
@@ -1243,7 +1749,8 @@ def _propagate_convert_refresh(platform: str, acc: dict, token: dict):
 
 
 def _force_key(platform: str, acc: dict) -> tuple:
-    return (platform, str(acc.get("uid") or acc.get("id") or acc.get("dedupe_key") or ""))
+    uid, eid = account_identity(acc)
+    return (platform, str(uid or acc.get("id") or acc.get("dedupe_key") or ""), eid)
 
 
 def _remember_force_refresh(key: tuple, tokens: tuple[str, ...], payload: dict | None, now: float):
@@ -1255,6 +1762,71 @@ def _remember_force_refresh(key: tuple, tokens: tuple[str, ...], payload: dict |
         oldest = min(_LAST_FORCE_REFRESH, key=lambda k: _LAST_FORCE_REFRESH[k][2])
         _LAST_FORCE_REFRESH.pop(oldest, None)
     _LAST_FORCE_REFRESH[key] = (tokens, payload, now)
+
+
+def _sync_refreshed_client_login(platform: str, before: dict, after: dict) -> bool:
+    """本工具刷新出新的令牌后，若客户端当前仍在使用旧凭据则回写新登录态。
+
+    对齐 Cockpit ``store_tokens(..., sync=true)``：避免客户端继续持有已被轮换失效的
+    refresh_token，下一次自动续期失败后被动登出。
+    """
+    if platform in ("codebuddy_cn", "codebuddy"):
+        try:
+            from . import codebuddy_switch
+            return codebuddy_switch.sync_refreshed_login(platform, before, after)
+        except Exception:
+            return False
+    if platform not in ("workbuddy", "workbuddy_ai"):
+        return False
+    try:
+        from . import wb_switch
+        auth_path = wb_switch._auth_path(platform)
+        if _auth_logged_out(auth_path):
+            return False
+        existing = wb_switch._read_bytes(auth_path)
+        if not existing:
+            return False
+        try:
+            data = json.loads(existing.decode("utf-8"))
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        decoded = data
+        if wb_desktop_crypto.has_encrypted_marker(data):
+            decoded = wb_desktop_crypto.decode_session(
+                data, international=(platform == "workbuddy_ai"))
+        if not isinstance(decoded, dict):
+            return False
+        cur_uid, cur_eid, cur_access, cur_refresh = wb_switch._extract_identity_tokens(
+            decoded, platform)
+        b_uid = str(before.get("uid") or "").strip()
+        b_eid = str(before.get("enterprise_id") or "").strip()
+        b_access = str(before.get("access_token") or "")
+        b_refresh = str(before.get("refresh_token") or "")
+        if not cur_uid or cur_uid != b_uid or (cur_eid or "").strip() != b_eid:
+            return False
+        if not b_access or cur_access != b_access:
+            return False
+        # 客户端已自行轮换过登录态时不再覆盖。
+        if (cur_refresh or "") != (b_refresh or ""):
+            return False
+        account = dict(after)
+        account.pop("_wb_refresh_failure", None)
+        session_obj = wb_switch.build_client_auth_session(account, decoded, platform=platform)
+        if wb_desktop_crypto.has_encrypted_marker(data):
+            if platform == "workbuddy_ai":
+                out_obj = wb_desktop_crypto.encode_for_edition(session_obj, True)
+            else:
+                out_obj = wb_desktop_crypto.encode_session(session_obj, template=data)
+        else:
+            out_obj = session_obj
+        wb_switch._verify_session_object(out_obj, account, platform)
+        content = json.dumps(out_obj, ensure_ascii=False, indent=2).encode("utf-8")
+        wb_switch._compare_replace(auth_path, existing, content)
+        return True
+    except Exception:
+        return False
 
 
 def _ensure_token(platform: str, acc: dict, force_refresh: bool = False,
@@ -1316,14 +1888,22 @@ def _ensure_token(platform: str, acc: dict, force_refresh: bool = False,
         # 来源是官方客户端只读登录时，不独立轮换共享 refresh_token，避免顶掉客户端登录态
         if acc.get("source") == "convert":
             src = _convert_source(str(acc.get("from_platform") or ""),
-                                  str(acc.get("uid") or acc.get("from_uid") or ""))
+                                  str(acc.get("uid") or acc.get("from_uid") or ""),
+                                  account_enterprise(acc))
             if isinstance(src, dict) and src.get("source") == "local":
                 return changed
+        before_creds = {
+            "uid": acc.get("uid") or "",
+            "enterprise_id": acc.get("enterprise_id") or "",
+            "access_token": acc.get("access_token") or "",
+            "refresh_token": acc.get("refresh_token") or "",
+        }
         res = _refresh_token(platform, acc)
         if res:
             old_access = acc.get("access_token")
             _copy_creds(acc, res)
             _persist_imported(platform, acc)
+            _sync_refreshed_client_login(platform, before_creds, acc)
             if acc.get("source") == "convert":
                 _propagate_convert_refresh(platform, acc, res)
             _remember_force_refresh(
@@ -1331,6 +1911,9 @@ def _ensure_token(platform: str, acc: dict, force_refresh: bool = False,
                 (str(failed_token or old_access or ""), str(acc.get("access_token") or old_access or "")),
                 dict(res), time.time())
             return True
+        failure = acc.get("_wb_refresh_failure") or {}
+        if failure.get("kind") == "auth":
+            _mark_reauth_required(platform, acc, failure.get("message") or "登录已失效")
         if force_refresh:
             tok = str(failed_token or acc.get("access_token") or "")
             _remember_force_refresh(key, (tok,), None, time.time())
@@ -1346,9 +1929,221 @@ def _api_code(body) -> int:
         return -1
 
 
-def _raw_post(acc: dict, platform: str, path: str, timeout: int = 20):
+def _save_manual_quota_cache(platform: str, acc: dict, body) -> dict:
+    """手动刷新凭据成功时把最新额度写入 accounts 缓存（对齐 Cockpit save_quota_result）。"""
+    try:
+        from . import cockpit, store
+        recs = cockpit._wb_extract_resource_records(body)
+        if not isinstance(recs, list):
+            return {}
+        refresh_account_context(platform, acc, body)
+        wrapped = cockpit._wb_resource_wrap(platform, acc, recs, raw_body=body)
+        sq = cockpit.summarize_quota(platform, wrapped)
+        if cockpit.quota_status_kind(sq) != "ok":
+            return {}
+        aid = str(acc.get("id") or "").strip()
+        if aid:
+            raw = sq.get("raw") if isinstance(sq.get("raw"), dict) else {}
+            plan = str(raw.get("plan") or "")
+            conn = store.connect()
+            try:
+                old = next((r for r in (store.load_accounts(conn).get(platform) or [])
+                            if str(r.get("account_id") or "") == aid), None)
+                oldq = (old or {}).get("quota") or {}
+                merged = cockpit.merge_quota_result(oldq, sq, int(time.time()))
+                store.update_account_quota(conn, platform, aid, merged, plan or None)
+                store.touch_account_recency(conn, platform, aid)
+            finally:
+                conn.close()
+        return sq
+    except Exception:
+        return {}
+
+
+def _refresh_account_result(platform: str, acc: dict) -> dict:
+    """手动检查并刷新单个账号凭据（对齐 Cockpit ``refresh_account_token``）。
+
+    Cockpit 的手动刷新不是无条件轮换 refresh_token：
+
+    - 已标记失效的账号只用现有 access_token 查询一次额度，不重复使用可能已被吊销的
+      refresh_token，查询成功即恢复可用；
+    - 其余账号先查询额度，只有被 401 拒绝时才续期并重查一次（``_post`` 内置该重试），
+      凭据仍然有效时不会白轮换客户端正在使用的 refresh_token。
+    """
+    account_id = str(acc.get("id") or "")
+    flagged = (str(acc.get("cockpit_status") or "").lower() in ("reauth", "reauth_required")
+               or str(acc.get("quota_error") or "") == REAUTH_REQUIRED)
+    if flagged:
+        from . import cockpit
+        body, err = cockpit._wb_resource_request(platform, acc)
+        if isinstance(body, dict) and not err:
+            _clear_reauth_required(platform, acc)
+            sq = _save_manual_quota_cache(platform, acc, body)
+            return {"ok": True, "platform": platform, "account_id": account_id,
+                    "recovered": True, "refreshed": False,
+                    "expires_at": int(acc.get("expires_at") or 0),
+                    "remaining": sq.get("remaining"), "total": sq.get("total"),
+                    "message": "登录凭据仍有效，已解除失效标记"}
+        if str(err or "").startswith("http=0"):
+            return {"ok": False, "platform": platform, "account_id": account_id,
+                    "error": str(err) or "网络请求失败，请稍后重试"}
+        return {"ok": False, "platform": platform, "account_id": account_id,
+                "error": "登录已失效，请重新授权"}
+    before = (str(acc.get("access_token") or ""), str(acc.get("refresh_token") or ""))
+    from . import cockpit
+    body, err = cockpit._wb_resource_request(platform, acc)
+    after = (str(acc.get("access_token") or ""), str(acc.get("refresh_token") or ""))
+    rotated = after != before and bool(after[0])
+    if isinstance(body, dict) and not err:
+        sq = _save_manual_quota_cache(platform, acc, body)
+        return {"ok": True, "platform": platform, "account_id": account_id,
+                "refreshed": rotated,
+                "expires_at": int(acc.get("expires_at") or 0),
+                "remaining": sq.get("remaining"), "total": sq.get("total"),
+                "message": "登录凭据已刷新" if rotated else "登录凭据有效"}
+    failure = acc.get("_wb_refresh_failure") or {}
+    if failure.get("kind") == "auth" or acc.get("quota_error") == REAUTH_REQUIRED:
+        return {"ok": False, "platform": platform, "account_id": account_id,
+                "error": "登录已失效，请重新授权"}
+    if any(marker in str(err or "") for marker in ("http=401", "http=403", "code=401", "code=403")):
+        return {"ok": False, "platform": platform, "account_id": account_id,
+                "error": "登录已失效，请重新授权"}
+    message = str(err or "")
+    return {"ok": False, "platform": platform, "account_id": account_id,
+            "error": str(failure.get("message") or message or "刷新登录凭据失败")}
+
+
+def refresh_account_token(platform: str, account_id: str) -> dict:
+    """手动刷新单个账号凭据（对齐 Cockpit ``refresh_workbuddy_token``）。"""
+    if platform not in SUPPORTED:
+        return {"ok": False, "error": "该平台不支持刷新登录凭据"}
+    acc = find_account(platform, account_id, force=True)
+    if not acc:
+        return {"ok": False, "platform": platform, "account_id": account_id,
+                "error": "账号不存在或未找到本地登录数据"}
+    return _refresh_account_result(platform, acc)
+
+
+def refresh_all_tokens(platform: str) -> dict:
+    """手动刷新某平台全部账号凭据（对齐 Cockpit ``refresh_all_workbuddy_tokens``）。"""
+    if platform not in SUPPORTED:
+        return {"ok": False, "error": "该平台不支持刷新登录凭据"}
+    accounts = read_accounts(platform, force=True)
+    if not accounts:
+        return {"ok": True, "platform": platform, "total": 0,
+                "refreshed": 0, "failed": 0, "items": []}
+    with ThreadPoolExecutor(max_workers=min(5, len(accounts))) as ex:
+        items = list(ex.map(lambda a: _refresh_account_result(platform, a), accounts))
+    refreshed = sum(1 for r in items if r.get("ok"))
+    return {"ok": True, "platform": platform, "total": len(items),
+            "refreshed": refreshed, "failed": len(items) - refreshed, "items": items}
+
+
+def _as_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes"):
+            return True
+        if text in ("false", "0", "no", ""):
+            return False
+        if text:
+            return default
+    return default
+
+
+def _first_value(obj, *keys):
+    if not isinstance(obj, dict):
+        return None
+    for key in keys:
+        if key in obj and obj.get(key) not in (None, ""):
+            return obj.get(key)
+    return None
+
+
+def _as_int(value):
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+_CHECKIN_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_+/=-]*")
+_CHECKIN_BEARER_RE = re.compile(
+    r"(?i)\bbearer\b[\s:=,]*(\"[^\"]*\"|'[^']*'|[^\s\"',;&)}\]]+)")
+_CHECKIN_KV_RE = re.compile(
+    r"(?i)\b(access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|"
+    r"bearer[_-]?ticket|token|api[_-]?key|apikey|secret|password)\b(\s*[:=]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s\"',;&)}\]]+)")
+_AI_CHECKIN_RETRY_DELAYS = (2, 4)
+
+
+def _sanitize_checkin_message(raw, token: str = "") -> str:
+    """脱敏签到接口错误信息（对齐 Cockpit AI 签到：不泄露 token / JWT）。"""
+    text = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", str(raw or ""))
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    message = " ".join(text.split())
+    if token and len(token) >= 8:
+        message = message.replace(token, "…")
+    message = _CHECKIN_JWT_RE.sub("…", message)
+    message = _CHECKIN_BEARER_RE.sub("Bearer …", message)
+    message = _CHECKIN_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}…", message)
+    if len(message) > 200:
+        message = message[:200].rstrip() + "…"
+    return message
+
+
+def _ai_session_domain(acc: dict) -> str:
+    for cand in (acc.get("domain"),):
+        host = _clean_host(cand).lower() if isinstance(cand, str) else ""
+        if host:
+            return host
+    raw = acc.get("auth_raw") if isinstance(acc.get("auth_raw"), dict) else {}
+    auth = raw.get("auth") if isinstance(raw.get("auth"), dict) else {}
+    account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+    for obj in (auth, raw, account):
+        if not isinstance(obj, dict):
+            continue
+        host = _clean_host(obj.get("domain")).lower() if isinstance(obj.get("domain"), str) else ""
+        if host:
+            return host
+    return ""
+
+
+def _ai_checkin_origin(acc: dict) -> str:
+    """WorkBuddy 国际版签到域名：仅企业私有云域走独立 origin，其余回退官方域名。"""
+    host = _ai_session_domain(acc)
+    fallback = API_BASE["workbuddy_ai"]
+    if not host or host == "www.workbuddy.ai":
+        return fallback
+    if host in ("tencent.sso.copilot.tencent.com", "tencent.sso.codebuddy.cn"):
+        return fallback
+    for suffix in (".sso.copilot.tencent.com", ".copilot.qq.com", ".sso.codebuddy.cn"):
+        if host.endswith(suffix):
+            prefix = host[:-len(suffix)]
+            if prefix and all(ch.isalnum() or ch == "-" for ch in prefix):
+                return f"https://{host}"
+            return fallback
+    return fallback
+
+
+def _raw_post(acc: dict, platform: str, path: str, timeout: int = 20, body=None,
+              extra_headers: dict | None = None):
     host = _clean_host(acc.get("domain") or DEFAULT_HOST.get(platform) or "www.workbuddy.cn")
-    url = f"https://{host}{path}"
+    base = API_BASE.get(platform) or f"https://{host}"
+    is_checkin_path = "checkin" in str(path or "")
+    is_ai_checkin = platform == "workbuddy_ai" and (
+        is_checkin_path or "get-user-resource-summary" in str(path or ""))
+    if is_ai_checkin:
+        base = _ai_checkin_origin(acc)
+    elif is_checkin_path and platform in CHECKIN_API_BASE:
+        base = CHECKIN_API_BASE[platform]
+    url = f"{base}{path}"
     headers = {
         "Authorization": f"Bearer {acc.get('access_token') or ''}",
         "Accept": "application/json, text/plain, */*",
@@ -1367,9 +2162,19 @@ def _raw_post(acc: dict, platform: str, path: str, timeout: int = 20):
     if platform == "workbuddy_ai":
         headers["X-Product"] = "SaaS"
         headers["X-IDE-Type"] = "WorkBuddy"
-        if "checkin" in str(path or ""):
+        if is_ai_checkin:
             headers["User-Agent"] = "WorkBuddy/5.12.4"
-    req = urllib.request.Request(url, data=b"{}", method="POST", headers=headers)
+    if isinstance(extra_headers, dict):
+        for key, value in extra_headers.items():
+            if value not in (None, ""):
+                headers[str(key)] = str(value)
+    if body is None:
+        payload = b"{}"
+    elif isinstance(body, (bytes, bytearray)):
+        payload = bytes(body)
+    else:
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
             raw = r.read().decode("utf-8", errors="replace") or "{}"
@@ -1389,7 +2194,8 @@ def _raw_post(acc: dict, platform: str, path: str, timeout: int = 20):
         return 0, {"message": f"网络请求失败：{exc}"}
 
 
-def _post(acc: dict, platform: str, path: str, timeout: int = 20):
+def _post(acc: dict, platform: str, path: str, timeout: int = 20, body=None,
+          extra_headers: dict | None = None):
     _ensure_token(platform, acc)
     exp = int(acc.get("expires_at") or 0)
     failure = acc.get("_wb_refresh_failure") or {}
@@ -1397,19 +2203,23 @@ def _post(acc: dict, platform: str, path: str, timeout: int = 20):
             and failure.get("kind") in ("network", "transient"):
         # 续期只是网络/服务暂时异常，且本地 access 已过期：不要拿过期 token 打业务接口后误判登录失效。
         return 0, {"message": f"刷新登录态失败：{failure.get('message') or '网络异常'}，请稍后重试"}
-    code, body = _raw_post(acc, platform, path, timeout=timeout)
-    api_code = _api_code(body)
+    code, resp_body = _raw_post(acc, platform, path, timeout=timeout, body=body,
+                                extra_headers=extra_headers)
+    api_code = _api_code(resp_body)
     token_problem = code in (401, 403) or api_code in (401, 403)
     if token_problem:
         old_access = str(acc.get("access_token") or "")
         _ensure_token(platform, acc, force_refresh=True, failed_token=old_access or None)
         if acc.get("access_token") and acc.get("access_token") != old_access:
-            code, body = _raw_post(acc, platform, path, timeout=timeout)
+            code, resp_body = _raw_post(acc, platform, path, timeout=timeout, body=body,
+                                        extra_headers=extra_headers)
         else:
             failure = acc.get("_wb_refresh_failure") or {}
             if failure.get("kind") in ("network", "transient"):
                 return 0, {"message": f"刷新登录态失败：{failure.get('message') or '网络异常'}，请稍后重试"}
-    return code, body
+    if code == 200 and _api_code(resp_body) == 0:
+        _clear_reauth_required(platform, acc)
+    return code, resp_body
 
 
 def _msg(body: dict) -> str:
@@ -1426,11 +2236,72 @@ def is_auth_message(message) -> bool:
     )
 
 
+def _parse_checkin_status_data(data: dict) -> dict:
+    active_raw = _first_value(data, "active", "Active")
+    active = _as_bool(active_raw, True) if active_raw is not None else True
+    today = _as_bool(_first_value(data, "today_checked_in", "todayCheckedIn"), False)
+    out = {
+        "ok": True,
+        "active": active,
+        "today_checked_in": today,
+        "daily_credit": _first_value(data, "daily_credit", "dailyCredit"),
+        "today_credit": _first_value(data, "today_credit", "todayCredit"),
+        "streak_days": _as_int(_first_value(data, "streak_days", "streakDays")) or 0,
+        "total_credits": _first_value(data, "total_credits", "totalCredits"),
+    }
+    next_streak = _as_int(_first_value(data, "next_streak_day", "nextStreakDay"))
+    if next_streak is not None:
+        out["next_streak_day"] = next_streak
+    is_streak = _first_value(data, "is_streak_day", "isStreakDay")
+    if is_streak is not None:
+        out["is_streak_day"] = _as_bool(is_streak, False)
+    next_in = _as_int(_first_value(data, "next_checkin_in", "nextCheckinIn"))
+    if next_in is not None:
+        out["next_checkin_in"] = next_in
+    dates_raw = _first_value(data, "checkin_dates", "checkinDates")
+    if isinstance(dates_raw, list):
+        out["checkin_dates"] = [str(item) for item in dates_raw if isinstance(item, str)]
+    bonus_days = _as_int(_first_value(data, "streak_bonus_days", "streakBonusDays"))
+    if bonus_days is not None:
+        out["streak_bonus_days"] = bonus_days
+    bonus_credit = _as_int(_first_value(data, "streak_bonus_credit", "streakBonusCredit"))
+    if bonus_credit is not None:
+        out["streak_bonus_credit"] = bonus_credit
+    return out
+
+
+def _checkin_success_extras(data: dict) -> dict:
+    extras = {}
+    streak = _as_int(_first_value(data, "streak_days", "streakDays"))
+    if streak is not None:
+        extras["streak_days"] = streak
+    is_streak = _first_value(data, "is_streak_day", "isStreakDay")
+    if is_streak is not None:
+        extras["is_streak_day"] = _as_bool(is_streak, False)
+    next_in = _as_int(_first_value(data, "next_checkin_in", "nextCheckinIn"))
+    if next_in is not None:
+        extras["next_checkin_in"] = next_in
+    reward = data.get("reward")
+    if isinstance(reward, (dict, list, str, int, float)):
+        extras["reward"] = reward
+    dates_raw = _first_value(data, "checkin_dates", "checkinDates")
+    if isinstance(dates_raw, list):
+        extras["checkin_dates"] = [str(item) for item in dates_raw if isinstance(item, str)]
+    bonus_days = _as_int(_first_value(data, "streak_bonus_days", "streakBonusDays"))
+    if bonus_days is not None:
+        extras["streak_bonus_days"] = bonus_days
+    bonus_credit = _as_int(_first_value(data, "streak_bonus_credit", "streakBonusCredit"))
+    if bonus_credit is not None:
+        extras["streak_bonus_credit"] = bonus_credit
+    return extras
+
+
 def status_for(platform: str, acc: dict) -> dict:
     """查询签到状态：优先官方 checkin-activity-status，失败回退 checkin-status。"""
     _ensure_token(platform, acc)
     exp = int(acc.get("expires_at") or 0)
-    if not acc.get("access_token") or (exp and exp < time.time() - 60):
+    token = str(acc.get("access_token") or "")
+    if not token or (exp and exp < time.time() - 60):
         failure = acc.get("_wb_refresh_failure") or {}
         if failure.get("kind") in ("network", "transient"):
             # 仅本地续期网络/服务异常，无法据此判定账号登录失效（Cockpit 也只有 REAUTH_REQUIRED 才标失效）。
@@ -1438,21 +2309,28 @@ def status_for(platform: str, acc: dict) -> dict:
                     "message": f"刷新登录态失败：{failure.get('message') or '网络异常'}，请稍后重试"}
         return {"ok": False, "auth": True, "code": "local_expired",
                 "message": "登录已过期，请重新登录对应客户端"}
+    is_ai = platform == "workbuddy_ai"
     last_err = ""
     for path in ("/v2/billing/meter/checkin-activity-status", "/v2/billing/meter/checkin-status"):
         code, body = _post(acc, platform, path)
-        if code == 200 and _api_code(body) == 0 and isinstance(body, dict) and isinstance(body.get("data"), dict):
-            d = body["data"]
-            return {
-                "ok": True,
-                "active": bool(d.get("active", True)),
-                "today_checked_in": bool(d.get("today_checked_in", d.get("todayCheckedIn", False))),
-                "daily_credit": d.get("daily_credit") or d.get("dailyCredit"),
-                "today_credit": d.get("today_credit") or d.get("todayCredit"),
-                "streak_days": d.get("streak_days") or d.get("streakDays") or 0,
-                "total_credits": d.get("total_credits"),
-            }
-        last_err = f"http={code} {_msg(body)}"
+        api_code = _api_code(body)
+        if is_ai and isinstance(body, dict) and body.get("code") is None:
+            # Cockpit json_code 对缺省 code 按 0 处理
+            api_code = 0
+        if is_ai and api_code == 1001:
+            # Cockpit 口径：AI 签到活动已领取状态返回 1001（今日已签到）。
+            return {"ok": True, "active": True, "today_checked_in": True,
+                    "daily_credit": 0, "today_credit": None, "streak_days": 0}
+        if code == 200 and api_code == 0 and isinstance(body, dict) and isinstance(body.get("data"), dict):
+            return _parse_checkin_status_data(body["data"])
+        if is_ai and api_code in (1002, 1003):
+            msg = _sanitize_checkin_message(_msg(body), token) if isinstance(body, dict) else ""
+            return {"ok": False, "auth": False, "terminal": True, "code": "terminal",
+                    "message": msg or f"签到接口返回终止状态（code={api_code}）"}
+        msg_raw = _msg(body) if isinstance(body, dict) else "unknown error"
+        if is_ai:
+            msg_raw = _sanitize_checkin_message(msg_raw, token)
+        last_err = f"http={code} {msg_raw}"
     return {"ok": False, "auth": is_auth_message(last_err),
             "message": f"查询签到状态失败（{last_err}）"}
 
@@ -1462,30 +2340,64 @@ def checkin_account(platform: str, acc: dict) -> dict:
     st = status_for(platform, acc)
     if not st.get("ok"):
         return {"ok": False, "status": "invalid" if st.get("auth") else "failed",
-                "auth": bool(st.get("auth")), "message": st.get("message") or "查询签到状态失败"}
+                "auth": bool(st.get("auth")), "terminal": bool(st.get("terminal")),
+                "message": st.get("message") or "查询签到状态失败"}
     if st.get("today_checked_in"):
+        credit = st.get("today_credit")
+        if credit is None:
+            credit = st.get("daily_credit")
+        extras = _checkin_success_extras(st)
+        extras.setdefault("streak_days", st.get("streak_days", 0))
         return {"ok": True, "status": "already_checked", "active": True, "today_checked_in": True,
-                "credit": st.get("today_credit"), "message": "今日已签到"}
+                "credit": credit, "message": "今日已签到", **extras}
     if st.get("active") is False:
-        return {"ok": True, "status": "inactive", "active": False, "message": "该账号当前不可签到（活动未开放或未激活）"}
-    code, body = _post(acc, platform, "/v2/billing/meter/daily-checkin")
-    api_code = _api_code(body)
+        return {"ok": True, "status": "inactive", "active": False,
+                "message": "该账号当前不可签到（活动未开放或未激活）",
+                **_checkin_success_extras(st)}
+    is_ai = platform == "workbuddy_ai"
+    token = str(acc.get("access_token") or "")
+    attempt = 0
+    delays = _AI_CHECKIN_RETRY_DELAYS if is_ai else ()
+    while True:
+        code, body = _post(acc, platform, "/v2/billing/meter/daily-checkin")
+        api_code = _api_code(body)
+        if is_ai and isinstance(body, dict) and body.get("code") is None:
+            api_code = 0
+        if is_ai and (code >= 500 or api_code == 10000) and attempt < len(delays):
+            time.sleep(delays[attempt])
+            attempt += 1
+            continue
+        break
     if code == 200 and api_code == 0 and isinstance(body, dict) and isinstance(body.get("data"), dict):
         d = body["data"]
-        ok = bool(d.get("success", True))
+        ok = _as_bool(d.get("success"), True)
         msg = str(d.get("message") or ("签到成功" if ok else "签到失败"))
-        credit = d.get("credit", d.get("today_credit"))
+        if is_ai:
+            msg = _sanitize_checkin_message(msg, token) or msg
+        credit = _first_value(d, "credit", "today_credit", "todayCredit")
+        extras = _checkin_success_extras(d)
         if ok:
             return {"ok": True, "status": "success", "active": True, "today_checked_in": True,
-                    "credit": credit, "message": msg}
+                    "credit": credit, "message": msg, **extras}
         if "已签到" in msg or "已经签到" in msg:
             return {"ok": True, "status": "already_checked", "active": True, "today_checked_in": True,
-                    "credit": credit, "message": msg}
+                    "credit": credit, "message": msg, **extras}
         return {"ok": False, "status": "failed", "message": msg}
     msg = _msg(body) if isinstance(body, dict) else "签到失败"
-    if "已签到" in msg or "已经签到" in msg:
+    if is_ai:
+        msg = _sanitize_checkin_message(msg, token) or msg
+    if api_code == 1001 or "已签到" in msg or "已经签到" in msg:
         return {"ok": True, "status": "already_checked", "active": True, "today_checked_in": True,
-                "message": msg}
+                "message": msg or "今日已签到"}
+    if is_ai and api_code in (1002, 1003):
+        return {"ok": False, "status": "failed", "terminal": True,
+                "message": msg or f"签到失败（code={api_code}）"}
+    if is_ai and code == 401:
+        # Cockpit 口径：资源汇总接口仍可用说明令牌本身有效，只是签到要求官方客户端标识。
+        s_code, s_body = _raw_post(acc, platform, "/billing/meter/get-user-resource-summary", timeout=20)
+        if s_code == 200 and _api_code(s_body) == 0:
+            return {"ok": False, "status": "failed", "terminal": True,
+                    "message": "WorkBuddy AI 的签到需要使用 WorkBuddy AI 官方客户端"}
     auth = code in (401, 403) or api_code in (401, 403) or is_auth_message(msg)
     return {"ok": False, "status": "invalid" if auth else "failed", "auth": auth,
             "message": f"签到失败（http={code}）：{msg}"}
@@ -1529,6 +2441,53 @@ def refresh_status(platform: str) -> dict:
     return {"ok": True, "items": states, "today": date.today().isoformat()}
 
 
+def update_checkin_info(platform: str, account_id: str, info: dict, *,
+                        uid: str = "", enterprise_id: str = "") -> bool:
+    """把签到 streak / 奖励 / 最近签到时间持久化到导入账号 extra。"""
+    if not isinstance(info, dict):
+        return False
+    patch = {k: copy.deepcopy(v) for k, v in info.items()
+             if k in ("last_checkin_time", "checkin_streak", "checkin_rewards",
+                      "checkin_dates", "streak_bonus_days", "streak_bonus_credit")
+             and v is not None}
+    if not patch:
+        return False
+    from . import store
+    try:
+        conn = store.connect()
+    except Exception:
+        return False
+    try:
+        rows = store.imported_accounts(conn, platform)
+        target = None
+        for row in rows:
+            if str(row.get("account_id") or "") == str(account_id or ""):
+                target = row
+                break
+        if target is None and uid:
+            for row in rows:
+                if str(row.get("uid") or "") != str(uid):
+                    continue
+                if str(row.get("enterprise_id") or "") != str(enterprise_id or ""):
+                    continue
+                target = row
+                break
+        updated = False
+        if target is not None:
+            updated = bool(store.update_imported_extra(
+                conn, platform, patch, dedupe_key=str(target.get("dedupe_key") or "")))
+        if uid:
+            # 纯本地只读账号没有 imported_accounts 行，签到元数据写入按
+            # (uid, enterprise_id) 建立的补充上下文，再由账号合并流程读回。
+            store.set_wb_account_context(conn, platform, str(uid), str(enterprise_id or ""), patch)
+            updated = True
+        return updated
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
 def persist_status(conn, platform: str, items: dict, day: str | None = None) -> None:
     """把签到状态和明确鉴权失败同步到本工具账号缓存；普通网络错误不误标失效。"""
     from . import store
@@ -1543,20 +2502,29 @@ def persist_status(conn, platform: str, items: dict, day: str | None = None) -> 
         if not account_id or not isinstance(st, dict):
             continue
         oldq = dict(((rows.get(account_id) or {}).get("quota") or {}))
+        row = rows.get(account_id) or {}
         if st.get("ok"):
             own = store.ro_checkin_state(conn).get(f"{platform}::{account_id}") or {}
             same_day_success = own.get("date") == day and own.get("status") == "success"
             status = str(st.get("status") or "").strip().lower()
             checked = bool(st.get("today_checked_in")) or status in ("success", "already_checked")
+            info = _checkin_meta_from_result(st, checked=False)
+            if info:
+                update_checkin_info(
+                    platform, account_id, info,
+                    uid=str(row.get("uid") or ""),
+                    enterprise_id=str(row.get("enterprise_id") or ""),
+                )
             if checked:
                 # 本工具当天已签到成功时保留 success，不被状态刷新覆盖成 already_checked。
                 if not same_day_success:
                     store.set_ro_checkin_state(
                         conn, platform, account_id, day, "already_checked",
-                        st.get("today_credit"), "今日已签到")
+                        st.get("today_credit"), "今日已签到", extra=info)
             elif st.get("active") is False or status == "inactive":
                 if not same_day_success:
-                    store.set_ro_checkin_state(conn, platform, account_id, day, "inactive", None, "当前不可签到")
+                    store.set_ro_checkin_state(
+                        conn, platform, account_id, day, "inactive", None, "当前不可签到", extra=info)
             elif st.get("today_checked_in") is False:
                 # 仅在状态接口明确给出“今日未签到”时清理陈旧状态，避免缺少字段的 checkin 结果误清。
                 if own.get("date") == day and own.get("status") != "success":
@@ -1575,3 +2543,592 @@ def persist_status(conn, platform: str, items: dict, day: str | None = None) -> 
             oldq["error"] = (message or "登录已失效，请重新授权")[:300]
             oldq["checked_at"] = now_ts
             store.update_account_quota(conn, platform, account_id, oldq)
+
+
+def _checkin_meta_from_result(res: dict, *, checked: bool) -> dict:
+    """从签到 / 状态结果提取需长期保留的账号级签到字段。"""
+    if not isinstance(res, dict):
+        return {}
+    info: dict = {}
+    streak = _as_int(res.get("streak_days"))
+    if streak is not None:
+        info["checkin_streak"] = streak
+    for key in ("checkin_dates", "streak_bonus_days", "streak_bonus_credit"):
+        if res.get(key) is not None:
+            info[key] = copy.deepcopy(res[key])
+    if checked:
+        if res.get("last_checkin_time") is not None:
+            info["last_checkin_time"] = _as_int(res.get("last_checkin_time"))
+        reward = res.get("reward")
+        if reward is None and res.get("credit") is not None:
+            reward = {"credit": res.get("credit")}
+        if reward is not None:
+            info["checkin_rewards"] = copy.deepcopy(reward)
+    return info
+
+
+# ---------------- 粘贴 access token 新增（对齐 Cockpit build_payload_from_token） ----------------
+
+# Cockpit：GET {auth_endpoint}/v2/plugin/accounts，按 lastLogin 选账号，再补拉
+# dosage notify / payment type / user resource 组成完整凭据。
+TOKEN_ACCOUNTS_ENDPOINT = {
+    "workbuddy": "https://copilot.tencent.com/v2/plugin/accounts",
+    "workbuddy_ai": "https://www.workbuddy.ai/v2/plugin/accounts",
+    "codebuddy_cn": "https://copilot.tencent.com/v2/plugin/accounts",
+    "codebuddy": "https://www.codebuddy.ai/v2/plugin/accounts",
+}
+
+
+def _http_json(url: str, *, method: str = "GET", headers: dict | None = None,
+               timeout: int = 20, body=None):
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
+            raw = r.read().decode("utf-8", errors="replace") or "{}"
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = {"message": raw[:200]}
+            return int(getattr(r, "status", 200) or 200), parsed
+    except urllib.error.HTTPError as e:
+        try:
+            parsed = json.loads(e.read().decode("utf-8", errors="replace") or "{}")
+        except Exception:
+            parsed = {}
+        return int(e.code or 0), parsed if isinstance(parsed, dict) else {}
+    except Exception as exc:
+        return 0, {"message": f"网络请求失败：{exc}"}
+
+
+def fetch_account_profiles(platform: str, access_token: str, *,
+                           domain: str = "", enterprise_id: str = "") -> list[dict]:
+    """读取 /v2/plugin/accounts 的完整账号列表。"""
+    endpoint = TOKEN_ACCOUNTS_ENDPOINT.get(platform)
+    token = str(access_token or "").strip()
+    if not endpoint or not token:
+        return []
+    host = _clean_host(domain or DEFAULT_HOST.get(platform) or "")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": _UA,
+    }
+    if host:
+        headers["X-Domain"] = host
+    eid = str(enterprise_id or "").strip()
+    if eid:
+        headers["X-Enterprise-Id"] = eid
+        headers["X-Tenant-Id"] = eid
+    status, body = _http_json(endpoint, headers=headers, timeout=25)
+    if status != 200:
+        return []
+    code = _api_code(body) if isinstance(body, dict) and "code" in body else 0
+    if code not in (0, 200):
+        return []
+    data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    rows = data.get("accounts") if isinstance(data.get("accounts"), list) else []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def build_login_from_token(platform: str, access_token: str) -> dict:
+    """用 access token 拉取 /v2/plugin/accounts 解析账号身份（对齐 Cockpit build_login_from_token）。"""
+    endpoint = TOKEN_ACCOUNTS_ENDPOINT.get(platform)
+    if not endpoint:
+        raise ValueError("该平台不支持使用 access token 添加账号")
+    token = str(access_token or "").strip()
+    if not token:
+        raise ValueError("缺少 access token")
+    status, body = _http_json(endpoint, headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": _UA,
+    }, timeout=25)
+    if status == 0:
+        raise RuntimeError(str(body.get("message") or "请求 accounts 失败"))
+    if status in (401, 403):
+        raise RuntimeError("access token 已失效或无权访问 accounts 接口")
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    rows = data.get("accounts") if isinstance(data.get("accounts"), list) else []
+    rows = [r for r in rows if isinstance(r, dict)]
+    account_data = next((r for r in rows if r.get("lastLogin") is True), None) or (rows[0] if rows else {})
+    uid = str(account_data.get("uid") or "").strip()
+    nickname = str(account_data.get("nickname") or "").strip()
+    email = str(account_data.get("email") or "").strip()
+    enterprise_id = str(account_data.get("enterpriseId") or "").strip()
+    enterprise_name = str(account_data.get("enterpriseName") or "").strip()
+    if not uid and not nickname and not email:
+        msg = str(body.get("message") or body.get("msg") or "accounts 响应缺少账号信息")
+        raise RuntimeError(msg)
+    return {
+        "uid": uid,
+        "name": nickname or email or uid or "unknown",
+        "email": email or nickname or uid or "unknown",
+        "enterprise_id": enterprise_id,
+        "enterprise_name": enterprise_name,
+        "profile_raw": account_data or None,
+        "access_token": token,
+    }
+
+
+def refresh_account_context(platform: str, acc: dict,
+                            user_resource: dict | None = None) -> dict:
+    """刷新账号资料、dosage 预警与 payment_type，并持久化到账号补充缓存。
+
+    任何子请求失败都不影响本次额度结果；只更新与当前 UID + 企业身份匹配的资料，
+    不会用同一 token 下的其他账号覆盖当前账号。
+    """
+    if not isinstance(acc, dict) or platform not in SUPPORTED:
+        return {}
+    patch: dict = {}
+    uid, eid = account_identity(acc)
+
+    profiles = fetch_account_profiles(
+        platform, str(acc.get("access_token") or ""),
+        domain=str(acc.get("domain") or ""), enterprise_id=eid)
+    if uid:
+        profile = next((
+            row for row in profiles
+            if str(row.get("uid") or "").strip() == uid
+            and str(row.get("enterpriseId") or row.get("enterprise_id") or "").strip() == eid
+        ), None)
+        if isinstance(profile, dict):
+            patch["profile_raw"] = copy.deepcopy(profile)
+            nickname = str(profile.get("nickname") or profile.get("name") or "").strip()
+            email = str(profile.get("email") or "").strip()
+            ename = str(profile.get("enterpriseName") or profile.get("enterprise_name") or "").strip()
+            ptype = str(profile.get("type") or "").strip()
+            if nickname:
+                acc["name"] = nickname
+                patch["name"] = nickname
+            if email:
+                acc["email"] = email
+                patch["email"] = email
+            if ename:
+                acc["enterprise_name"] = ename
+                patch["enterprise_name"] = ename
+            if ptype:
+                acc["profile_type"] = ptype
+                patch["profile_type"] = ptype
+            for key in ("editionType", "planType"):
+                if profile.get(key):
+                    plan_type = str(profile.get(key) or "").strip()
+                    acc["plan_type"] = plan_type
+                    patch["plan_type"] = plan_type
+                    break
+            acc["profile_raw"] = copy.deepcopy(profile)
+
+    dosage = fetch_dosage_notify(acc, platform)
+    if isinstance(dosage, dict) and dosage:
+        normalized = _parse_dosage_notify(dosage)
+        acc["dosage_notify"] = normalized
+        patch["dosage_notify"] = normalized
+    payment = fetch_payment_type(acc, platform)
+    if isinstance(payment, dict) and payment:
+        payment_type = _parse_payment_type(payment)
+        if payment_type:
+            acc["payment_type"] = payment_type
+            patch["payment_type"] = payment_type
+
+    if isinstance(user_resource, dict) and user_resource:
+        combined = acc.get("quota_raw") if isinstance(acc.get("quota_raw"), dict) else {}
+        combined = copy.deepcopy(combined)
+        combined["userResource"] = copy.deepcopy(user_resource)
+        if isinstance(acc.get("dosage_notify"), dict) and acc.get("dosage_notify"):
+            combined["dosage"] = {"data": {
+                "dosageNotifyCode": acc["dosage_notify"].get("code"),
+                "dosageNotifyZh": acc["dosage_notify"].get("zh"),
+                "dosageNotifyEn": acc["dosage_notify"].get("en"),
+            }}
+        if isinstance(payment, dict) and payment:
+            combined["payment"] = copy.deepcopy(payment)
+        acc["quota_raw"] = combined
+        acc["usage_raw"] = copy.deepcopy(user_resource)
+        patch["quota_raw"] = combined
+        patch["usage_raw"] = user_resource
+
+    if not patch:
+        return {}
+    try:
+        from . import store
+        conn = store.connect()
+        try:
+            if uid:
+                store.set_wb_account_context(conn, platform, uid, eid, patch)
+            if acc.get("dedupe_key"):
+                store.update_imported_extra(
+                    conn, platform, patch,
+                    dedupe_key=str(acc.get("dedupe_key") or ""),
+                    account_id=str(acc.get("id") or ""))
+            if isinstance(patch.get("dosage_notify"), dict) and acc.get("id"):
+                d = patch["dosage_notify"]
+                record_dosage_notify(conn, platform, str(acc.get("id") or ""), {"data": {
+                    "dosageNotifyCode": d.get("code"),
+                    "dosageNotifyZh": d.get("zh"),
+                    "dosageNotifyEn": d.get("en"),
+                }})
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return patch
+
+
+def build_payload_from_token(platform: str, access_token: str) -> dict:
+    """从 access token 构建完整账号字段（对齐 Cockpit build_payload_from_token）。"""
+    login = build_login_from_token(platform, access_token)
+    temp = {"access_token": login["access_token"], "uid": login["uid"],
+            "enterprise_id": login["enterprise_id"], "domain": ""}
+    dosage = fetch_dosage_notify(temp, platform)
+    payment = fetch_payment_type(temp, platform)
+    from . import cockpit
+    user_resource, _resource_error = cockpit._wb_resource_request(platform, temp)
+    combined: dict = {}
+    if isinstance(dosage, dict) and dosage:
+        combined["dosage"] = dosage
+    if isinstance(payment, dict) and payment:
+        combined["payment"] = payment
+    if isinstance(user_resource, dict) and user_resource:
+        combined["userResource"] = user_resource
+    notify = _parse_dosage_notify(dosage)
+    return {
+        **login,
+        "dosage_notify": notify,
+        "payment_type": _parse_payment_type(payment),
+        "quota_raw": combined or None,
+        "usage_raw": user_resource,
+        "expires_at": transfer._jwt_exp(login["access_token"]) or 0,
+    }
+
+
+def _parse_dosage_notify(body) -> dict:
+    data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+    code = data.get("dosageNotifyCode")
+    code_text = str(code) if code not in (None, "") else ""
+    return {
+        "code": code_text,
+        "zh": str(data.get("dosageNotifyZh") or ""),
+        "en": str(data.get("dosageNotifyEn") or ""),
+    }
+
+
+def _parse_payment_type(body) -> str:
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, str):
+        return data.strip()
+    if isinstance(data, dict):
+        val = data.get("paymentType")
+        if isinstance(val, str):
+            return val.strip()
+    return ""
+
+
+def fetch_dosage_notify(acc: dict, platform: str):
+    code, body = _post(acc, platform, "/v2/billing/meter/get-dosage-notify", timeout=15)
+    if code != 200 or _api_code(body) not in (0, 200):
+        return None
+    return body
+
+
+def fetch_payment_type(acc: dict, platform: str):
+    code, body = _post(acc, platform, "/v2/billing/meter/get-payment-type", timeout=15)
+    if code != 200 or _api_code(body) not in (0, 200):
+        return None
+    return body
+
+
+def fetch_enterprise_usage(acc: dict, platform: str):
+    """企业版用户用量（对齐 Cockpit fetch_enterprise_user_usage）。"""
+    if not str(acc.get("enterprise_id") or "").strip():
+        return None
+    code, body = _post(acc, platform, "/v2/billing/meter/get-enterprise-user-usage", timeout=20)
+    if code != 200 or _api_code(body) not in (0, 200):
+        return None
+    return body
+
+
+# 与 Cockpit buddy_resource_api.rs 一致的积分包代码分组（付费包 / 免费及活动包）。
+WB_CREDIT_PAID_CODES = (
+    "TCACA_code_002_AkiJS3ZHF5",
+    "TCACA_code_005_maRGyrHhw1",
+    "TCACA_code_003_FAnt7lcmRT",
+    "TCACA_code_023_4xbGhMrE6q",
+    "TCACA_code_026_BaESVICNoi",
+    "TCACA_code_027_0FCGVA6vSa",
+    "TCACA_code_043_6oIkxT7Z0S",
+    "TCACA_code_009_0XmEQc2xOf",
+    "TCACA_code_038_OhvqZtiPKr",
+    "TCACA_code_036_lupO5WgNdG",
+)
+WB_CREDIT_FREE_CODES = (
+    "TCACA_code_001_PqouKr6QWV",
+    "TCACA_code_008_cfWoLwvjU4",
+    "TCACA_code_035_ArVxJcGDsm",
+    "TCACA_code_006_DbXS0lrypC",
+    "TCACA_code_039_KRcQj7wUat",
+    "TCACA_code_040_mi9rCYg46x",
+    "TCACA_code_007_nzdH5h4Nl0",
+    "TCACA_code_028_NtpWi0jzXs",
+    "TCACA_code_037_WxOD3MpI2o",
+    "TCACA_code_029_6wCGEWquYy",
+    "TCACA_code_030_BjSt89qTvr",
+)
+WB_CREDIT_PAGE_SIZE = 200
+
+
+def _credit_package_body(page: int, expired: bool, now_dt: datetime | None = None) -> dict:
+    """积分包分页请求体（对齐 Cockpit buddy_resource_api::detail_body）。"""
+    now = now_dt or datetime.now()
+    body = {
+        "PageNumber": max(1, int(page or 1)),
+        "PageSize": WB_CREDIT_PAGE_SIZE,
+        "IsDisplayTotalInfo": True,
+        "Status": [2, 3] if expired else [0, 3],
+    }
+    if expired:
+        begin = now - timedelta(days=365 * 101)
+        body["PackageEndTimeRangeBegin"] = begin.strftime("%Y-%m-%d %H:%M:%S")
+        body["PackageEndTimeRangeEnd"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        body["OrderBy"] = "endTime"
+        body["SortBy"] = "desc"
+    else:
+        body["OnlyValidPeriod"] = True
+    return body
+
+
+def _credit_package_rows(data: dict) -> tuple[list[dict], int | None]:
+    """解析分页响应中的 Accounts 与 TotalCount。"""
+    rows = data.get("Accounts")
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list):
+        return [], None
+    total = data.get("TotalCount")
+    try:
+        total_n = int(total) if total not in (None, "") else None
+    except (TypeError, ValueError):
+        total_n = None
+    if total_n is not None and total_n <= 0:
+        total_n = None
+    out = [
+        row for row in rows
+        if isinstance(row, dict)
+        and str(row.get("CapacityType") if row.get("CapacityType") is not None else "") != "4"
+    ]
+    return out, total_n
+
+
+def fetch_credit_packages(acc: dict, platform: str, package_codes=None,
+                          expired: bool = False, page: int = 1,
+                          locale: str = "zh") -> dict | None:
+    """分页查询当前 / 已过期积分包（对齐 Cockpit fetch_credit_packages）。"""
+    requested = [str(code) for code in (package_codes or []) if str(code or "").strip()]
+    paid = [code for code in WB_CREDIT_PAID_CODES if not requested or code in requested]
+    free = [code for code in WB_CREDIT_FREE_CODES if not requested or code in requested]
+    language = "zh" if str(locale or "zh").lower().startswith("zh") else "en"
+    page_no = max(1, int(page or 1))
+    items: list[dict] = []
+    has_more = False
+    for route, codes, extra in (
+        ("get-user-resource-paid-packages", paid, {}),
+        ("get-user-resource-free-packages", free, {}),
+    ):
+        if not codes:
+            continue
+        body = _credit_package_body(page_no, expired)
+        body["PackageCodes"] = codes
+        body.update(extra)
+        code, resp = _post(
+            acc, platform, f"/billing/meter/{route}", timeout=25, body=body,
+            extra_headers={"Accept-Language": language})
+        if code != 200 or _api_code(resp) not in (0, 200):
+            return None
+        data = resp.get("data") if isinstance(resp, dict) else None
+        if not isinstance(data, dict):
+            return None
+        rows, total = _credit_package_rows(data)
+        items.extend(rows)
+        if total is not None:
+            more = page_no * WB_CREDIT_PAGE_SIZE < total
+        else:
+            more = len(rows) >= WB_CREDIT_PAGE_SIZE
+        has_more = has_more or more
+    return {"items": items, "hasMore": has_more}
+
+
+def fetch_recent_credit_usage(acc: dict, platform: str) -> list[dict] | None:
+    """最近 30 天积分消耗记录（对齐 Cockpit fetch_recent_credit_usage）。"""
+    today = date.today()
+    start = today - timedelta(days=30)
+    body = {
+        "startTime": f"{start.isoformat()} 00:00:00",
+        "endTime": f"{today.isoformat()} 23:59:59",
+        "pageNum": 1,
+        "pageSize": 5,
+    }
+    code, resp = _post(acc, platform, "/v2/billing/meter/get-user-request-usage",
+                       timeout=20, body=body,
+                       extra_headers={"X-Client-Platform": "workbuddy"})
+    if code != 200 or _api_code(resp) not in (0, 200):
+        return None
+    data = resp.get("data") if isinstance(resp, dict) else None
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    out = []
+    for row in rows[:5]:
+        if not isinstance(row, dict):
+            continue
+        out.append({
+            "requestId": row.get("requestId"),
+            "requestTime": row.get("requestTime"),
+            "inputTrunc": row.get("inputTrunc"),
+            "input": row.get("input"),
+            "credit": row.get("credit"),
+            "model": row.get("model"),
+        })
+    return out
+
+
+# ---------------- 配额预警（对齐 Cockpit run_quota_alert_if_needed） ----------------
+
+QUOTA_ALERT_CONFIG_KEY = "quota_alert_config"
+QUOTA_ALERT_STATE_KEY = "quota_alerts"
+QUOTA_ALERT_COOLDOWN = 600
+
+
+def quota_alert_config(conn) -> dict:
+    from . import store
+    raw = store.meta_get(conn, QUOTA_ALERT_CONFIG_KEY)
+    cfg = {"enabled": False, "threshold": 20}
+    if raw:
+        try:
+            saved = json.loads(raw)
+            if isinstance(saved, dict):
+                if "enabled" in saved:
+                    cfg["enabled"] = _as_bool(saved.get("enabled"), False)
+                if "threshold" in saved:
+                    cfg["threshold"] = int(saved.get("threshold") or 0)
+        except (TypeError, ValueError):
+            pass
+    cfg["threshold"] = max(0, min(100, int(cfg.get("threshold") or 0)))
+    return cfg
+
+
+def set_quota_alert_config(conn, patch: dict) -> tuple[dict | None, str | None]:
+    from . import store
+    cfg = quota_alert_config(conn)
+    patch = patch if isinstance(patch, dict) else {}
+    if "enabled" in patch and patch["enabled"] is not None:
+        cfg["enabled"] = _as_bool(patch["enabled"], cfg["enabled"])
+    if "threshold" in patch and patch["threshold"] is not None:
+        try:
+            cfg["threshold"] = max(0, min(100, int(patch["threshold"])))
+        except (TypeError, ValueError):
+            return None, "threshold 需为 0–100 的整数"
+    store.meta_set(conn, QUOTA_ALERT_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
+    return cfg, None
+
+
+def quota_alerts(conn) -> list[dict]:
+    from . import store
+    raw = store.meta_get(conn, QUOTA_ALERT_STATE_KEY)
+    try:
+        arr = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        arr = []
+    return arr if isinstance(arr, list) else []
+
+
+def clear_quota_alerts(conn):
+    from . import store
+    store.meta_set(conn, QUOTA_ALERT_STATE_KEY, "[]")
+
+
+def record_dosage_notify(conn, platform: str, account_id: str, dosage) -> None:
+    from . import store
+    if not isinstance(dosage, dict) or not dosage:
+        return
+    parsed = _parse_dosage_notify(dosage)
+    if not parsed.get("code") and not parsed.get("zh") and not parsed.get("en"):
+        return
+    raw = store.meta_get(conn, "wb_dosage_notify")
+    try:
+        d = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    d[f"{platform}::{account_id}"] = {**parsed, "ts": int(time.time())}
+    if len(d) > 512:
+        for k in list(d)[: len(d) - 512]:
+            d.pop(k, None)
+    store.meta_set(conn, "wb_dosage_notify", json.dumps(d, ensure_ascii=False))
+
+
+def run_quota_alert_if_needed(conn) -> list[dict]:
+    """额度低于阈值（或 dosage notify 报警）时记录提醒，10 分钟内同一账号不重复。"""
+    from . import store
+    cfg = quota_alert_config(conn)
+    if not cfg.get("enabled") or int(cfg.get("threshold") or 0) <= 0:
+        return []
+    threshold = int(cfg["threshold"])
+    now = int(time.time())
+    try:
+        sent_raw = store.meta_get(conn, "quota_alert_sent")
+        sent = json.loads(sent_raw) if sent_raw else {}
+    except (TypeError, ValueError):
+        sent = {}
+    sent = sent if isinstance(sent, dict) else {}
+    sent = {k: v for k, v in sent.items() if isinstance(v, (int, float)) and now - v < QUOTA_ALERT_COOLDOWN}
+    try:
+        dosage_raw = store.meta_get(conn, "wb_dosage_notify")
+        dosage_map = json.loads(dosage_raw) if dosage_raw else {}
+    except (TypeError, ValueError):
+        dosage_map = {}
+    dosage_map = dosage_map if isinstance(dosage_map, dict) else {}
+    alerts = []
+    rows = store.load_accounts(conn)
+    for platform, items in rows.items():
+        if platform not in SUPPORTED:
+            continue
+        for row in items:
+            key = f"{platform}::{row.get('account_id')}"
+            if key in sent:
+                continue
+            quota = row.get("quota") if isinstance(row.get("quota"), dict) else {}
+            try:
+                remaining = float(quota.get("remaining"))
+                total = float(quota.get("total"))
+            except (TypeError, ValueError):
+                remaining = total = -1
+            percent = int(remaining * 100 / total) if total > 0 and remaining >= 0 else None
+            dosage = dosage_map.get(key) if isinstance(dosage_map.get(key), dict) else {}
+            code = str(dosage.get("code") or "")
+            low = percent is not None and percent < threshold
+            notified = bool(code) and code.upper() != "USAGE_NORMAL"
+            if not low and not notified:
+                continue
+            message = str(dosage.get("zh") or dosage.get("en") or "").strip()
+            if not message:
+                message = f"剩余额度 {percent}% 低于阈值 {threshold}%" if percent is not None else "配额即将耗尽"
+            alerts.append({
+                "platform": platform,
+                "account_id": row.get("account_id"),
+                "name": row.get("name") or row.get("account_id"),
+                "percent": percent,
+                "threshold": threshold,
+                "code": code,
+                "message": message,
+                "ts": now,
+            })
+            sent[key] = now
+    if alerts:
+        store.meta_set(conn, "quota_alert_sent", json.dumps(sent, ensure_ascii=False))
+        history = quota_alerts(conn)
+        history.extend(alerts)
+        store.meta_set(conn, QUOTA_ALERT_STATE_KEY, json.dumps(history[-50:], ensure_ascii=False))
+    return alerts

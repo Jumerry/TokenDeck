@@ -222,7 +222,8 @@ class ReviewFixTests(_support.IsolatedCase):
             wb_session_sync._maybe_sync_platform("codebuddy_cn")
             sync.assert_not_called()
             wb_session_sync._maybe_sync_platform("codebuddy_cn")
-        sync.assert_called_once_with("codebuddy_cn", target_uid="uid-b", reason="account_switch", force=False)
+        sync.assert_called_once_with("codebuddy_cn", target_uid="uid-b", reason="account_switch",
+                                     force=False, source_uids=["uid-a"])
 
     def test_huawei_retries_partial_and_inactive_checkins(self) -> None:
         mod = huaweiyundao

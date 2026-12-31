@@ -433,19 +433,144 @@ def _wb_extract_resource_records(body) -> list | None:
     return [] if saw_empty else None
 
 
-def _wb_resource_fetch(platform: str, acc: dict):
-    """拉取单个 WorkBuddy 系账号的官方资源明细记录。"""
+def _wb_enterprise_usage_data(body) -> dict:
+    """取企业用量接口的业务数据（兼容 data/data 与 data 两种包装）。"""
+    if not isinstance(body, dict):
+        return {}
+    for path in (("data", "data"), ("data",)):
+        cur = body
+        for key in path:
+            cur = cur.get(key) if isinstance(cur, dict) else None
+        if isinstance(cur, dict):
+            return cur
+    return body
+
+
+def _wb_wrap_enterprise_usage(body) -> dict | None:
+    """把企业用量响应转换成 get-user-resource 同构结构（对齐 Cockpit）。"""
+    data = _wb_enterprise_usage_data(body)
+    if not data:
+        return None
+
+    def _num(*keys):
+        for key in keys:
+            val = data.get(key)
+            if val in (None, ""):
+                continue
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    limit_num = _num("limit_num", "limitNum")
+    used_num = _num("used_num", "usedNum", "credit")
+    if limit_num is None or used_num is None:
+        return None
+    unlimited = limit_num == -1
+    remain = -1.0 if unlimited else max(0.0, limit_num - used_num)
+
+    def _scalar(*keys) -> str:
+        for key in keys:
+            val = data.get(key)
+            if val not in (None, ""):
+                return str(val)
+        return ""
+
+    account = {
+        "PackageCode": WB_PACKAGES["enterprise"],
+        "PackageName": "企业版",
+        "CycleCapacitySizePrecise": str(limit_num),
+        "CycleCapacityRemainPrecise": str(remain),
+        "CycleCapacityUsedPrecise": str(used_num),
+        "CycleCapacitySize": limit_num,
+        "CycleCapacityRemain": remain,
+        "CycleCapacityUsed": used_num,
+        "CapacitySize": limit_num,
+        "CapacityRemain": remain,
+        "CapacityUsed": used_num,
+        "CapacityUnit": "credits",
+        "CycleStartTime": _scalar("cycle_start_time", "cycleStartTime"),
+        "CycleEndTime": _scalar("cycle_end_time", "cycleEndTime"),
+        "CycleResetTime": _scalar("cycle_reset_time", "cycleResetTime"),
+        "Unlimited": unlimited,
+        "Status": 0,
+    }
+    return {
+        "code": 0,
+        "msg": "OK",
+        "data": {
+            "Response": {
+                "Data": {
+                    "Accounts": [account],
+                    "TotalCount": 1,
+                    "TotalDosage": used_num,
+                }
+            }
+        },
+    }
+
+
+def _wb_resource_request_body(now_dt: datetime | None = None) -> dict:
+    """对齐 Cockpit 的分页资源请求体。"""
+    now = now_dt or datetime.now()
+    end = now + timedelta(days=365 * 101)
+    fmt = "%Y-%m-%d %H:%M:%S"
+    return {
+        "PageNumber": 1,
+        "PageSize": 100,
+        "ProductCode": "p_tcaca",
+        "Status": [0, 3],
+        "PackageEndTimeRangeBegin": now.strftime(fmt),
+        "PackageEndTimeRangeEnd": end.strftime(fmt),
+    }
+
+
+def _wb_resource_request(platform: str, acc: dict):
+    """请求账号的资源主接口；企业租户走企业用量接口并包装为资源结构。"""
     from . import wb
-    code, body = wb._post(acc, platform, "/v2/billing/meter/get-user-resource", timeout=25)
+    enterprise_id = str(acc.get("enterprise_id") or "").strip()
+    if enterprise_id:
+        code, body = wb._post(
+            acc, platform, "/v2/billing/meter/get-enterprise-user-usage",
+            timeout=25, body={})
+        msg = (body.get("message") or body.get("error_msg") or "") if isinstance(body, dict) else ""
+        if code != 200:
+            return None, f"http={code} {msg}".strip()
+        api_code = wb._api_code(body) if isinstance(body, dict) and "code" in body else 0
+        if api_code not in (0, 200):
+            return None, f"code={wb._api_code(body)} {msg}".strip()
+        wrapped = _wb_wrap_enterprise_usage(body)
+        if not isinstance(wrapped, dict):
+            return None, "企业用量响应缺少 limit_num/used_num"
+        return wrapped, None
+    code, body = wb._post(
+        acc, platform, "/v2/billing/meter/get-user-resource",
+        timeout=25, body=_wb_resource_request_body())
     if not isinstance(body, dict):
         return None, f"http={code} 返回格式异常"
-    if code != 200 or wb._api_code(body) != 0:
+    api_code = wb._api_code(body) if "code" in body else 0
+    if code != 200 or api_code not in (0, 200):
         msg = body.get("message") or body.get("error_msg") or ""
         return None, f"http={code} {msg}".strip()
+    return body, None
+
+
+def _wb_resource_fetch_raw(platform: str, acc: dict):
+    """返回资源明细及原始包装响应，供套餐/临期积分规则读取 summary。"""
+    body, err = _wb_resource_request(platform, acc)
+    if err:
+        return None, None, err
     recs = _wb_extract_resource_records(body)
     if not isinstance(recs, list):
-        return None, "返回数据缺少资源明细"
-    return recs, None
+        return None, None, "返回数据缺少资源明细"
+    return recs, body, None
+
+
+def _wb_resource_fetch(platform: str, acc: dict):
+    """拉取单个 WorkBuddy 系账号的官方资源明细记录。"""
+    recs, _body, err = _wb_resource_fetch_raw(platform, acc)
+    return recs, err
 
 
 def _monthly_summary(pkgs: list[dict]) -> dict | None:
@@ -509,6 +634,70 @@ WB_PACKAGES = {
 WB_PRO_CODES = set(WB_PRO_PACKAGES.values())
 WB_PRO_KEY_BY_CODE = {v: k for k, v in WB_PRO_PACKAGES.items()}
 WB_PACKAGE_KEY_BY_CODE = {v: k for k, v in WB_PACKAGES.items()}
+WB_CREDIT_GROUPS = {
+    "planBase": [
+        WB_PRO_PACKAGES["proMon"],
+        WB_PRO_PACKAGES["proMonPlus"],
+        WB_PRO_PACKAGES["proYear"],
+        WB_PRO_PACKAGES["youth"],
+        WB_PRO_PACKAGES["advanced"],
+        WB_PRO_PACKAGES["flagship"],
+        WB_PACKAGES["buddyOneVip"],
+        WB_PACKAGES["freeMon"],
+        WB_PACKAGES["freeMonIntl"],
+        WB_PACKAGES["proTrialMon"],
+        WB_PACKAGES["proTrialYear"],
+    ],
+    "planBonus": [WB_PACKAGES["bonus28"], WB_PACKAGES["bonusIntl"]],
+    "benefit": [
+        WB_PACKAGES["activity"],
+        WB_PACKAGES["bonus29"],
+        WB_PACKAGES["bonus30"],
+    ],
+    "addon": [
+        WB_PACKAGES["extra"],
+        WB_PACKAGES["extra38"],
+        WB_PACKAGES["extraIntl"],
+    ],
+}
+WB_CREDIT_GROUP_ORDER = ("planBase", "planBonus", "benefit", "addon")
+WB_CREDIT_GROUP_LABELS = {
+    "planBase": "套餐基础额度",
+    "planBonus": "套餐奖励额度",
+    "benefit": "活动赠送额度",
+    "addon": "加量包",
+}
+WB_CREDIT_BASE_PRIORITY = {
+    WB_PACKAGES["buddyOneVip"]: 5,
+    WB_PRO_PACKAGES["flagship"]: 4,
+    WB_PRO_PACKAGES["advanced"]: 3,
+    WB_PRO_PACKAGES["proMon"]: 2,
+    WB_PRO_PACKAGES["proMonPlus"]: 2,
+    WB_PRO_PACKAGES["proYear"]: 2,
+    WB_PRO_PACKAGES["youth"]: 1,
+}
+_WB_AI_INTERNATIONAL_PLANS = (
+    ("buddyonevip", "Buddy One VIP", (WB_PACKAGES["buddyOneVip"],)),
+    ("flagship", "Ultimate", (WB_PRO_PACKAGES["flagship"],)),
+    ("advanced", "Advanced", (WB_PRO_PACKAGES["advanced"],)),
+    ("youth", "Youth", (WB_PRO_PACKAGES["youth"],)),
+    ("pro", "Pro", (
+        WB_PRO_PACKAGES["proMon"],
+        WB_PRO_PACKAGES["proMonPlus"],
+        WB_PRO_PACKAGES["proYear"],
+    )),
+    ("pro_trial", "Pro-Trial", (
+        WB_PACKAGES["proTrialMon"],
+        WB_PACKAGES["proTrialYear"],
+    )),
+)
+_WB_AI_TEAM_PLANS = (("ultimate", "Team"), ("exclusive", "Enterprise Plan"))
+_WB_AI_FREE_CODES = {
+    WB_PACKAGES["free"],
+    WB_PACKAGES["freeMon"],
+    WB_PACKAGES["freeMonIntl"],
+    WB_PACKAGES["gift"],
+}
 WB_PLAN_LABELS = {
     "proMon": "专业版",
     "proYear": "专业版",
@@ -520,40 +709,121 @@ WB_PLAN_LABELS = {
 WB_ENTERPRISE_ACCOUNT_TYPES = {"ultimate", "exclusive", "premise", "enterprise", "team"}
 
 
-def _wb_active_package_code(rec: dict) -> str:
-    """对齐 Cockpit isActiveResource/active_package： Status 0(有效)/3(用尽) 或 Unlimited 视为有效包。"""
+def _wb_is_active_resource(rec: dict) -> bool:
+    """Status 0/3 或 Unlimited 为有效资源（对齐 Cockpit isActiveResource，缺省 Status 视为无效）。"""
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("Unlimited") is True or rec.get("unlimited") is True:
+        return True
+    status = rec.get("Status")
+    if status in (None, ""):
+        status = rec.get("status")
+    if status in (None, ""):
+        return False
+    try:
+        return float(str(status).strip()) in (0.0, 3.0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _wb_package_code(rec: dict) -> str:
+    """提取 PackageCode 及兼容字段，不校验 Status。"""
+    if not isinstance(rec, dict):
+        return ""
     raw_code = rec.get("PackageCode")
-    has_pkg_code = isinstance(raw_code, str) and bool(raw_code.strip())
-    code = str(raw_code or "").strip()
+    code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else ""
     if not code:
         for k in ("commodity_code", "commodityCode", "package_code", "packageCode"):
             v = rec.get(k)
             if isinstance(v, str) and v.strip():
                 code = v.strip()
                 break
-    if not code:
+    return code
+
+
+def _wb_active_package_code(rec: dict) -> str:
+    """对齐 Cockpit isActiveResource/active_package：Status 0(有效)/3(用尽) 或 Unlimited 视为有效包。"""
+    if not _wb_is_active_resource(rec):
         return ""
-    if not has_pkg_code:
-        # 紧凑 credit 记录没有 Status，前端/Cockpit 均按有效资源处理。
-        return code
-    unlimited = rec.get("Unlimited") is True or rec.get("unlimited") is True
-    status = rec.get("Status", rec.get("status"))
-    try:
-        status_n = float(str(status).strip()) if status not in (None, "") else None
-    except (TypeError, ValueError):
-        status_n = None
-    if unlimited or status_n in (0.0, 3.0):
-        return code
-    return ""
+    return _wb_package_code(rec)
 
 
-def _wb_plan_from_resources(platform: str, recs: list, acc: dict | None = None) -> str:
-    """从官方套餐代码判断 WorkBuddy / CodeBuddy 会员标识（未订阅显示「免费版」）。"""
+def _wb_resource_summary(body) -> dict:
+    if not isinstance(body, dict):
+        return {}
+    for path in (
+        ("data", "resourceSummary"),
+        ("data", "data", "resourceSummary"),
+        ("resourceSummary",),
+    ):
+        cur = body
+        for key in path:
+            cur = cur.get(key) if isinstance(cur, dict) else None
+        if isinstance(cur, dict):
+            return cur
+    return {}
+
+
+def _wb_plan_info(platform: str, recs: list, acc: dict | None = None,
+                  summary: dict | None = None) -> tuple[str, str]:
+    """返回 (套餐展示名, 样式)，WorkBuddy AI 对齐 getWorkbuddyAiPlan。"""
     account = acc if isinstance(acc, dict) else {}
+    if platform == "workbuddy_ai":
+        summary = summary if isinstance(summary, dict) else {}
+        profile = account.get("profile_raw") if isinstance(account.get("profile_raw"), dict) else {}
+        account_type = str(profile.get("type") or "").strip()
+        package_name = str(summary.get("SubscriptionPackageName") or "").strip()
+        package_code = str(summary.get("SubscriptionPackageCode") or "").strip()
+        codes = {_wb_active_package_code(r) for r in recs or [] if isinstance(r, dict)}
+        for item in summary.get("Packages") or []:
+            if isinstance(item, dict) and item.get("PackageCode"):
+                codes.add(str(item.get("PackageCode")))
+        codes.discard("")
+        known = next((
+            plan for plan in _WB_AI_INTERNATIONAL_PLANS
+            if package_code and package_code in plan[2]
+        ), None)
+        recognized_free = bool(package_code and package_code in _WB_AI_FREE_CODES)
+        inferred = next((
+            plan for plan in _WB_AI_INTERNATIONAL_PLANS
+            if any(code in plan[2] for code in codes)
+        ), None)
+        raw_edition = str(profile.get("editionType") or account.get("plan_type") or "").strip()
+        normalized = raw_edition.lower()
+        reported = "free" if normalized == "free" else (
+            "" if normalized == "unknown" else raw_edition)
+        named_free = package_name.lower() == "free"
+        edition = ""
+        if account_type in ("ultimate", "exclusive"):
+            edition = account_type
+        elif known:
+            edition = known[0]
+        elif recognized_free:
+            edition = "free"
+        elif inferred:
+            edition = inferred[0]
+        elif named_free:
+            edition = "free"
+        elif reported:
+            edition = reported
+        elif summary and summary.get("IsPaidUser") is not True and not package_code:
+            edition = "free"
+        team = next((item for item in _WB_AI_TEAM_PLANS
+                     if item[0] == edition or item[1] == edition), None)
+        plan = next((item for item in _WB_AI_INTERNATIONAL_PLANS
+                     if item[0] == edition or item[1] == edition), None)
+        label = team[1] if team else (plan[1] if plan else edition)
+        style = ("free" if edition == "free"
+                 else "trial" if plan and plan[0] == "pro_trial"
+                 else "enterprise" if team
+                 else "pro" if plan else "unknown")
+        return ("FREE" if style == "free" else (package_name or label or "UNKNOWN")), style
+
     profile_type = str(account.get("profile_type") or "").strip().lower()
     if profile_type in WB_ENTERPRISE_ACCOUNT_TYPES:
-        return "企业版"
+        return "企业版", "enterprise"
     label = ""
+    style = ""
     for r in recs or []:
         if not isinstance(r, dict):
             continue
@@ -563,38 +833,193 @@ def _wb_plan_from_resources(platform: str, recs: list, acc: dict | None = None) 
             continue
         if code in WB_PRO_CODES:
             key = WB_PRO_KEY_BY_CODE.get(code, "")
-            return WB_PLAN_LABELS.get(key, "专业版")
+            return WB_PLAN_LABELS.get(key, "专业版"), "pro"
         if code == WB_PACKAGES["gift"]:
             label = "体验版"
+            style = "trial"
         elif code == WB_PACKAGES["buddyOneVip"]:
-            return "VIP"
+            return "VIP", "pro"
         elif code == WB_PACKAGES["enterprise"]:
-            return "企业版"
+            return "企业版", "enterprise"
     if label:
-        return label
+        return label, style or ("free" if label == "免费版" else "unknown")
     raw = str(account.get("payment_type") or account.get("plan_type") or "").strip().upper()
     if raw and raw != "UNKNOWN":
         for key, text in (("ENTERPRISE", "企业版"), ("TRIAL", "体验版"), ("PRO", "专业版"), ("FREE", "免费版")):
             if key in raw:
-                return text
-        return raw
-    return ""
+                return text, ("enterprise" if key == "ENTERPRISE" else
+                              "trial" if key == "TRIAL" else
+                              "pro" if key == "PRO" else "free")
+        return raw, "unknown"
+    return "", ""
 
 
-def _wb_resource_wrap(platform: str, acc: dict, recs: list) -> dict:
+def _wb_plan_from_resources(platform: str, recs: list, acc: dict | None = None,
+                            summary: dict | None = None) -> str:
+    return _wb_plan_info(platform, recs, acc=acc, summary=summary)[0]
+
+
+def _wb_credit_group_codes(kind: str, international: bool) -> list[str]:
+    codes = list(WB_CREDIT_GROUPS.get(kind) or [])
+    if international and kind == "planBase":
+        codes = [code for code in codes if code != WB_PACKAGES["freeMon"]]
+    elif international and kind == "benefit":
+        codes.extend([WB_PACKAGES["freeMon"], WB_PACKAGES["gift"]])
+    return codes
+
+
+def _wb_credit_groups_payload(platform: str, items: list[dict], now_ms: int) -> dict:
+    """按 Cockpit WORKBUDDY_CREDIT_GROUPS 聚合积分，并计算临期积分。"""
+    international = platform == "workbuddy_ai"
+    groups: list[dict] = []
+    for kind in WB_CREDIT_GROUP_ORDER:
+        codes = _wb_credit_group_codes(kind, international)
+        members = [item for item in items if item.get("code") in codes
+                   and (kind == "planBase"
+                        or item.get("expire_at_ms") is None
+                        or int(item["expire_at_ms"]) > now_ms)]
+        if not members:
+            continue
+        if kind == "planBase":
+            def _base_key(item):
+                code = str(item.get("code") or "")
+                priority = WB_CREDIT_BASE_PRIORITY.get(code)
+                if priority is None:
+                    priority = int(international and code in (
+                        WB_PACKAGES["proTrialMon"], WB_PACKAGES["proTrialYear"]))
+                elif international:
+                    priority += 1
+                total = float(item.get("total") or 0)
+                left = float(item.get("left") or 0)
+                return (priority, int(total == 0 or left > 0), total)
+            members = sorted(members, key=_base_key, reverse=True)[:1]
+        total = round(sum(max(0.0, float(item.get("total") or 0)) for item in members), 2)
+        left = round(sum(max(0.0, float(item.get("left") or 0)) for item in members), 2)
+        used = round(sum(
+            max(0.0, float(item.get("total") or 0) - float(item.get("left") or 0))
+            for item in members
+        ), 2)
+        uses_expiry = kind in ("benefit", "addon")
+        dates = [
+            int(item.get("expire_at_ms") if uses_expiry else item.get("refresh_at_ms"))
+            for item in members
+            if (item.get("expire_at_ms") if uses_expiry else item.get("refresh_at_ms")) is not None
+        ]
+        first_date = min(dates) if dates else None
+        expiring = bool(uses_expiry and any(
+            float(item.get("left") or 0) > 0
+            and item.get("expire_at_ms") is not None
+            and int(item["expire_at_ms"]) - now_ms <= 3 * 86_400_000
+            and int(item["expire_at_ms"]) > now_ms
+            for item in members
+        ))
+        groups.append({
+            "key": kind,
+            "kind": kind,
+            "label": WB_CREDIT_GROUP_LABELS[kind],
+            "total": total,
+            "remaining": left,
+            "left": left,
+            "used": used,
+            "used_percent": round(used / total * 100, 2) if total > 0 else 0,
+            "expiresAtMs": first_date,
+            "usesExpiry": uses_expiry,
+            "expiring": expiring,
+            "packages": [
+                {
+                    "packageCode": item.get("code") or "",
+                    "name": item.get("name") or "",
+                    "total": round(max(0.0, float(item.get("total") or 0)), 2),
+                    "remaining": round(max(0.0, float(item.get("left") or 0)), 2),
+                    "expiresAtMs": item.get("expire_at_ms"),
+                }
+                for item in members
+            ],
+        })
+
+    expiring_packages = []
+    next_expiry = None
+    for item in items:
+        kind = item.get("kind")
+        if kind not in ("benefit", "addon"):
+            continue
+        if float(item.get("left") or 0) <= 0 or item.get("expire_at_ms") is None:
+            continue
+        expire_ms = int(item["expire_at_ms"])
+        remaining_ms = expire_ms - now_ms
+        if remaining_ms <= 0:
+            continue
+        next_expiry = expire_ms if next_expiry is None else min(next_expiry, expire_ms)
+        if remaining_ms <= 86_400_000:
+            expiring_packages.append({
+                "packageCode": item.get("code") or "",
+                "group": kind,
+                "name": item.get("name") or "",
+                "left": round(float(item.get("left") or 0), 2),
+                "expireAt": expire_ms,
+            })
+    expiring_packages.sort(key=lambda row: (row.get("expireAt") or 0, -row.get("left") or 0))
+    return {
+        "groups": groups,
+        "expiring_soon": round(sum(float(row.get("left") or 0) for row in expiring_packages), 2),
+        "expiring_packages": expiring_packages,
+        "nextExpiryAtMs": next_expiry,
+    }
+
+
+def _wb_ai_daily_reset_ms(recs: list, now_ms: int, summary: dict | None = None) -> int | None:
+    """WorkBuddy AI 每日重置时间：资源明细优先，缺日切片时回退 summary.Packages。"""
+
+    def _take(reset_values: list[int], rec: dict) -> None:
+        slice_obj = _wb_current_slice(rec)
+        dt = _wb_time_dt(slice_obj.get("SlicePeriodEndTime")) if isinstance(slice_obj, dict) else None
+        if dt is not None:
+            reset_values.append(int(dt.timestamp() * 1000) + 1000)
+            return
+        if _wb_package_code(rec) != WB_PACKAGES["free"]:
+            return
+        dt = _wb_time_dt(rec.get("CycleResetTime"))
+        if dt is None:
+            end = _wb_time_dt(rec.get("CycleEndTime"))
+            if end is not None:
+                reset_values.append(int(end.timestamp() * 1000) + 1000)
+        else:
+            reset_values.append(int(dt.timestamp() * 1000))
+
+    reset_values: list[int] = []
+    for rec in recs or []:
+        if isinstance(rec, dict) and _wb_is_active_resource(rec):
+            _take(reset_values, rec)
+    if not any(value > now_ms for value in reset_values) and isinstance(summary, dict):
+        packages = summary.get("Packages")
+        if isinstance(packages, list):
+            for item in packages:
+                if not isinstance(item, dict):
+                    continue
+                has_status = item.get("Status") not in (None, "") or item.get("status") not in (None, "")
+                if not has_status or _wb_is_active_resource(item):
+                    _take(reset_values, item)
+    future = [value for value in reset_values if value > now_ms]
+    return min(future) if future else None
+
+
+def _wb_resource_wrap(platform: str, acc: dict, recs: list,
+                      raw_body: dict | None = None) -> dict:
     """把逐条资源记录整理成统一的额度包结构。
 
     每条仍有余量的资源记录就是一个独立额度包，各自带自己的到期时间，
     这样「最近到期」「当日过期」「额度明细」都能精确到每笔签到奖励。
     """
     now_dt = datetime.now()
+    now_ms = int(now_dt.timestamp() * 1000)
     pkgs = []
     monthly_pkgs = []
+    credit_items: list[dict] = []
     total_all = 0.0
     rem_all = 0.0
     free_daily_codes = {WB_PACKAGES["free"], WB_PACKAGES["freeMon"], WB_PACKAGES["freeMonIntl"]}
     for r in recs:
-        if not isinstance(r, dict):
+        if not isinstance(r, dict) or not _wb_is_active_resource(r):
             continue
         # WorkBuddy 的月度体验包 Capacity* 是包生命周期总量，当前周期实际使用
         # 要看 CycleCapacity*（如 CapacityRemain=500 但 CycleCapacityRemain=48）。
@@ -679,6 +1104,49 @@ def _wb_resource_wrap(platform: str, acc: dict, recs: list) -> dict:
             p["expiresAtMs"] = int(dt.timestamp() * 1000)
         if reason:
             p["grantReason"] = reason
+        if pkg_code:
+            p["packageCode"] = pkg_code
+            group_key = next((
+                kind for kind in WB_CREDIT_GROUP_ORDER
+                if pkg_code in _wb_credit_group_codes(kind, platform == "workbuddy_ai")
+            ), "")
+            if group_key:
+                p["groupKey"] = group_key
+        # 对齐 Cockpit resourceExpiry：国内版 DeductionEndTime → ExpiredTime → CycleEndTime，
+        # 国际版仅取 DeductionEndTime；refreshAt 国内版优先 CycleResetTime，国际版固定 CycleEndTime+1000。
+        if platform == "workbuddy_ai":
+            resource_end_dt = _wb_time_dt(r.get("DeductionEndTime"))
+        else:
+            resource_end_dt = None
+            for key in ("DeductionEndTime", "ExpiredTime", "CycleEndTime"):
+                resource_end_dt = _wb_time_dt(r.get(key))
+                if resource_end_dt is not None:
+                    break
+        expire_ms = (int(resource_end_dt.timestamp() * 1000)
+                     if resource_end_dt is not None else None)
+        cycle_end_dt = _wb_time_dt(r.get("CycleEndTime"))
+        if platform != "workbuddy_ai" and reset_dt is not None:
+            refresh_at_ms = int(reset_dt.timestamp() * 1000)
+        elif cycle_end_dt is not None:
+            refresh_at_ms = int(cycle_end_dt.timestamp() * 1000) + 1000
+        else:
+            refresh_at_ms = None
+        group_key = p.get("groupKey") or ""
+        if group_key in ("benefit", "addon") and expire_ms is not None and rem > 0:
+            if expire_ms > now_ms and expire_ms - now_ms <= 86_400_000:
+                p["expiringSoon"] = True
+                p["expiring_soon"] = True
+            elif expire_ms > now_ms and expire_ms - now_ms <= 3 * 86_400_000:
+                p["expiringSoon"] = True
+        credit_items.append({
+            "code": pkg_code,
+            "name": name or reason or pkg_name or sub_name,
+            "total": max(size, 0.0),
+            "left": max(rem, 0.0),
+            "expire_at_ms": expire_ms,
+            "refresh_at_ms": refresh_at_ms,
+            "kind": group_key,
+        })
         if monthly:
             monthly_pkgs.append(p)
         if rem <= 0:
@@ -692,8 +1160,29 @@ def _wb_resource_wrap(platform: str, acc: dict, recs: list) -> dict:
         "packages": pkgs,
         "remainingCredits": round(rem_all, 2),
         "totalCredits": round(total_all, 2) if total_all > 0 else None,
-        "plan": _wb_plan_from_resources(platform, recs, acc),
     }
+    summary = _wb_resource_summary(raw_body)
+    plan_label, plan_style = _wb_plan_info(platform, recs, acc=acc, summary=summary)
+    data["plan"] = plan_label
+    if plan_style:
+        data["plan_style"] = plan_style
+    credit_meta = _wb_credit_groups_payload(platform, credit_items, now_ms)
+    data["credit_groups"] = credit_meta["groups"]
+    data["expiring_soon"] = credit_meta["expiring_soon"]
+    data["expiring_packages"] = credit_meta["expiring_packages"]
+    if credit_meta.get("nextExpiryAtMs"):
+        data["nextExpiryAtMs"] = credit_meta["nextExpiryAtMs"]
+    live_expiries = [
+        int(p["expiresAtMs"]) for p in pkgs
+        if p.get("expiresAtMs") and int(p["expiresAtMs"]) > now_ms
+        and float(p.get("remaining") or 0) > 0
+    ]
+    if live_expiries:
+        data["earliestExpiryAtMs"] = min(live_expiries)
+    if platform == "workbuddy_ai":
+        daily_reset = _wb_ai_daily_reset_ms(recs, now_ms, summary=summary)
+        if daily_reset:
+            data["dailyResetAtMs"] = daily_reset
     msum = _monthly_summary(monthly_pkgs)
     if msum:
         data["monthly"] = msum
@@ -716,10 +1205,15 @@ def wb_resource_quotas(platform: str) -> dict:
 
     def work(acc):
         try:
-            recs, err = _wb_resource_fetch(platform, acc)
+            recs, body, err = _wb_resource_fetch_raw(platform, acc)
             if recs is None:
                 return acc.get("id"), wb_failure_summary(acc, err), err
-            return acc.get("id"), summarize_quota(platform, _wb_resource_wrap(platform, acc, recs)), None
+            try:
+                wb.refresh_account_context(platform, acc, body)
+            except Exception:
+                pass
+            return acc.get("id"), summarize_quota(
+                platform, _wb_resource_wrap(platform, acc, recs, raw_body=body)), None
         except Exception as exc:  # 单个账号异常不影响其它账号返回
             try:
                 sq = wb_failure_summary(acc, str(exc))
@@ -743,12 +1237,16 @@ def wb_resource_quota(platform: str, account_id: str, acc: dict | None = None) -
         acc = wb.find_account(platform, account_id, force=True)
     if not acc:
         return {"error": "未找到该账号的本地登录凭据，请确认已在客户端登录"}
-    recs, err = _wb_resource_fetch(platform, acc)
+    recs, body, err = _wb_resource_fetch_raw(platform, acc)
     if recs is None:
         summ = wb_failure_summary(acc, err)
         summ["error"] = f"额度查询失败：{err}"
         return summ
-    return summarize_quota(platform, _wb_resource_wrap(platform, acc, recs))
+    try:
+        wb.refresh_account_context(platform, acc, body)
+    except Exception:
+        pass
+    return summarize_quota(platform, _wb_resource_wrap(platform, acc, recs, raw_body=body))
 
 
 def summarize_quota(platform: str, raw: dict) -> dict:
@@ -808,7 +1306,11 @@ def summarize_quota(platform: str, raw: dict) -> dict:
             monthly = _monthly_summary(mp) if mp else None
         if monthly:
             out["monthly"] = monthly
-        exp = d.get("nextExpiryAtMs")
+        for key in ("expiring_soon", "expiring_packages", "credit_groups",
+                    "plan_style", "dailyResetAtMs"):
+            if key in d:
+                out[key] = d.get(key)
+        exp = d.get("earliestExpiryAtMs")
         if exp:
             out["next_expiry"] = _ms_to_date(exp)
         else:
@@ -830,6 +1332,10 @@ def summarize_quota(platform: str, raw: dict) -> dict:
                 future_all = [dt for dt in all_dts if dt > now_dt]
                 chosen = min(future_all) if future_all else None
             out["next_expiry"] = chosen.strftime("%Y-%m-%d %H:%M") if chosen else ""
+        if d.get("nextExpiryAtMs"):
+            out["next_expiry_at"] = _ms_to_date(d.get("nextExpiryAtMs"))
+        if d.get("dailyResetAtMs"):
+            out["reset_at"] = _ms_to_date(d.get("dailyResetAtMs"))
         rst = d.get("planResetAt") or d.get("nextResetAtMs")
         if isinstance(rst, (int, float)) and rst > 1e12:
             out["reset_at"] = _ms_to_date(rst)

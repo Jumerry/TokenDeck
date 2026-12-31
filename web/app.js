@@ -22,6 +22,8 @@ const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy
 const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", "codebuddy_cn", "codebuddy", "trae_cn"];
 // WorkBuddy 系列（含 WorkBuddy Code 国内 / 国际版）切号时迁移本地会话
 const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
+const WB_PROBE_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
+const INSTANCE_PLATFORMS = ["workbuddy", "codebuddy_cn", "codebuddy"];
 // 可直接读取官方客户端本地登录文件的平台；其它平台的“本机账号导入”走 Cockpit 备份数据。
 const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong"];
 const COCKPIT_IMPORT_PLATFORMS = ["trae_cn", "minimaxcode", ...OAUTH_PLATFORMS];
@@ -433,6 +435,10 @@ const PLATFORM_ICON = {
 };
 const PENCIL_SVG = `<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg>`;
 const accDispName = (a, fallback = "—") => (a && (a.alias || a.name)) || fallback;
+const accTagsHtml = (a) => {
+  const tags = Array.isArray(a?.tags) && a.tags.length ? a.tags : (a?.tag ? [a.tag] : []);
+  return tags.map((t) => `<span class="acc-tag">${esc(t)}</span>`).join("");
+};
 function logoHtml(pid, mono, color, cls = "pn-mono") {
   const src = PLATFORM_ICON[pid];
   if (src) return `<span class="${cls} has-img" style="--pf:${color}"><img src="${src}" alt="" draggable="false"></span>`;
@@ -553,8 +559,75 @@ const CREDIT_GROUP_ICON = {
   monthly: `<svg viewBox="0 0 24 24"><path d="M20 12v8H4v-8M2 7h20v5H2zM12 22V7M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>`,
   base: `<svg viewBox="0 0 24 24"><path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/></svg>`,
   activity: `<svg viewBox="0 0 24 24"><path d="M20 12v8H4v-8M2 7h20v5H2zM12 22V7M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>`,
+  planBase: `<svg viewBox="0 0 24 24"><path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/></svg>`,
+  planBonus: `<svg viewBox="0 0 24 24"><path d="M20 12v8H4v-8M2 7h20v5H2zM12 22V7M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>`,
+  benefit: `<svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3zM19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/></svg>`,
+  addon: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M7 12h10"/></svg>`,
 };
-const CREDIT_GROUP_COLOR = { monthly: "#10b981", base: "#3b82f6", activity: "#f59e0b" };
+const CREDIT_GROUP_COLOR = {
+  monthly: "#10b981", base: "#3b82f6", activity: "#f59e0b",
+  planBase: "#3b82f6", planBonus: "#8b5cf6", benefit: "#f59e0b", addon: "#10b981",
+};
+const CREDIT_GROUP_LABELS = {
+  planBase: "套餐基础额度",
+  planBonus: "套餐奖励额度",
+  benefit: "活动赠送额度",
+  addon: "加量包",
+};
+
+function planBadgeClass(plan, style) {
+  const s = String(style || "").toLowerCase();
+  if (s === "free") return "free";
+  if (["pro", "trial", "enterprise"].includes(s)) return "pro";
+  return isPaidPlanText(plan) ? "pro" : "free";
+}
+
+function workbuddyCreditGroups(account) {
+  const raw = Array.isArray(account?.credit_groups) ? account.credit_groups : [];
+  return raw.map((group) => {
+    const key = String(group?.kind || group?.key || "");
+    const packages = Array.isArray(group?.packages) ? group.packages : [];
+    const total = Number(group?.total) || 0;
+    const remaining = Number(group?.remaining ?? group?.left) || 0;
+    return {
+      key,
+      label: group?.label || CREDIT_GROUP_LABELS[key] || "积分",
+      total,
+      remaining,
+      used: Number(group?.used) || 0,
+      used_percent: Number(group?.used_percent) || 0,
+      expiring: !!group?.expiring,
+      items: packages.map((item) => {
+        const itemTotal = Number(item?.total) || 0;
+        const itemRemaining = Number(item?.remaining ?? item?.left) || 0;
+        const expireMs = Number(item?.expiresAtMs || 0);
+        return {
+          name: item?.name || item?.packageCode || "积分包",
+          total: itemTotal,
+          remaining: itemRemaining,
+          used: Math.max(0, itemTotal - itemRemaining),
+          expire_at: expireMs ? fmtPkgTime(expireMs) : "",
+          expiring_soon: expireMs > Date.now() && expireMs - Date.now() <= 86400000,
+        };
+      }),
+    };
+  });
+}
+
+function cmCreditGroupHtml(group) {
+  const items = group.items || [];
+  const remainPct = group.unlimited ? null : (group.total > 0
+    ? Math.max(0, Math.min(100, Math.round((group.remaining / group.total) * 100))) : null);
+  const groupClass = remainPct == null ? "" : remainPct >= 50 ? "ok" : remainPct >= 20 ? "warn" : "bad";
+  return `<div class="cm-group">
+    <div class="cm-group-head">
+      <span class="cm-group-name"><i class="cm-dot" style="background:${CREDIT_GROUP_COLOR[group.key] || "#6b7280"}"></i>${esc(group.label || "积分")}<em>${items.length} 个积分包</em></span>
+      <span class="cm-group-val">${group.unlimited ? "不限额" : `已用 ${fmtC(group.used)} / 共 ${fmtC(group.total)} · 剩余 <b>${fmtC(group.remaining)}</b>`}</span>
+    </div>
+    ${group.unlimited ? "" : `<div class="bar cm-group-bar"><div class="fill ${groupClass}" style="width:${Math.min(100, group.used_percent || 0)}%"></div></div>`}
+    <div class="cm-pkg-list">${items.length ? items.map(cmPkgItemHtml).join("") : `<div class="cm-empty-mini">该分组暂无积分包明细</div>`}</div>
+  </div>`;
+}
 
 function creditGroupsHtml(accId, cd, forceOpen = false) {
   const groups = (cd?.groups || []).filter((g) => g.unlimited || (g.total || 0) > 0);
@@ -1211,7 +1284,7 @@ function renderAccounts() {
     const statusTxt = invalid ? "登录失效" : paused ? "已暂停" : passed ? "今日已签" : "待签到";
     const cd = a.credit_detail;
     const planRaw = cleanPlanText(cd?.plan || "");
-    const planBadge = planRaw ? `<span class="tier-badge ${isPaidPlanText(planRaw) ? "pro" : "free"}">${esc(planRaw)}</span>` : "";
+    const planBadge = planRaw ? `<span class="tier-badge ${planBadgeClass(planRaw, cd?.plan_style)}">${esc(planRaw)}</span>` : "";
     const total = cd?.total != null ? cd.total : (typeof a.credits === "number" ? a.credits : null);
     const totalCap = cd?.total_amount != null ? cd.total_amount : total;
     const pct = total != null && totalCap ? Math.min(100, Math.max(0, Math.round(total / totalCap * 100))) : null;
@@ -1236,7 +1309,7 @@ function renderAccounts() {
       <div class="q-top">
         ${cardAvatarHtml(a.platform, meta, dispName)}
         <div class="q-id">
-          <div class="q-name-line"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${curBadge}${a.tag ? `<span class="acc-tag">${esc(a.tag)}</span>` : ""}${planBadge}<button class="q-name-edit" type="button" data-act="rename-account" data-kind="managed" data-pf="${esc(a.platform)}" data-acc="${esc(a.id)}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" title="重命名 / 设置标签">${PENCIL_SVG}</button></div>
+          <div class="q-name-line"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${curBadge}${accTagsHtml(a)}${planBadge}<button class="q-name-edit" type="button" data-act="rename-account" data-kind="managed" data-pf="${esc(a.platform)}" data-acc="${esc(a.id)}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" data-tags="${esc((a.tags || (a.tag ? [a.tag] : [])).join(","))}" title="重命名 / 设置标签">${PENCIL_SVG}</button></div>
           <div class="q-sub" title="${esc(meta.label)} · ID ${esc(a.uid || "—")}">${esc(meta.label)} · ${esc(a.uid || "—")}</div>
         </div>
         ${pct != null ? `<span class="q-pct ${pctCls}">${pct}%</span>` : `<span class="status-pill ${statusCls}"><i></i>${statusTxt}</span>`}
@@ -1298,7 +1371,7 @@ function renderAccounts() {
       <div class="q-top">
         ${cardAvatarHtml(pid, meta, dispName)}
         <div class="q-id">
-          <div class="q-name-line"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${curBadge}${a.tag ? `<span class="acc-tag">${esc(a.tag)}</span>` : ""}${cleanPlanText(a.plan) ? `<span class="tier-badge ${isPaidPlanText(a.plan) ? "pro" : "free"}">${esc(cleanPlanText(a.plan))}</span>` : ""}<button class="q-name-edit" type="button" data-act="rename-account" data-kind="ro" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" title="重命名 / 设置标签">${PENCIL_SVG}</button></div>
+          <div class="q-name-line"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${curBadge}${accTagsHtml(a)}${cleanPlanText(a.plan) ? `<span class="tier-badge ${planBadgeClass(a.plan, a.plan_style)}">${esc(cleanPlanText(a.plan))}</span>` : ""}<button class="q-name-edit" type="button" data-act="rename-account" data-kind="ro" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" data-tags="${esc((a.tags || (a.tag ? [a.tag] : [])).join(","))}" title="重命名 / 设置标签">${PENCIL_SVG}</button></div>
           <div class="q-sub">${esc(cg?.label || meta.label)}</div>
         </div>
         ${invalid ? `<span class="status-pill bad"><i></i>登录失效</span>` : failed ? `<span class="status-pill bad"><i></i>查询失败</span>` : pct != null ? `<span class="q-pct ${pctCls}">${pct}%</span>` : (!hasNum ? `<span class="status-pill gray"><i></i>无余额数据</span>` : "")}
@@ -1416,6 +1489,7 @@ function renderAccounts() {
       <button class="pf-act" type="button" data-act="pf-settings" data-pf="${esc(pid)}" title="平台设置（应用路径检测等）">${GEAR_SVG}</button>
       ${(family && ["workbuddy", "codebuddy_cn"].includes(family.active)) ? `<span class="pf-sep"></span><button class="pf-act" type="button" data-act="pf-account-sync" data-pf="${esc(family.active)}" title="账号互转：同步到 ${family.active === "workbuddy" ? "WorkBuddy Code 国内版" : "WorkBuddy 国内版"}">${SYNC_SVG}</button>` : `<span class="pf-sep"></span>`}
       <button class="pf-act" type="button" data-act="pf-export" data-pf="${esc(pid)}" ${totalCount ? "" : "disabled"} title="导出该平台账号 JSON">${EXPORT_SVG}</button>
+      <button class="pf-act" type="button" data-act="pf-batch-remove" data-pf="${esc(pid)}" ${totalCount ? "" : "disabled"} title="批量移除账号">${TRASH_SVG}</button>
     </div>`;
     const doneCount = mAll.filter((a) => a.passed).length + cAll.filter((a) => ["success", "already_checked", "inactive"].includes(a.checkin?.status)).length;
     const todoCount = totalCount - doneCount;
@@ -1699,28 +1773,91 @@ async function importJsonText() {
 async function openExportModal(pid) {
   const meta = platformMetaOf(pid);
   const m = $("#modal-export"); if (!m) return;
-  EXPORT_STATE = null;
+  EXPORT_STATE = { platform: pid, res: null, doc: null, accounts: [], selected: new Set() };
   $("#export-title").textContent = `导出账号 · ${meta.label}`;
   $("#export-sub").textContent = "生成可重新导入的 JSON";
   $("#export-pre").textContent = "正在生成…";
   $("#export-count").textContent = "";
+  $("#export-report").hidden = true;
   $("#export-mask-wrap").hidden = true;
   $("#export-copy").disabled = true; $("#export-save").disabled = true;
+  EXPORT_STATE.accounts = exportAccountOptions(pid);
+  EXPORT_STATE.accounts.forEach((a) => EXPORT_STATE.selected.add(String(a.id)));
+  renderExportPicker();
   m.hidden = false;
+  await loadExportPreview();
+}
+
+function exportAccountOptions(pid) {
+  if (pid === "trae_cn") {
+    return (ACC?.managed || []).map((a) => ({
+      id: String(a.id || ""), name: a.alias || a.name || a.id || "账号",
+    })).filter((a) => a.id);
+  }
+  const g = (OV?.accounts || []).find((x) => x.platform === pid);
+  return (g?.accounts || []).map((a) => ({
+    id: String(a.id || a.uid || ""), name: a.alias || a.name || a.uid || "账号",
+  })).filter((a) => a.id);
+}
+
+function renderExportPicker() {
+  const el = $("#export-picker"); if (!el || !EXPORT_STATE) return;
+  const accs = EXPORT_STATE.accounts || [];
+  if (!accs.length) { el.innerHTML = `<div class="cm-empty-mini">没有可选择的账号</div>`; return; }
+  const allChecked = accs.length > 0 && accs.every((a) => EXPORT_STATE.selected.has(String(a.id)));
+  el.innerHTML = `<label class="io-check"><input type="checkbox" id="export-all" ${allChecked ? "checked" : ""}><span>全选（${accs.length}）</span></label>`
+    + accs.map((a) => `<label><input type="checkbox" data-exp-pick="${esc(a.id)}" ${EXPORT_STATE.selected.has(String(a.id)) ? "checked" : ""}><span>${esc(a.name)} <em style="color:var(--muted)">${esc(String(a.id).slice(0, 8))}</em></span></label>`).join("");
+}
+
+async function loadExportPreview() {
+  const st = EXPORT_STATE; if (!st) return;
+  const pid = st.platform;
+  const meta = platformMetaOf(pid);
+  const all = (st.accounts || []).map((a) => String(a.id));
+  const picked = Array.from(st.selected);
+  st.res = null; st.doc = null;
+  if (!all.length) {
+    $("#export-pre").textContent = "该平台暂无可导出的账号";
+    $("#export-count").textContent = "共 0 个账号";
+    $("#export-report").hidden = true;
+    $("#export-copy").disabled = true; $("#export-save").disabled = true;
+    return;
+  }
+  if (!picked.length) {
+    $("#export-pre").textContent = "请至少选择一个要导出的账号";
+    $("#export-count").textContent = `已选择 0 / ${all.length} 个`;
+    $("#export-report").hidden = true;
+    $("#export-copy").disabled = true; $("#export-save").disabled = true;
+    return;
+  }
+  const partial = picked.length > 0 && picked.length < all.length;
+  const q = partial ? `&ids=${encodeURIComponent(picked.join(","))}` : "";
   try {
-    const r = await api(`/api/export/accounts?platform=${encodeURIComponent(pid)}`);
+    const r = await api(`/api/export/accounts?platform=${encodeURIComponent(pid)}${q}`);
     let doc = null; try { doc = JSON.parse(r.json); } catch (_) {}
-    EXPORT_STATE = { platform: pid, res: r, doc };
+    st.res = r; st.doc = doc;
     $("#export-mask-wrap").hidden = !r.sensitive;
     $("#export-mask").checked = true;
     $("#export-sub").textContent = r.sensitive
       ? `${meta.label} · ${r.count} 个本地账号 · 含登录凭据，仅用于备份 / 迁移，请妥善保管`
       : `${meta.label} · ${r.count} 个账号额度快照 · 不含登录凭据`;
     $("#export-count").textContent = `共 ${r.count} 个账号`;
+    const rep = $("#export-report");
+    if (rep) {
+      const failed = r.failedIds || [];
+      const excluded = r.excludedIds || [];
+      rep.hidden = false;
+      rep.textContent = partial
+        ? `已选择 ${r.requestedIds?.length ?? picked.length} 个 · 成功导出 ${r.exported ?? r.count} 个`
+          + (excluded.length ? ` · 未选中 ${excluded.length} 个` : "")
+          + (failed.length ? ` · 未找到 ${failed.length} 个（${failed.join("、")}）` : "")
+        : `共导出 ${r.exported ?? r.count} 个账号`;
+    }
     $("#export-copy").disabled = false; $("#export-save").disabled = false;
     renderExportPre();
   } catch (err) {
     $("#export-pre").textContent = "生成失败：" + err.message;
+    $("#export-copy").disabled = true; $("#export-save").disabled = true;
   }
 }
 
@@ -1738,7 +1875,7 @@ function redactExportDoc(o) {
 }
 
 function renderExportPre() {
-  if (!EXPORT_STATE) return;
+  if (!EXPORT_STATE || !EXPORT_STATE.res) return;
   const { res, doc } = EXPORT_STATE;
   const masked = res.sensitive && $("#export-mask").checked;
   $("#export-pre").textContent = masked && doc ? JSON.stringify(redactExportDoc(doc), null, 2) : res.json;
@@ -1757,13 +1894,69 @@ async function copyExport() {
 
 async function saveExport() {
   if (!EXPORT_STATE) return;
+  const picked = Array.from(EXPORT_STATE.selected);
+  if (!picked.length) { toast("请先勾选要导出的账号", 2400); return; }
+  if (!EXPORT_STATE.res) { toast("请等待导出内容生成完成", 2400); return; }
   const btn = $("#export-save"); btn.disabled = true; const old = btn.textContent; btn.textContent = "保存中…";
   const masked = EXPORT_STATE.res.sensitive && $("#export-mask").checked;
+  const all = (EXPORT_STATE.accounts || []).map((a) => String(a.id));
+  const ids = picked.length && picked.length < all.length ? picked : undefined;
   try {
-    const r = await api("/api/export/save", { platform: EXPORT_STATE.platform, masked });
+    const r = await api("/api/export/save", { platform: EXPORT_STATE.platform, masked, ids });
     toast(`已保存到 ${r.path}${masked ? "（登录凭据已隐藏）" : "（含明文登录凭据，请注意保管）"}`, 3600);
   } catch (err) { toast("保存失败：" + err.message); }
   btn.disabled = false; btn.textContent = old;
+}
+
+let BATCH_MODAL = null;
+function batchRowsFor(pid) {
+  if (pid === "trae_cn") {
+    return (ACC?.managed || []).map((a) => ({ id: String(a.id || ""), name: a.alias || a.name || a.id || "账号" }));
+  }
+  const g = (OV?.accounts || []).find((x) => x.platform === pid);
+  return (g?.accounts || []).map((a) => ({ id: String(a.id || a.uid || ""), name: a.alias || a.name || a.uid || "账号" }));
+}
+function openBatchRemoveModal(pid) {
+  const rows = batchRowsFor(pid).filter((r) => r.id);
+  const meta = platformMetaOf(pid);
+  BATCH_MODAL = { platform: pid, rows, selected: new Set() };
+  $("#batch-title").textContent = `批量移除账号 · ${FAMILY_TAB_LABEL[pid] || meta.label}`;
+  $("#batch-sub").textContent = "移除会删除本工具保存的导入凭据；本机客户端登录的账号仅从列表隐藏。";
+  renderBatchList();
+  $("#modal-batch").hidden = false;
+}
+function closeBatchModal() { BATCH_MODAL = null; const m = $("#modal-batch"); if (m) m.hidden = true; }
+function renderBatchList() {
+  const st = BATCH_MODAL; if (!st) return;
+  const list = $("#batch-list");
+  list.innerHTML = st.rows.length
+    ? st.rows.map((r) => `<label class="io-check"><input type="checkbox" data-batch-pick="${esc(r.id)}" ${st.selected.has(r.id) ? "checked" : ""}><span>${esc(r.name)} <em style="color:var(--muted)">${esc(r.id.slice(0, 12))}</em></span></label>`).join("")
+    : `<div class="cm-empty-mini">该平台暂无可移除账号</div>`;
+  const all = $("#batch-all"); if (all) all.checked = st.rows.length > 0 && st.rows.every((r) => st.selected.has(r.id));
+  const cnt = $("#batch-count"); if (cnt) cnt.textContent = `已选 ${st.selected.size} / ${st.rows.length} 个账号`;
+}
+async function confirmBatchRemove() {
+  const st = BATCH_MODAL; if (!st) return;
+  const ids = Array.from(st.selected);
+  if (!ids.length) { toast("请先选择要移除的账号", 2400); return; }
+  const btn = $("#batch-confirm"); btn.disabled = true; btn.textContent = "移除中…";
+  try {
+    const r = await api("/api/accounts/delete", { platform: st.platform, ids });
+    const missing = Array.isArray(r.missing) ? r.missing : [];
+    let hiddenN = 0;
+    if (st.platform !== "trae_cn") {
+      for (const aid of missing) {
+        try { await api("/api/ro/hide", { platform: st.platform, account_id: aid, hidden: true }); hiddenN += 1; } catch (_) {}
+      }
+    }
+    toast(`已移除 ${((r.deleted || []).length + hiddenN)} 个账号${(r.deleted || []).length ? `，其中删除凭据 ${r.deleted.length} 个` : ""}`);
+    closeBatchModal();
+    await loadAll().catch(() => {});
+    if (VIEW === "accounts") renderAccounts();
+  } catch (e) {
+    toast("移除失败：" + (e.message || "未知错误"), 3200);
+  }
+  if (btn) { btn.disabled = false; btn.textContent = "移除选中"; }
 }
 
 /* ---------------- 积分明细 / 额度明细弹窗 ---------------- */
@@ -1780,6 +1973,8 @@ function openRoModal(platform, accId) {
 }
 function closeCreditModal() {
   CREDIT_MODAL = null;
+  CM_USAGE = null;
+  const extra = $("#cm-extra"); if (extra) extra.innerHTML = "";
   const m = $("#modal-credits"); if (m) m.hidden = true;
 }
 function cmPkgItemHtml(it) {
@@ -1930,7 +2125,7 @@ function renderCreditModal() {
     const pct = total != null && cap ? Math.min(100, Math.max(0, Math.round(total / cap * 100))) : null;
     setAvatarLogo($("#cm-avatar"), a.platform, meta, a.name);
     $("#cm-name").textContent = a.alias || a.name || "TRAE 账号";
-    $("#cm-plan").innerHTML = `${a.tag ? `<span class="acc-tag">${esc(a.tag)}</span>` : ""}${cd.plan ? `<span class="tier-badge ${isPaidPlanText(cd.plan) ? "pro" : "free"}">${esc(cd.plan)}</span>` : ""}`;
+    $("#cm-plan").innerHTML = `${accTagsHtml(a)}${cd.plan ? `<span class="tier-badge ${planBadgeClass(cd.plan, cd.plan_style)}">${esc(cd.plan)}</span>` : ""}`;
     $("#cm-sub").textContent = `${meta.label} · ID ${a.uid || "—"}${a.alias && a.name ? ` · 原名称 ${a.name}` : ""}`;
     $("#cm-total").textContent = total != null ? fmtC(total) : "—";
     $("#cm-cap").textContent = cap != null ? `/ ${fmtC(cap)}${pct != null ? ` · ${pct}%` : ""}` : "";
@@ -1950,22 +2145,13 @@ function renderCreditModal() {
       ["已使用", consumed != null ? fmtC(consumed) : "—", ""],
       ["临期积分", fmtC(cd.expiring_soon ?? 0), (cd.expiring_soon || 0) > 0 ? "warn" : ""],
     ]);
-    const groupHtml = groups.length ? groups.map((g) => {
-      const items = g.items || [];
-      const remainPct = g.unlimited ? null : (g.total > 0 ? Math.max(0, Math.min(100, Math.round((g.remaining / g.total) * 100))) : null);
-      const gcls = remainPct == null ? "" : remainPct >= 50 ? "ok" : remainPct >= 20 ? "warn" : "bad";
-      return `<div class="cm-group">
-        <div class="cm-group-head">
-          <span class="cm-group-name"><i class="cm-dot" style="background:${CREDIT_GROUP_COLOR[g.key] || "#6b7280"}"></i>${esc(g.label || "积分")}<em>${items.length} 个额度包</em></span>
-          <span class="cm-group-val">${g.unlimited ? "不限额" : `已用 ${fmtC(g.used)} / 共 ${fmtC(g.total)} · 剩余 <b>${fmtC(g.remaining)}</b>`}</span>
-        </div>
-        ${g.unlimited ? "" : `<div class="bar cm-group-bar"><div class="fill ${gcls}" style="width:${Math.min(100, g.used_percent || 0)}%"></div></div>`}
-        <div class="cm-pkg-list">${items.length ? items.map(cmPkgItemHtml).join("") : `<div class="cm-empty-mini">该分组暂无额度包明细</div>`}</div>
-      </div>`;
-    }).join("") : `<div class="cm-empty-mini">暂无额度明细，点右上角「刷新」重新获取</div>`;
+    const groupHtml = groups.length
+      ? groups.map(cmCreditGroupHtml).join("")
+      : `<div class="cm-empty-mini">暂无额度明细，点右上角「刷新」重新获取</div>`;
     $("#cm-body").innerHTML = stats
       + cmMonthlyHtml(monthly, monthlyGroup?.items || [])
       + (groups.length || !monthly ? `<div class="cm-sec-title">额度明细<span>${pkgCount} 个额度包 · ${allGroups.length} 个分组</span></div>${groupHtml}` : "");
+    renderCreditExtra(a.platform, a.id);
     return;
   }
   // 平台账号：展示额度摘要与额度包明细
@@ -1986,7 +2172,7 @@ function renderCreditModal() {
   const monthly = invalid ? null : (a.monthly || (monthlyPkgs.length ? {} : null));
   setAvatarLogo($("#cm-avatar"), CREDIT_MODAL.platform, meta, a.name);
   $("#cm-name").textContent = a.alias || a.name || "—";
-  $("#cm-plan").innerHTML = `${a.tag ? `<span class="acc-tag">${esc(a.tag)}</span>` : ""}${cleanPlanText(a.plan) ? `<span class="tier-badge ${isPaidPlanText(a.plan) ? "pro" : "free"}">${esc(cleanPlanText(a.plan))}</span>` : ""}`;
+  $("#cm-plan").innerHTML = `${accTagsHtml(a)}${cleanPlanText(a.plan) ? `<span class="tier-badge ${planBadgeClass(a.plan, a.plan_style)}">${esc(cleanPlanText(a.plan))}</span>` : ""}`;
   $("#cm-sub").textContent = `${cg?.label || meta.label}${a.alias && a.name ? ` · 原名称 ${a.name}` : ""}`;
   $("#cm-total").textContent = hasNum ? fmtNum(a.remaining) : "—";
   $("#cm-cap").textContent = hasNum ? (total != null ? `/ ${fmtNum(total)}${pct != null ? ` · ${pct}%` : ""}` : "可用额度") : "";
@@ -2000,20 +2186,206 @@ function renderCreditModal() {
     if (a.quota_updated_at) metaParts.push(`${fmtUnixSec(a.quota_updated_at)} 更新`);
   }
   $("#cm-meta").textContent = metaParts.join(" · ");
+  const wbGroups = workbuddyCreditGroups(a);
   const stats = cmStatsHtml([
     ["剩余额度", hasNum ? fmtNum(a.remaining) : "—", "ok"],
     ["总额度", total != null ? fmtNum(total) : "—", ""],
     ["已使用", used != null ? fmtNum(used) : "—", ""],
-    ["最近到期", !invalid && a.next_expiry ? esc(String(a.next_expiry).slice(5, 16)) : "—", ""],
+    WB_PROBE_PLATFORMS.includes(CREDIT_MODAL.platform)
+      ? ["24h 临期积分", fmtC(a.expiring_soon ?? 0), (a.expiring_soon || 0) > 0 ? "warn" : ""]
+      : ["最近到期", !invalid && a.next_expiry ? esc(String(a.next_expiry).slice(5, 16)) : "—", ""],
   ]);
   const pkgHtml = pkgs.length
     ? `<div class="cm-pkg-list">${pkgs.map(cmPkgItemHtml).join("")}</div>`
     : `<div class="cm-empty-mini">${invalid ? "该账号登录已失效，暂时拿不到额度包明细。请重新登录对应客户端后，再点右上角「刷新」。" : failed ? "额度查询失败，暂时拿不到额度包明细。请确认账号登录状态后，再点右上角「刷新」。" : "该平台暂未返回额度包明细，点右上角「刷新」可重新获取。"}</div>`;
   const totalPkgs = pkgsAll.length;
+  const groupedHtml = wbGroups.length ? wbGroups.map(cmCreditGroupHtml).join("") : "";
   const planNoteHtml = !invalid && a.plan_note ? `<div class="cm-plan-note">${esc(a.plan_note)}</div>` : "";
   $("#cm-body").innerHTML = planNoteHtml + stats
-    + cmMonthlyHtml(monthly, monthlyPkgs)
-    + (pkgs.length || !monthly ? `<div class="cm-sec-title">额度明细<span>${totalPkgs} 个额度包</span></div>${pkgHtml}` : "");
+    + (wbGroups.length ? `<div class="cm-sec-title">积分明细<span>${totalPkgs} 个积分包 · ${wbGroups.length} 个分组</span></div>${groupedHtml}`
+      : cmMonthlyHtml(monthly, monthlyPkgs)
+        + (pkgs.length || !monthly ? `<div class="cm-sec-title">额度明细<span>${totalPkgs} 个额度包</span></div>${pkgHtml}` : ""));
+  renderCreditExtra(CREDIT_MODAL.platform, CREDIT_MODAL.accId);
+}
+
+let CM_USAGE = null; // { key, kind, loading, data, error }
+function wbCreditPkgRow(raw, expired) {
+  const num = (v) => {
+    if (v == null || v === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  const capacity = num(raw.CapacitySizePrecise) ?? 0;
+  const total = capacity > 0 ? capacity : Math.max(0, num(raw.CycleCapacitySizePrecise) ?? 0);
+  const usedValue = capacity > 0 ? raw.CapacityUsedPrecise : raw.CycleCapacityUsedPrecise;
+  const remainValue = capacity > 0 ? raw.CapacityRemainPrecise : raw.CycleCapacityRemainPrecise;
+  const expiredUsed = expired ? num(raw.ActualCycleCapacityUsed) : null;
+  const used = Math.max(0, expiredUsed ?? num(usedValue) ?? total - (num(remainValue) ?? 0));
+  const attrs = Array.isArray(raw.AccountAttributes) ? raw.AccountAttributes : [];
+  const reason = attrs.find((a) => a && a.Key === "grantReason");
+  const packageName = typeof raw.PackageName === "string" ? raw.PackageName.trim() : "";
+  const name = (reason && typeof reason.Value === "string" ? reason.Value.trim() : "") || packageName || "额度包";
+  const expireRaw = raw.DeductionEndTime || raw.ExpiredTime || raw.CycleEndTime || "";
+  let expireAt = null;
+  if (expireRaw) {
+    const d = new Date(String(expireRaw).replace(" ", "T"));
+    if (!isNaN(d.getTime())) expireAt = d.getTime();
+  }
+  return {
+    id: raw.ResourceId != null ? String(raw.ResourceId) : "",
+    name, total, used, left: Math.max(0, total - used), expireAt,
+  };
+}
+function fmtPkgTime(ms) {
+  if (!ms) return "";
+  const d = new Date(Number(ms));
+  if (isNaN(d.getTime())) return "";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function renderCreditExtra(platform, accId) {
+  const el = $("#cm-extra"); if (!el) return;
+  if (!WB_PROBE_PLATFORMS.includes(platform)) { el.innerHTML = ""; return; }
+  const key = `${platform}::${accId}`;
+  const st = CM_USAGE && CM_USAGE.key === key ? CM_USAGE : null;
+  let body = "";
+  if (st?.loading) body = `<div class="cm-extra-box">正在查询…</div>`;
+  else if (st?.error) body = `<div class="cm-extra-box">${esc(st.error)}</div>`;
+  else if (st?.kind === "recent") {
+    const items = Array.isArray(st.data) ? st.data : [];
+    body = `<div class="cm-extra-box"><h4>最近 30 天积分消耗</h4>` + (items.length
+      ? items.map((it) => `<div class="cm-extra-row"><span>${esc(it.model || "—")} · ${esc(String(it.requestTime || "").slice(0, 16))}</span><span>${esc(it.credit ?? "—")}</span></div>`).join("")
+      : `<div class="cm-empty-mini">暂无消耗记录</div>`) + `</div>`;
+  } else if (st?.kind === "enterprise") {
+    body = `<div class="cm-extra-box"><h4>企业用量</h4><pre style="white-space:pre-wrap;margin:0;font-size:11.5px">${esc(JSON.stringify(st.data ?? {}, null, 2))}</pre></div>`;
+  } else if (st?.kind === "packages") {
+    const rows = Array.isArray(st.data) ? st.data : [];
+    const title = st.expired ? "已过期积分包" : "当前积分包";
+    const list = rows.length
+      ? rows.map((row) => `<div class="cm-extra-row"><span>${esc(row.name || "额度包")}${row.expireAt ? ` · 到期 ${esc(fmtPkgTime(row.expireAt))}` : ""}</span><span>剩余 ${fmtC(row.left)} / ${fmtC(row.total)}</span></div>`).join("")
+      : `<div class="cm-empty-mini">${st.expired ? "暂无已过期积分包" : "暂无当前积分包"}</div>`;
+    body = `<div class="cm-extra-box"><h4>${title}</h4>${list}${st.hasMore
+      ? `<div style="margin-top:8px"><button class="btn small" type="button" data-act="cm-pkgs-more" data-pf="${esc(platform)}" data-acc="${esc(accId)}">加载更多</button></div>` : ""}</div>`;
+  }
+  el.innerHTML = `<div class="cm-extra-bar">
+      <button class="btn small" type="button" data-act="cm-recent" data-pf="${esc(platform)}" data-acc="${esc(accId)}">最近积分消耗</button>
+      <button class="btn small" type="button" data-act="cm-pkgs-valid" data-pf="${esc(platform)}" data-acc="${esc(accId)}">当前积分包</button>
+      <button class="btn small" type="button" data-act="cm-pkgs-expired" data-pf="${esc(platform)}" data-acc="${esc(accId)}">过期积分包</button>
+      <button class="btn small" type="button" data-act="cm-enterprise" data-pf="${esc(platform)}" data-acc="${esc(accId)}">企业用量</button>
+      <button class="btn small" type="button" data-act="cm-probe" data-pf="${esc(platform)}" data-acc="${esc(accId)}">模型探测</button>
+    </div>${body}`;
+}
+
+async function cmLoadUsage(platform, accId, kind) {
+  if (!WB_PROBE_PLATFORMS.includes(platform)) return;
+  const key = `${platform}::${accId}`;
+  CM_USAGE = { key, kind, loading: true, data: null, error: "" };
+  renderCreditExtra(platform, accId);
+  try {
+    const r = await api(`/api/accounts/usage/${kind}`, { platform, account_id: accId });
+    if (!r.ok) throw new Error(r.error || "查询失败");
+    CM_USAGE = { key, kind, loading: false, data: kind === "recent" ? (r.items || []) : r.data, error: "" };
+  } catch (e) {
+    CM_USAGE = { key, kind, loading: false, data: null, error: e.message || "查询失败" };
+  }
+  renderCreditExtra(platform, accId);
+}
+
+async function cmLoadPackages(platform, accId, expired, page = 1) {
+  if (!WB_PROBE_PLATFORMS.includes(platform)) return;
+  const key = `${platform}::${accId}`;
+  const prev = CM_USAGE && CM_USAGE.key === key ? CM_USAGE : null;
+  const rows = page === 1 ? [] : (prev && prev.kind === "packages" ? prev.data || [] : []);
+  CM_USAGE = { key, kind: "packages", loading: true, data: rows, error: "", expired, page, hasMore: false };
+  renderCreditExtra(platform, accId);
+  try {
+    const r = await api("/api/accounts/usage/credit-packages", {
+      platform, account_id: accId, expired: !!expired, page,
+      locale: navigator.language || "zh",
+    });
+    if (!r.ok) throw new Error(r.error || "积分包查询失败");
+    const seen = new Set(rows.map((row) => row.id).filter(Boolean));
+    const next = (r.items || []).map((raw) => wbCreditPkgRow(raw, expired)).filter((row) => {
+      if (!row.id) return true;
+      if (seen.has(row.id)) return false;
+      seen.add(row.id);
+      return true;
+    });
+    CM_USAGE = {
+      key, kind: "packages", loading: false, data: [...rows, ...next], error: "",
+      expired, page, hasMore: !!r.hasMore,
+    };
+  } catch (e) {
+    CM_USAGE = { key, kind: "packages", loading: false, data: rows,
+                 error: e.message || "积分包查询失败", expired, page, hasMore: false };
+  }
+  renderCreditExtra(platform, accId);
+}
+
+let PROBE_STATE = null; // { platform, accountId, models, loading, error, selected, result }
+function closeProbeModal() {
+  PROBE_STATE = null;
+  const m = $("#modal-probe"); if (m) m.hidden = true;
+}
+async function openProbeModal(platform, accountId) {
+  if (!WB_PROBE_PLATFORMS.includes(platform)) { toast("该平台暂不支持模型探测", 2800); return; }
+  PROBE_STATE = { platform, accountId, models: [], loading: true, error: "", selected: "", result: "", quota: "", keepConversation: false };
+  const keepEl = $("#probe-keep"); if (keepEl) keepEl.checked = false;
+  $("#modal-probe").hidden = false;
+  renderProbeModal();
+  await probeLoadModels();
+}
+async function probeLoadModels() {
+  const st = PROBE_STATE; if (!st) return;
+  st.loading = true; st.error = ""; renderProbeModal();
+  try {
+    const r = await api("/api/models/cloud", { platform: st.platform, account_id: st.accountId });
+    if (!r.ok) throw new Error(r.error || "读取模型列表失败");
+    st.models = Array.isArray(r.models) ? r.models : [];
+    if (!st.selected && st.models.length) st.selected = st.models[0].id;
+  } catch (e) {
+    st.error = e.message || "读取模型列表失败";
+  }
+  st.loading = false; renderProbeModal();
+}
+async function probeRunModel(model) {
+  const st = PROBE_STATE; if (!st || !model) return;
+  st.selected = model; st.result = "正在探测…"; renderProbeModal();
+  try {
+    const r = await api("/api/models/probe", {
+      platform: st.platform, account_id: st.accountId, model,
+      keepConversation: !!st.keepConversation,
+    });
+    const lines = [`状态：${r.status || "unknown"}`];
+    if (r.message) lines.push(`信息：${r.message}`);
+    if (r.reply) lines.push(`回复：${r.reply}`);
+    if (r.httpStatus != null) lines.push(`HTTP：${r.httpStatus}`);
+    if (r.conversationId) lines.push(`临时会话：${r.conversationId}${r.conversationDeleted ? "（已清理）" : (st.keepConversation ? "（已保留）" : "")}`);
+    if (r.cleanupError) lines.push(`清理失败：${r.cleanupError}`);
+    st.result = lines.join("\n");
+    try {
+      const q = await api("/api/models/free-quota", { platform: st.platform, account_id: st.accountId, model });
+      st.quota = q.ok ? (q.quota ? `免费额度剩余 ${Math.round(q.quota.remainPercent)}%` : "暂无免费额度信息") : (q.error || "免费额度查询失败");
+    } catch (_) { st.quota = ""; }
+  } catch (e) {
+    st.result = "探测失败：" + (e.message || "未知错误");
+    st.quota = "";
+  }
+  renderProbeModal();
+}
+function renderProbeModal() {
+  const st = PROBE_STATE; if (!st) return;
+  const meta = platformMetaOf(st.platform);
+  $("#probe-title").textContent = `模型探测 · ${meta.label}`;
+  $("#probe-sub").textContent = `账号 ${String(st.accountId).slice(0, 8)} · 使用临时会话验证模型可用性`;
+  const keepEl = $("#probe-keep"); if (keepEl) keepEl.checked = !!st.keepConversation;
+  const body = $("#probe-body");
+  if (st.loading) body.innerHTML = `<div class="cm-extra-box">正在读取云端模型列表…</div>`;
+  else if (st.error) body.innerHTML = `<div class="cm-extra-box">${esc(st.error)}</div>`;
+  else if (!st.models.length) body.innerHTML = `<div class="cm-extra-box">云端未返回模型列表</div>`;
+  else body.innerHTML = st.models.map((m) => `<button class="probe-model ${st.selected === m.id ? "on" : ""}" type="button" data-probe-model="${esc(m.id)}">${esc(m.name || m.id)}${m.isDefault ? " · 默认" : ""}</button>`).join("");
+  const res = $("#probe-result");
+  res.textContent = [st.quota ? `免费额度：${st.quota}` : "", st.result || ""].filter(Boolean).join("\n\n") || "选择一个模型开始探测。";
 }
 
 /* ---------------- 签到任务（统一签到 + 设置） ---------------- */
@@ -2027,7 +2399,7 @@ const IC = {
 function renderTasks() {
   if (!$("#checkin-list")) return; // 签到任务页已改为平台签到弹窗
   const { accounts, logs, config } = TASKS;
-  const cfg = config || { enabled: true, window_start: 510, window_end: 630, max_retries: 3, retry_interval: 15 };
+  const cfg = config || { enabled: true, window_start: 510, window_end: 630, max_retries: 0, retry_interval: 5 };
   const now = new Date();
   const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   const isOk = (a) => a.last_checkin_date === todayStr && ["success", "already_checked"].includes(a.last_checkin_status);
@@ -2140,8 +2512,8 @@ function fillCheckinSettings(cfg) {
   $("#sch-enabled-txt").textContent = cfg.enabled ? "已开启" : "已关闭";
   setTimeSelects("sch-start", cfg.window_start ?? 510);
   setTimeSelects("sch-end", cfg.window_end ?? 630);
-  $("#sch-retries").value = cfg.max_retries ?? 3;
-  $("#sch-interval").value = cfg.retry_interval ?? 15;
+  $("#sch-retries").value = cfg.max_retries ?? 0;
+  $("#sch-interval").value = cfg.retry_interval ?? 5;
   const xhxOpen = $("#sch-xhx-open");
   if (xhxOpen) xhxOpen.checked = cfg.xhx_claim_auto_open !== false;
   $("#sch-err").hidden = true;
@@ -2165,7 +2537,7 @@ async function saveCheckinSettings() {
       enabled: $("#sch-enabled").checked,
       window_start: ws, window_end: we,
       max_retries: Number($("#sch-retries").value || 0),
-      retry_interval: Number($("#sch-interval").value || 15),
+      retry_interval: Number($("#sch-interval").value || 5),
     };
     if (xhxOpen) payload.xhx_claim_auto_open = !!xhxOpen.checked;
     const r = await api("/api/checkin/config", payload);
@@ -2234,7 +2606,7 @@ const ckDaysAgoStr = (days) => {
   return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
 };
 const CK_HISTORY_DAYS = 14;
-const CK_DEFAULT_CFG = { enabled: true, window_start: 510, window_end: 630, max_retries: 3, retry_interval: 15, xhx_claim_auto_open: true };
+const CK_DEFAULT_CFG = { enabled: true, window_start: 510, window_end: 630, max_retries: 0, retry_interval: 5, xhx_claim_auto_open: true };
 
 function ckModeOf(pid) {
   if (pid === "trae_cn") return "managed";
@@ -2697,6 +3069,7 @@ let PS_MODAL = null; // { pid, info, loading, error, busy }
 let PS_SYNC = null;  // WorkBuddy 会话同步配置 { loading, busy, data, error }
 let PS_REFRESH = null; // { loading, data, error } 平台配额/账号自动刷新配置
 let PS_CK = null; // 全局自动签到配置 { loading, saving, data, error }
+let PS_INSTANCES = null; // 多实例列表 { loading, data, error, busy }
 let PS_HIDDEN = []; // 当前平台已隐藏账号 [{account_id, name}]
 let PS_TAB = "checkin"; // 当前选中的设置页签
 let PS_RF_SAVING = false;
@@ -2723,6 +3096,7 @@ function psTabsFor(pid) {
   if (ckModeOf(pid) !== "none") tabs.push({ id: "checkin", label: "签到" });
   if (PS_REFRESH_PLATFORMS.includes(pid)) tabs.push({ id: "refresh", label: "自动刷新" });
   if (PLATFORM_FAMILY.cbwb.includes(pid)) tabs.push({ id: "sync", label: "会话同步" });
+  if (INSTANCE_PLATFORMS.includes(pid)) tabs.push({ id: "instances", label: "多实例" });
   tabs.push({ id: "account", label: "账号" });
   tabs.push({ id: "app", label: "应用与路径" });
   return tabs;
@@ -2744,6 +3118,7 @@ async function openPlatformSettings(pid, opt = {}) {
   PS_SYNC = PLATFORM_FAMILY.cbwb.includes(pid) ? { loading: true, busy: false, data: null, error: "" } : null;
   PS_REFRESH = PS_REFRESH_PLATFORMS.includes(pid) ? { loading: true, data: null, error: "" } : null;
   PS_CK = ckModeOf(pid) !== "none" ? { loading: true, saving: false, data: null, error: "" } : null;
+  PS_INSTANCES = INSTANCE_PLATFORMS.includes(pid) ? { loading: true, data: null, error: "", busy: "" } : null;
   PS_HIDDEN = [];
   PS_TAB = (opt.tab && tabs.some((t) => t.id === opt.tab)) ? opt.tab : tabs[0].id;
   PS_RF_PENDING = null;
@@ -2753,6 +3128,7 @@ async function openPlatformSettings(pid, opt = {}) {
   if (PLATFORM_FAMILY.cbwb.includes(pid)) psLoadSync(pid);
   if (PS_REFRESH_PLATFORMS.includes(pid)) psLoadRefresh(pid);
   if (PS_CK) psLoadCheckin(pid);
+  if (PS_INSTANCES) psLoadInstances(pid);
   psLoadHidden(pid);
   await psLoadInfo(pid, !!opt.refresh);
 }
@@ -2760,7 +3136,7 @@ async function psLoadCheckin(pid) {
   const gen = PS_MODAL?.gen;
   const seq = ++PS_CK_SEQ;
   try {
-    const cfg = await api("/api/checkin/config");
+    const cfg = await api(`/api/checkin/config?platform=${encodeURIComponent(pid)}`);
     if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_CK_SEQ === seq) {
       PS_CK = { loading: false, saving: false, data: cfg, error: "" };
       if (PS_TAB === "checkin") renderPlatformSettings();
@@ -2783,11 +3159,11 @@ async function psSaveCheckin() {
   const ws = toMin(`${$("#ps-ck-start-h")?.value || "00"}:${$("#ps-ck-start-m")?.value || "00"}`);
   const we = toMin(`${$("#ps-ck-end-h")?.value || "00"}:${$("#ps-ck-end-m")?.value || "00"}`);
   const retries = Number($("#ps-ck-retries")?.value ?? 0);
-  const interval = Number($("#ps-ck-interval")?.value ?? 15);
+  const interval = Number($("#ps-ck-interval")?.value ?? 5);
   const xhxOpen = $("#ps-ck-xhx-open");
   if (!(ws < we)) { showErr("结束时间必须晚于开始时间"); return; }
   if (!Number.isInteger(retries) || retries < 0 || retries > 10) { showErr("失败重试次数需为 0–10 的整数"); return; }
-  if (!Number.isInteger(interval) || interval < 1 || interval > 240) { showErr("重试间隔需为 1–240 分钟的整数"); return; }
+  if (!Number.isInteger(interval) || interval < 1 || interval > 60) { showErr("起始重试间隔需为 1–60 分钟的整数"); return; }
   PS_CK = { ...PS_CK, saving: true };
   PS_CK_SEQ += 1;
   const btn = $("#ps-ck-save");
@@ -2795,6 +3171,7 @@ async function psSaveCheckin() {
   try {
     const payload = {
       enabled, window_start: ws, window_end: we, max_retries: retries, retry_interval: interval,
+      platform: pid,
     };
     if (xhxOpen) payload.xhx_claim_auto_open = !!xhxOpen.checked;
     const r = await api("/api/checkin/config", payload);
@@ -2888,6 +3265,21 @@ async function psLoadHidden(pid) {
       if (PS_TAB === "account") renderPlatformSettings();
     }
   } catch (_) {}
+}
+async function psLoadInstances(pid) {
+  const gen = PS_MODAL?.gen;
+  try {
+    const r = await api(`/api/workbuddy/instances?platform=${encodeURIComponent(pid)}`);
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid) {
+      PS_INSTANCES = { loading: false, data: r, error: "", busy: "" };
+      if (PS_TAB === "instances") renderPlatformSettings();
+    }
+  } catch (e) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid) {
+      PS_INSTANCES = { loading: false, data: null, error: e.message || "读取失败", busy: "" };
+      if (PS_TAB === "instances") renderPlatformSettings();
+    }
+  }
 }
 async function psLoadSync(pid) {
   const gen = PS_MODAL?.gen;
@@ -3005,7 +3397,7 @@ async function psAutoSaveRefresh(explicit) {
     }
   }
 }
-function closePlatformSettings() { PS_MODAL = null; PS_SYNC = null; PS_REFRESH = null; PS_CK = null; PS_RF_PENDING = null; const m = $("#modal-pfsettings"); if (m) m.hidden = true; if (VIEW === "settings") loadSettings(true); }
+function closePlatformSettings() { PS_MODAL = null; PS_SYNC = null; PS_REFRESH = null; PS_CK = null; PS_INSTANCES = null; PS_RF_PENDING = null; const m = $("#modal-pfsettings"); if (m) m.hidden = true; if (VIEW === "settings") loadSettings(true); }
 async function psLoadInfo(pid, refresh) {
   const gen = PS_MODAL?.gen;
   const seq = ++PS_INFO_SEQ;
@@ -3147,7 +3539,7 @@ function renderPlatformSettings() {
       <div class="ps-card">
         <div class="ps-card-head"><div class="ps-card-title">自动签到</div><span class="ps-badge ${cfg.enabled ? "ok" : ""}">${cfg.enabled ? "已开启" : "已关闭"}</span></div>
         <div class="ps-sync-row">
-          <div class="ps-sync-txt"><b>每日自动签到</b><p>在下方时间段内为每个账号随机分散一个时刻执行，失败后按间隔自动重试。所有已接入平台共用这一套全局配置。</p></div>
+          <div class="ps-sync-txt"><b>每日自动签到</b><p>在下方时间段内为每个账号随机分散一个时刻执行，失败后按起始间隔指数退避重试（最长 60 分钟）。此配置仅作用于该平台系列。</p></div>
           <label class="switch" title="每日自动签到"><input type="checkbox" id="ps-ck-enabled" ${cfg.enabled ? "checked" : ""} ${saving ? "disabled" : ""}><span></span></label>
         </div>
         <div class="ps-sync-row">
@@ -3163,8 +3555,8 @@ function renderPlatformSettings() {
               ${psTimeSelect("ps-ck-end-h", 24, eh, "结束小时")}<span class="tsep">:</span>${psTimeSelect("ps-ck-end-m", 59, em, "结束分钟")}
             </div>
           </div>
-          <div class="ck-field"><div class="form-label">失败重试</div><div class="ck-unit"><input type="number" id="ps-ck-retries" min="0" max="10" step="1" value="${esc(cfg.max_retries ?? 3)}"><span>次</span></div></div>
-          <div class="ck-field"><div class="form-label">重试间隔</div><div class="ck-unit"><input type="number" id="ps-ck-interval" min="1" max="240" step="1" value="${esc(cfg.retry_interval ?? 15)}"><span>分钟</span></div></div>
+          <div class="ck-field"><div class="form-label">失败重试（0 不限）</div><div class="ck-unit"><input type="number" id="ps-ck-retries" min="0" max="10" step="1" value="${esc(cfg.max_retries ?? 0)}"><span>次</span></div></div>
+          <div class="ck-field"><div class="form-label">起始重试间隔</div><div class="ck-unit"><input type="number" id="ps-ck-interval" min="1" max="60" step="1" value="${esc(cfg.retry_interval ?? 5)}"><span>分钟</span></div></div>
         </div>
         <div class="ps-ck-foot">
           <span class="login-err" id="ps-ck-err" hidden></span>
@@ -3247,6 +3639,50 @@ function renderPlatformSettings() {
     </div></div>`;
   })();
 
+  const instancesPanel = (() => {
+    if (!INSTANCE_PLATFORMS.includes(pid)) return "";
+    const st = PS_INSTANCES;
+    if (!st || st.loading) {
+      return `<div class="ps-panel"><div class="ps-card"><div class="ps-card-title">多实例</div><div class="ps-loading">正在读取多实例…</div></div></div>`;
+    }
+    if (st.error) {
+      return `<div class="ps-panel"><div class="ps-card"><div class="ps-card-title">多实例</div><div class="ps-err">读取失败：${esc(st.error)}</div><div class="ps-btns"><button class="btn" type="button" data-ps-act="inst-reload">重试</button></div></div></div>`;
+    }
+    const data = st.data || {};
+    const rows = data.instances || [];
+    const accs = ((OV?.accounts || []).find((g) => g.platform === pid)?.accounts || []);
+    const accOpts = (selected) => `<option value="">不绑定</option>` + accs.map((a) => {
+      const aid = String(a.id || a.uid || "");
+      return `<option value="${esc(aid)}" ${aid === String(selected || "") ? "selected" : ""}>${esc(a.alias || a.name || aid)}</option>`;
+    }).join("");
+    const rowHtml = (it) => `<div class="inst-row">
+      <span class="inst-name">${esc(it.name || (it.isDefault ? "默认实例" : "实例"))}</span>
+      <span class="ps-badge ${it.running ? "ok" : ""}">${it.running ? "运行中" : "已停止"}</span>
+      <span class="inst-dir" title="${esc(it.userDataDir)}">${esc(it.userDataDir)}</span>
+      <select data-inst-bind data-id="${esc(it.id)}" title="绑定账号">${accOpts(it.bindAccountId)}</select>
+      <button class="btn small" type="button" data-ps-act="inst-start" data-id="${esc(it.id)}">启动</button>
+      ${it.running ? `<button class="btn small" type="button" data-ps-act="inst-stop" data-id="${esc(it.id)}">停止</button>` : ""}
+      ${it.isDefault ? "" : `<button class="btn small" type="button" data-ps-act="inst-delete" data-id="${esc(it.id)}">删除</button>`}
+    </div>`;
+    return `<div class="ps-panel">
+      <div class="ps-card">
+        <div class="ps-card-head"><div class="ps-card-title">多实例</div><span class="ps-badge">${rows.length} 个</span></div>
+        <p class="ps-hint">每个实例使用独立 userData 目录并绑定不同账号，可并行运行。默认实例目录：<code>${esc(data.defaultUserDataDir || "")}</code></p>
+        <div class="inst-form">
+          <input id="inst-name" type="text" placeholder="实例名称">
+          <input id="inst-dir" type="text" placeholder="目录（留空自动生成）">
+          <select id="inst-mode">
+            <option value="copy">复制默认实例</option>
+            <option value="empty">空白实例</option>
+            <option value="existing">已有目录</option>
+          </select>
+          <button class="btn primary small" type="button" data-ps-act="inst-create">新建实例</button>
+        </div>
+        <div class="inst-list">${rows.map(rowHtml).join("") || `<div class="ps-hidden-empty">暂无实例</div>`}</div>
+      </div>
+    </div>`;
+  })();
+
   const hiddenCard = `<div class="ps-card ps-hidden-card">
     <div class="ps-card-head"><div class="ps-card-title">已隐藏账号</div><span class="ps-badge ${PS_HIDDEN.length ? "" : "ok"}">${PS_HIDDEN.length} 个</span></div>
     <p class="ps-hint">隐藏账号暂不参与列表展示、签到任务和自动签到，可随时恢复显示。</p>
@@ -3267,6 +3703,7 @@ function renderPlatformSettings() {
         <button class="btn" type="button" data-ps-act="open" ${busy ? "disabled" : ""}><svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>${info?.app ? "打开应用" : "打开官网"}</button>
         ${info?.url ? `<button class="btn" type="button" data-ps-act="site" ${busy ? "disabled" : ""}>官网</button>` : ""}
         ${ckModeOf(pid) !== "none" ? `<button class="btn" type="button" data-ps-act="open-checkin">每日签到</button>` : ""}
+        ${WB_CHECKIN_PLATFORMS.includes(pid) ? `<button class="btn" type="button" data-ps-act="refresh-tokens" ${busy ? "disabled" : ""} title="手动刷新该平台全部账号的登录凭据">刷新全部凭据</button>` : ""}
       </div>
     </div>
     ${hiddenCard}
@@ -3277,8 +3714,9 @@ function renderPlatformSettings() {
   const panel = PS_TAB === "checkin" ? checkinPanel
     : PS_TAB === "refresh" ? refreshPanel
       : PS_TAB === "sync" ? syncPanel
-        : PS_TAB === "account" ? accountPanel
-          : appPanel;
+        : PS_TAB === "instances" ? instancesPanel
+          : PS_TAB === "account" ? accountPanel
+            : appPanel;
   const tabBar = `<div class="ps-tabs" role="tablist" aria-label="平台设置">${tabs.map((t) => `<button class="ps-tab ${PS_TAB === t.id ? "on" : ""}" type="button" role="tab" aria-selected="${PS_TAB === t.id}" data-ps-act="tab" data-tab="${t.id}">${esc(t.label)}</button>`).join("")}</div>`;
   $("#ps-body").innerHTML = tabBar + panel;
 }
@@ -3304,8 +3742,63 @@ async function psAction(act, btn) {
   if (act === "ck-save") { await psSaveCheckin(); return; }
   if (act === "ck-run") { await psRunCheckin(btn); return; }
   if (act === "ck-refresh-status") { await psRefreshCkStatus(btn); return; }
+  if (act === "refresh-tokens") {
+    const old = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "刷新中…"; }
+    try {
+      const r = await api("/api/accounts/refresh-token", { platform: pid });
+      if (!r.ok) throw new Error(r.error || "刷新失败");
+      const total = Number(r.total || 0), okN = Number(r.refreshed || 0);
+      toast(total ? `已刷新 ${okN}/${total} 个账号凭据` : "该平台暂无可刷新的账号", 3200);
+      OV = await api("/api/overview"); ACC = await api("/api/accounts");
+      if (PS_MODAL && PS_MODAL.gen === gen) renderPlatformSettings();
+      renderAccounts(); renderDash();
+    } catch (e) {
+      toast("刷新凭据失败：" + (e.message || "未知错误"), 3600);
+      if (btn && document.body.contains(btn)) { btn.disabled = false; btn.textContent = old; }
+    }
+    return;
+  }
   if (act === "open-checkin") { closePlatformSettings(); openCheckinModal(pid); return; }
   if (act === "sync-now") { await psSyncNow(btn); return; }
+  if (act === "inst-reload") { if (PS_INSTANCES) PS_INSTANCES = { loading: true, data: null, error: "", busy: "" }; renderPlatformSettings(); await psLoadInstances(pid); return; }
+  if (act === "inst-create") {
+    const name = ($("#inst-name")?.value || "").trim();
+    if (!name || name === "." || name === "..") { toast("请填写有效的实例名称", 2400); return; }
+    const mode = $("#inst-mode")?.value || "copy";
+    const dirInput = ($("#inst-dir")?.value || "").trim();
+    const rootDir = PS_INSTANCES?.data?.rootDir || "";
+    const safeName = name.replace(/[\\/:*?"<>|]/g, "_").replace(/[. ]+$/g, "");
+    const dir = dirInput || `${rootDir}/${safeName || "instance"}`;
+    try {
+      const r = await api("/api/workbuddy/instances", { platform: pid, name, userDataDir: dir, initMode: mode });
+      if (!r.ok) throw new Error(r.error || "创建失败");
+      toast("实例已创建");
+      await psLoadInstances(pid);
+    } catch (e) { toast("创建失败：" + (e.message || "未知错误"), 3200); }
+    return;
+  }
+  if (act === "inst-start" || act === "inst-stop" || act === "inst-delete") {
+    const iid = btn?.dataset?.id || "";
+    if (!iid) return;
+    const inst = (PS_INSTANCES?.data?.instances || []).find((x) => String(x.id) === String(iid));
+    const keepFiles = inst && (inst.initMode === "existing" || inst.isDefault);
+    if (act === "inst-delete" && !confirm(keepFiles
+      ? "确定删除这个实例记录？已有目录中的数据不会被删除。"
+      : "确定删除这个实例？实例目录中的客户端数据将被移除。")) return;
+    const url = `/api/workbuddy/instances/${act.slice(5)}`;
+    btn.disabled = true;
+    try {
+      const r = await api(url, { platform: pid, id: iid, removeFiles: !keepFiles });
+      if (!r.ok) throw new Error(r.error || "操作失败");
+      if (r.warning) toast(r.warning, 3600); else toast(act === "inst-start" ? "实例已启动" : act === "inst-stop" ? "实例已停止" : "实例已删除");
+      await psLoadInstances(pid);
+    } catch (e) {
+      toast("操作失败：" + (e.message || "未知错误"), 3200);
+      btn.disabled = false;
+    }
+    return;
+  }
   if (act === "rf-reload") { if (PS_REFRESH) PS_REFRESH = { loading: true, data: null, error: "" }; renderPlatformSettings(); await psLoadRefresh(pid); return; }
   if (act === "rf-run") {
     const kind = btn.dataset.kind || "quota";
@@ -3424,7 +3917,10 @@ function openRenameModal(ds) {
   $("#rs-avatar").style.setProperty("--pf", meta.color);
   $("#rs-sub").textContent = `${label} · 原账号 ${orig || "—"}`;
   $("#rs-alias").value = ds.alias || "";
-  $("#rs-tag").value = ds.tag || "";
+  const tags = Array.isArray(ds.tags) && ds.tags.length ? ds.tags
+    : (ds.tagsText ? String(ds.tagsText).split(/[,，]/).map((t) => t.trim()).filter(Boolean)
+      : (ds.tag ? [ds.tag] : []));
+  $("#rs-tag").value = tags.join(", ");
   $("#rs-err").hidden = true;
   $("#modal-rename").hidden = false;
   setTimeout(() => $("#rs-alias").focus(), 40);
@@ -3433,12 +3929,13 @@ function closeRenameModal() { RENAME_MODAL = null; $("#modal-rename").hidden = t
 async function saveRename() {
   if (!RENAME_MODAL) return;
   const alias = $("#rs-alias").value.trim();
-  const tag = $("#rs-tag").value.trim();
+  const tags = Array.from(new Set($("#rs-tag").value.split(/[,，]/).map((t) => t.trim()).filter(Boolean)));
+  const tag = tags[0] || "";
   const btn = $("#rename-save"), err = $("#rs-err");
   err.hidden = true;
   btn.disabled = true;
   try {
-    await api("/api/account-meta", { platform: RENAME_MODAL.platform, account_id: RENAME_MODAL.accountId, alias, tag });
+    await api("/api/account-meta", { platform: RENAME_MODAL.platform, account_id: RENAME_MODAL.accountId, alias, tag, tags });
     toast(alias || tag ? "已保存显示名称与标签" : "已恢复原账号名称");
     closeRenameModal();
     await reloadAllData();
@@ -3949,8 +4446,8 @@ async function updateOpenRelease() {
 /* ---------------- 设置 ---------------- */
 let SETTINGS = {
   loaded: false, loading: false, busy: "", seq: 0,
-  ck: null, rf: null, sync: null,
-  errCk: "", errRf: "", errSync: "",
+  ck: null, rf: null, sync: null, tk: null, qa: null,
+  errCk: "", errRf: "", errSync: "", errTk: "", errQa: "",
 };
 const SET_RF_PRESETS = {
   quota: [0, 1, 2, 5, 10, 15, 30, 60, 120, 360],
@@ -3980,15 +4477,19 @@ async function loadSettings(force = false) {
   if (VIEW === "settings") renderSettings();
   const wrap = (p) => p.then((d) => ({ ok: true, d })).catch((e) => ({ ok: false, e: e.message || "读取失败" }));
   try {
-    const [ck, rf, sy] = await Promise.all([
+    const [ck, rf, sy, tk, qa] = await Promise.all([
       wrap(api("/api/checkin/config")),
       wrap(api("/api/platform-refresh/config")),
       wrap(api("/api/sessions/sync-config")),
+      wrap(api("/api/token-keeper/status")),
+      wrap(api("/api/quota-alert/list")),
     ]);
     if (seq !== SETTINGS.seq) return;
     if (ck.ok) { SETTINGS.ck = ck.d; SETTINGS.errCk = ""; } else SETTINGS.errCk = ck.e;
     if (rf.ok) { SETTINGS.rf = rf.d; SETTINGS.errRf = ""; } else SETTINGS.errRf = rf.e;
     if (sy.ok) { SETTINGS.sync = sy.d; SETTINGS.errSync = ""; } else SETTINGS.errSync = sy.e;
+    if (tk.ok) { SETTINGS.tk = tk.d; SETTINGS.errTk = ""; } else SETTINGS.errTk = tk.e;
+    if (qa.ok) { SETTINGS.qa = qa.d; SETTINGS.errQa = ""; } else SETTINGS.errQa = qa.e;
     SETTINGS.loaded = true;
   } finally {
     if (seq === SETTINGS.seq) {
@@ -4009,10 +4510,10 @@ async function setSaveCheckin() {
   const ws = toMin(`${$("#set-ck-start-h")?.value || "00"}:${$("#set-ck-start-m")?.value || "00"}`);
   const we = toMin(`${$("#set-ck-end-h")?.value || "00"}:${$("#set-ck-end-m")?.value || "00"}`);
   const retries = Number($("#set-ck-retries")?.value ?? 0);
-  const interval = Number($("#set-ck-interval")?.value ?? 15);
+  const interval = Number($("#set-ck-interval")?.value ?? 5);
   if (!(ws < we)) { setShowCkErr("结束时间必须晚于开始时间"); return; }
   if (!Number.isInteger(retries) || retries < 0 || retries > 10) { setShowCkErr("失败重试次数需为 0–10 的整数"); return; }
-  if (!Number.isInteger(interval) || interval < 1 || interval > 240) { setShowCkErr("重试间隔需为 1–240 分钟的整数"); return; }
+  if (!Number.isInteger(interval) || interval < 1 || interval > 60) { setShowCkErr("起始重试间隔需为 1–60 分钟的整数"); return; }
   SETTINGS.busy = "ck";
   invalidateSettingsLoads();
   const btn = document.querySelector('[data-set-act="ck-save"]');
@@ -4117,12 +4618,77 @@ async function setSyncNowAll() {
     renderSettings();
   }
 }
+async function setSaveKeeper() {
+  const el = $("#set-tk-enabled"); if (!el) return;
+  try {
+    await api("/api/token-keeper/config", { enabled: !!el.checked });
+    toast(el.checked ? "已开启 Token 后台保活" : "已关闭 Token 后台保活");
+    SETTINGS.loaded = false;
+    await loadSettings(true);
+  } catch (e) { toast("保存失败：" + (e.message || "未知错误"), 3200); }
+}
+async function setSaveQuotaAlert() {
+  const enabledEl = $("#set-qa-enabled");
+  const thresholdEl = $("#set-qa-threshold");
+  if (!enabledEl) return;
+  const threshold = Number(thresholdEl?.value ?? 20);
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100) { toast("阈值需为 0–100 的整数", 2800); return; }
+  try {
+    const r = await api("/api/quota-alert/config", { enabled: !!enabledEl.checked, threshold: Math.round(threshold) });
+    if (r.config) toast(`配额预警已保存（阈值 ${r.config.threshold}%）`);
+    SETTINGS.loaded = false;
+    await loadSettings(true);
+  } catch (e) { toast("保存失败：" + (e.message || "未知错误"), 3200); }
+}
+async function setRunQuotaAlert() {
+  try {
+    const r = await api("/api/quota-alert/run", {});
+    toast((r.alerts || []).length ? `触发 ${r.alerts.length} 条配额提醒` : "当前没有触发配额提醒");
+    SETTINGS.loaded = false;
+    await loadSettings(true);
+  } catch (e) { toast("检查失败：" + (e.message || "未知错误"), 3200); }
+}
 async function settingsAction(act, btn) {
   if (act === "theme") { setTheme(btn?.dataset?.theme); return; }
   if (act === "platforms") { openPlatformConfig(); return; }
   if (act === "ck-save") { await setSaveCheckin(); return; }
+  if (act === "ck-migrate") {
+    try {
+      const r = await api("/api/checkin/migrate-legacy", {});
+      toast(`迁移完成：${r.config ? "已导入配置" : "无新配置"}，导入日志 ${r.logs ?? 0} 条`);
+      SETTINGS.loaded = false;
+      await loadSettings(true);
+    } catch (e) { toast("迁移失败：" + (e.message || "未知错误"), 3200); }
+    return;
+  }
   if (act === "rf-apply") { await setApplyRefreshAll(); return; }
   if (act === "sync-now") { await setSyncNowAll(); return; }
+  if (act === "tk-run") {
+    if (SETTINGS.busy) return;
+    SETTINGS.busy = "tk-run"; invalidateSettingsLoads(); renderSettings();
+    try {
+      const r = await api("/api/token-keeper/run", { force: true });
+      toast(`保活完成：续期 ${r.refreshed ?? 0} · 失败 ${r.failed ?? 0} · 跳过 ${r.skipped ?? 0}`);
+      SETTINGS.busy = ""; SETTINGS.loaded = false;
+      await loadSettings(true);
+    } catch (e) {
+      SETTINGS.busy = "";
+      toast("执行失败：" + (e.message || "未知错误"), 3200);
+      renderSettings();
+    }
+    return;
+  }
+  if (act === "qa-save") { await setSaveQuotaAlert(); return; }
+  if (act === "qa-run") { await setRunQuotaAlert(); return; }
+  if (act === "qa-clear") {
+    try {
+      await api("/api/quota-alert/clear", {});
+      toast("已清空配额提醒");
+      SETTINGS.loaded = false;
+      await loadSettings(true);
+    } catch (e) { toast("清空失败：" + (e.message || "未知错误"), 3200); }
+    return;
+  }
   if (act === "update-check") { await updateCheckAction(); return; }
   if (act === "update-install") { await updateInstallAction(); return; }
   if (act === "update-release") { await updateOpenRelease(); return; }
@@ -4157,11 +4723,11 @@ function renderSettings() {
     const busyCk = SETTINGS.busy === "ck";
     return `<div class="set-card set-span-2">
       <div class="set-card-head">
-        <div class="set-card-title"><span class="set-card-ico tone-blue">${SET_ICONS.checkin}</span><div><b>自动签到</b><p>所有已接入平台共用这一套配置：每天在时间段内为每个账号随机分散一个时刻执行，失败后按间隔自动重试。</p></div></div>
+        <div class="set-card-title"><span class="set-card-ico tone-blue">${SET_ICONS.checkin}</span><div><b>自动签到</b><p>全局默认配置：未单独配置的平台共用这一套；平台设置中可独立覆盖。失败后按起始间隔指数退避重试，最长 60 分钟。</p></div></div>
         <span class="ps-badge ${ck.enabled ? "ok" : ""}">${ck.enabled ? "已开启" : "已关闭"}</span>
       </div>
       <div class="set-row set-row-plain">
-        <div class="set-row-txt"><b>每日自动签到</b><p>关闭后仅手动签到；切换开关会立即保存生效。</p></div>
+        <div class="set-row-txt"><b>每日自动签到</b><p>关闭后仅手动签到；切换开关会立即保存生效。这里是全局默认值，平台设置中可单独覆盖。</p></div>
         <label class="switch" title="每日自动签到"><input type="checkbox" id="set-ck-enabled" ${ck.enabled ? "checked" : ""} ${busyCk ? "disabled" : ""}><span></span></label>
       </div>
       <div class="set-row set-row-plain">
@@ -4177,10 +4743,14 @@ function renderSettings() {
             ${psTimeSelect("set-ck-end-h", 24, eh, "结束小时")}<span class="tsep">:</span>${psTimeSelect("set-ck-end-m", 59, em, "结束分钟")}
           </div>
         </div>
-        <div class="ck-field"><div class="form-label">失败重试</div><div class="ck-unit"><input type="number" id="set-ck-retries" min="0" max="10" step="1" value="${esc(ck.max_retries ?? 3)}"><span>次</span></div></div>
-        <div class="ck-field"><div class="form-label">重试间隔</div><div class="ck-unit"><input type="number" id="set-ck-interval" min="1" max="240" step="1" value="${esc(ck.retry_interval ?? 15)}"><span>分钟</span></div></div>
+        <div class="ck-field"><div class="form-label">失败重试（0 不限）</div><div class="ck-unit"><input type="number" id="set-ck-retries" min="0" max="10" step="1" value="${esc(ck.max_retries ?? 0)}"><span>次</span></div></div>
+        <div class="ck-field"><div class="form-label">起始重试间隔</div><div class="ck-unit"><input type="number" id="set-ck-interval" min="1" max="60" step="1" value="${esc(ck.retry_interval ?? 5)}"><span>分钟</span></div></div>
         <button class="btn primary set-ck-save" type="button" data-set-act="ck-save" ${busyCk ? "disabled" : ""}>${busyCk ? "保存中…" : "保存设置"}</button>
         <span class="login-err set-ck-err-row" id="set-ck-err" hidden></span>
+      </div>
+      <div class="set-sync-foot">
+        <span class="set-sync-meta">旧版 Cockpit 的签到配置与日志会在启动时自动迁移，也可手动执行。</span>
+        <button class="btn small" type="button" data-set-act="ck-migrate">迁移旧签到</button>
       </div>
     </div>`;
   })();
@@ -4288,7 +4858,61 @@ function renderSettings() {
     </div>
   </div>`;
 
-  el.innerHTML = `<div class="set-grid">${checkinCard}${refreshCard}${syncCard}${uiCard}${updateCardHtml()}</div>`;
+  const keeperCard = (() => {
+    if (SETTINGS.errTk && !SETTINGS.tk) return errorCard("Token 后台保活", SETTINGS.errTk);
+    if (!SETTINGS.tk) return loadingCard("Token 后台保活", SET_ICONS.refresh);
+    const tk = SETTINGS.tk;
+    const st = tk.status || {};
+    const busyTk = SETTINGS.busy === "tk-run";
+    const last = st.last_cycle ? new Date(st.last_cycle * 1000).toLocaleString() : "";
+    return `<div class="set-card">
+      <div class="set-card-head">
+        <div class="set-card-title"><span class="set-card-ico tone-green">${SET_ICONS.refresh}</span><div><b>Token 后台保活</b><p>对齐 Cockpit 的 OAuth token keeper，定时为 WorkBuddy 系列账号提前续期，避免令牌失效。</p></div></div>
+        <span class="ps-badge ${tk.enabled ? "ok" : ""}">${tk.enabled ? "已开启" : "已关闭"}</span>
+      </div>
+      <div class="set-row set-row-plain">
+        <div class="set-row-txt"><b>启用后台保活</b><p>每 ${Math.max(1, Math.round((tk.tick_seconds || 60) / 60))} 分钟检查一轮；启动延迟 ${Math.round((tk.startup_delay_seconds || 300) / 60)} 分钟。</p></div>
+        <label class="switch" title="启用 Token 后台保活"><input type="checkbox" id="set-tk-enabled" ${tk.enabled ? "checked" : ""}><span></span></label>
+      </div>
+      <div class="set-sync-foot">
+        <span class="set-sync-meta">${st.last_cycle ? `上次检查 ${esc(last)} · 续期 ${st.refreshed ?? 0} · 失败 ${st.failed ?? 0}` : "尚未执行"}</span>
+        <button class="btn small" type="button" data-set-act="tk-run" ${busyTk ? "disabled" : ""}>${busyTk ? "执行中…" : "立即检查"}</button>
+      </div>
+    </div>`;
+  })();
+
+  const quotaAlertCard = (() => {
+    if (SETTINGS.errQa && !SETTINGS.qa) return errorCard("配额预警", SETTINGS.errQa);
+    if (!SETTINGS.qa) return loadingCard("配额预警", SET_ICONS.checkin);
+    const cfg = SETTINGS.qa.config || { enabled: false, threshold: 20 };
+    const alerts = SETTINGS.qa.alerts || [];
+    const list = alerts.slice(-8).reverse();
+    return `<div class="set-card">
+      <div class="set-card-head">
+        <div class="set-card-title"><span class="set-card-ico tone-amber">${SET_ICONS.checkin}</span><div><b>配额预警</b><p>额度低于阈值时记录提醒（同一账号 10 分钟内不重复）。</p></div></div>
+        <span class="ps-badge ${cfg.enabled ? "ok" : ""}">${cfg.enabled ? "已开启" : "已关闭"}</span>
+      </div>
+      <div class="set-row set-row-plain">
+        <div class="set-row-txt"><b>启用配额预警</b><p>自动刷新额度后检查；也可点「立即检查」。</p></div>
+        <label class="switch" title="启用配额预警"><input type="checkbox" id="set-qa-enabled" ${cfg.enabled ? "checked" : ""}><span></span></label>
+      </div>
+      <div class="set-row set-row-plain">
+        <div class="set-row-txt"><b>剩余比例阈值</b><p>剩余额度低于该百分比时提醒（0–100）。</p></div>
+        <div class="ck-unit"><input type="number" id="set-qa-threshold" min="0" max="100" step="1" value="${esc(cfg.threshold ?? 20)}"><span>%</span></div>
+      </div>
+      <div class="set-sync-foot">
+        <span class="set-sync-meta">${alerts.length ? `最近 ${alerts.length} 条提醒` : "暂无触发记录"}</span>
+        <div class="row-gap">
+          <button class="btn small" type="button" data-set-act="qa-run">立即检查</button>
+          <button class="btn small" type="button" data-set-act="qa-clear">清空提醒</button>
+          <button class="btn primary small" type="button" data-set-act="qa-save">保存</button>
+        </div>
+      </div>
+      ${list.length ? `<div class="qa-list">${list.map((a) => `<div class="qa-row"><span>${esc(a.name || a.account_id || "")} · ${esc(a.message || "")}</span><span>${a.percent != null ? a.percent + "%" : ""}</span></div>`).join("")}</div>` : ""}
+    </div>`;
+  })();
+
+  el.innerHTML = `<div class="set-grid">${checkinCard}${refreshCard}${syncCard}${keeperCard}${quotaAlertCard}${uiCard}${updateCardHtml()}</div>`;
 }
 
 /* ---------------- 会话管理 ---------------- */
@@ -4368,6 +4992,9 @@ function sessionRowHtml(it) {
   if (isCloud) subBits.push("云端会话");
   if (it.is_playground) subBits.push("体验会话");
   if (!it.has_file && !it.blank) subBits.push("旧版记录");
+  const locs = (it.locations || []).filter((l) => l && l.instanceName);
+  if (locs.length > 1) subBits.push(`来源 ${locs.map((l) => esc(l.instanceName)).join(" / ")}`);
+  if ((it.warnings || []).length) subBits.push(`<span class="sess-warn-tag">${esc(it.warnings[0])}</span>`);
   return `<div class="sess-row ${it.blank ? "blank" : ""}" data-plat="${esc(it.platform)}" data-sid="${esc(it.id)}">
     <button class="sess-title-btn" type="button" data-act="sess-detail" data-plat="${esc(it.platform)}" data-id="${esc(it.id)}" title="${esc(it.title)}">
       <span class="sess-title-line"><span class="sess-title ${it.untitled ? "untitled" : ""}">${esc(it.title)}</span>${it.blank ? `<span class="sess-blank-tag">空白会话</span>` : ""}</span>
@@ -4562,6 +5189,10 @@ function openSessionDetail(plat, id) {
     it.context_used != null ? kv("上下文用量", `${fmtNum(it.context_used)} / ${fmtNum(it.context_size)}`) : "",
     it.credit_used != null ? kv("已用积分", fmtC(it.credit_used)) : "",
     kv("会话类型", it.blank ? "空白会话（无聊天内容，可一键清理）" : (it.is_playground ? "体验会话" : "普通会话")),
+    ((it.locations || []).length > 1 || (it.locations || []).some((l) => l.instanceName))
+      ? kv("来源实例", (it.locations || []).map((l) => esc(l.instanceName || l.instanceId || "—")).join(" · "))
+      : "",
+    (it.warnings || []).length ? kv("警告", (it.warnings || []).map((w) => esc(w)).join("<br>")) : "",
   ].filter(Boolean).join("");
   $("#sdet-body").innerHTML = rows;
   const fileBtn = $("#sdet-file");
@@ -5004,6 +5635,11 @@ function openLogin(pid) {
   if ($("#add-m-login")) $("#add-m-login").hidden = !supportsLogin;
   if ($("#add-m-local")) $("#add-m-local").hidden = !supportsLocal;
   if ($("#add-m-cockpit")) $("#add-m-cockpit").hidden = !supportsCockpit;
+  const supportsToken = OAUTH_PLATFORMS.includes(addPid);
+  if ($("#add-m-token")) $("#add-m-token").hidden = !supportsToken;
+  if ($("#add-token-panel")) $("#add-token-panel").hidden = true;
+  if ($("#add-token-input")) $("#add-token-input").value = "";
+  if ($("#add-token-err")) $("#add-token-err").hidden = true;
   if ($("#add-cockpit-import")) $("#add-cockpit-import").disabled = false;
   if (!supportsLogin) {
     $("#login-desc").textContent = "使用 Cockpit 导入或 JSON 导入添加账号。";
@@ -5337,6 +5973,34 @@ async function startOAuth(reauth) {
   }
 }
 
+async function submitAddToken() {
+  const pid = ADD_MODAL?.pid || "";
+  const input = $("#add-token-input");
+  const err = $("#add-token-err");
+  const token = (input?.value || "").trim();
+  if (!OAUTH_PLATFORMS.includes(pid)) { toast("该平台暂不支持粘贴 access token", 2800); return; }
+  if (!token) {
+    if (err) { err.textContent = "请输入 access token"; err.hidden = false; }
+    return;
+  }
+  const btn = $("#add-token-submit");
+  if (btn) btn.disabled = true;
+  if (err) err.hidden = true;
+  try {
+    const r = await api("/api/accounts/token", { platform: pid, access_token: token });
+    if (!r.ok) throw new Error(r.error || "添加失败");
+    toast(`已添加账号${r.name ? "：" + r.name : ""}`);
+    $("#add-methods").hidden = true;
+    $("#login-done").hidden = false;
+    await loadAll().catch(() => {});
+    if (VIEW === "accounts") renderAccounts();
+    scheduleCloseLogin(900);
+  } catch (e) {
+    if (err) { err.textContent = e.message || "添加失败"; err.hidden = false; }
+  }
+  if (btn) btn.disabled = false;
+}
+
 async function startLogin() {
   const btn = $("#btn-start-login");
   if (btn && btn.disabled) return;
@@ -5534,6 +6198,13 @@ document.addEventListener("click", async (e) => {
   const logsTabBtn = e.target.closest("[data-logs-tab]");
   if (logsTabBtn) { switchLogsTab(logsTabBtn.dataset.logsTab); return; }
   if (e.target.id === "logs-refresh") { refreshLogsCurrent(); return; }
+  if (e.target.id === "logs-clear") {
+    if (!confirm("确定清空所有签到日志？此操作不可恢复。")) return;
+    api("/api/checkin/logs/clear", {})
+      .then((r) => { toast(`已清空 ${r.deleted ?? 0} 条签到日志`); loadLogsCheckin(true); })
+      .catch((err) => toast("清空失败：" + (err.message || "未知错误"), 3200));
+    return;
+  }
   if (e.target.id === "logs-copy") { copyLogsCurrent(); return; }
   if (e.target.id === "logs-more") { loadLogsCheckin(false); return; }
   const logsChip = e.target.closest("[data-logs-status]");
@@ -5612,6 +6283,11 @@ document.addEventListener("click", async (e) => {
   if (e.target.id === "rename-close" || e.target.id === "rename-cancel" || e.target.id === "modal-rename") { closeRenameModal(); return; }
   if (e.target.id === "rename-save") { saveRename(); return; }
   if (e.target.id === "credits-close" || e.target.id === "modal-credits") { closeCreditModal(); return; }
+  if (e.target.id === "probe-close" || e.target.id === "probe-done" || e.target.id === "modal-probe") { closeProbeModal(); return; }
+  if (e.target.id === "probe-refresh") { probeLoadModels(); return; }
+  if (e.target.id === "probe-keep") { if (PROBE_STATE) PROBE_STATE.keepConversation = e.target.checked; return; }
+  const probeBtn = e.target.closest("[data-probe-model]");
+  if (probeBtn) { probeRunModel(probeBtn.dataset.probeModel); return; }
   if (e.target.id === "cm-refresh") {
     const rb = e.target;
     rb.disabled = true; rb.classList.add("is-loading");
@@ -5637,6 +6313,8 @@ document.addEventListener("click", async (e) => {
   if (e.target.id === "export-close" || e.target.id === "modal-export") { closeExport(); return; }
   if (e.target.id === "export-copy") { copyExport(); return; }
   if (e.target.id === "export-save") { saveExport(); return; }
+  if (e.target.id === "batch-close" || e.target.id === "batch-cancel" || e.target.id === "modal-batch") { closeBatchModal(); return; }
+  if (e.target.id === "batch-confirm") { confirmBatchRemove(); return; }
   if (e.target.id === "platforms-close" || e.target.id === "pf-save") { if (e.target.id === "pf-save") savePlatformConfig(); else closePlatformConfig(); return; }
   if (e.target.id === "modal-platforms") { closePlatformConfig(); return; }
   if (e.target.id === "pf-reset") {
@@ -5695,6 +6373,17 @@ document.addEventListener("click", async (e) => {
     openJsonImportModal(p);
     return;
   }
+  if (e.target.id === "add-token-open") {
+    const panel = $("#add-token-panel");
+    if (panel) panel.hidden = false;
+    if ($("#add-token-input")) $("#add-token-input").focus();
+    return;
+  }
+  if (e.target.id === "add-token-cancel") {
+    const panel = $("#add-token-panel"); if (panel) panel.hidden = true;
+    return;
+  }
+  if (e.target.id === "add-token-submit") { submitAddToken(); return; }
   if (e.target.id === "btn-copy-code") {
     const code = LOGIN.userCode || "";
     if (!code) return;
@@ -5864,14 +6553,29 @@ document.addEventListener("click", async (e) => {
       return;
     }
     if (act === "rename-account") {
-      openRenameModal({ pf: actBtn.dataset.pf, acc: actBtn.dataset.acc, kind: actBtn.dataset.kind, name: actBtn.dataset.name, alias: actBtn.dataset.alias || "", tag: actBtn.dataset.tag || "" });
+      openRenameModal({ pf: actBtn.dataset.pf, acc: actBtn.dataset.acc, kind: actBtn.dataset.kind, name: actBtn.dataset.name, alias: actBtn.dataset.alias || "", tag: actBtn.dataset.tag || "", tagsText: actBtn.dataset.tags || "" });
       return;
     }
     if (act === "pf-export") { openExportModal(actBtn.dataset.pf); return; }
+    if (act === "pf-batch-remove") { openBatchRemoveModal(actBtn.dataset.pf); return; }
     if (act === "reauth") { openReauth(actBtn.dataset.pf, actBtn.dataset.acc, actBtn.dataset.name || ""); return; }
     if (act === "relogin") { openLogin(actBtn.dataset.pf || undefined); return; }
     if (act === "run-task") { switchView("tasks"); return; }
     if (act === "credit-detail") { openCreditModal(id); return; }
+    if (act === "cm-recent" || act === "cm-enterprise") {
+      cmLoadUsage(actBtn.dataset.pf, actBtn.dataset.acc, act === "cm-recent" ? "recent" : "enterprise");
+      return;
+    }
+    if (act === "cm-pkgs-valid" || act === "cm-pkgs-expired") {
+      cmLoadPackages(actBtn.dataset.pf, actBtn.dataset.acc, act === "cm-pkgs-expired", 1);
+      return;
+    }
+    if (act === "cm-pkgs-more") {
+      const st = CM_USAGE && CM_USAGE.kind === "packages" ? CM_USAGE : null;
+      if (st && st.hasMore) cmLoadPackages(actBtn.dataset.pf, actBtn.dataset.acc, !!st.expired, (st.page || 1) + 1);
+      return;
+    }
+    if (act === "cm-probe") { openProbeModal(actBtn.dataset.pf, actBtn.dataset.acc); return; }
     if (act === "ro-detail") { openRoModal(actBtn.dataset.pf, actBtn.dataset.acc); return; }
     if (act === "copy-name") { copyPlainText(actBtn.dataset.copy); return; }
     if (act === "credits") {
@@ -5931,6 +6635,8 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "Escape") {
     if (LOGS_MODAL) { closeLogsModal(); return; }
+    if (PROBE_STATE) { closeProbeModal(); return; }
+    if (BATCH_MODAL) { closeBatchModal(); return; }
     if (!$("#acc-title-menu")?.hidden) { closeAccTitleMenu(); return; }
     if (PS_MODAL) { closePlatformSettings(); return; }
     if (RENAME_MODAL) { closeRenameModal(); return; }
@@ -5995,6 +6701,37 @@ document.addEventListener("change", async (e) => {
   }
   if (e.target.id === "sch-enabled") { const t = $("#sch-enabled-txt"); if (t) t.textContent = e.target.checked ? "已开启" : "已关闭"; return; }
   if (e.target.id === "export-mask") { renderExportPre(); return; }
+  if (e.target.id === "export-all") {
+    if (!EXPORT_STATE) return;
+    const on = e.target.checked;
+    EXPORT_STATE.selected = new Set(on ? EXPORT_STATE.accounts.map((a) => String(a.id)) : []);
+    renderExportPicker();
+    loadExportPreview();
+    return;
+  }
+  if (e.target.matches && e.target.matches("input[data-exp-pick]")) {
+    if (!EXPORT_STATE) return;
+    const id = e.target.dataset.expPick;
+    if (e.target.checked) EXPORT_STATE.selected.add(id); else EXPORT_STATE.selected.delete(id);
+    const allEl = $("#export-all");
+    if (allEl) allEl.checked = EXPORT_STATE.accounts.every((a) => EXPORT_STATE.selected.has(String(a.id)));
+    loadExportPreview();
+    return;
+  }
+  if (e.target.id === "batch-all") {
+    if (!BATCH_MODAL) return;
+    const on = e.target.checked;
+    BATCH_MODAL.selected = new Set(on ? BATCH_MODAL.rows.map((r) => r.id) : []);
+    renderBatchList();
+    return;
+  }
+  if (e.target.matches && e.target.matches("input[data-batch-pick]")) {
+    if (!BATCH_MODAL) return;
+    const id = e.target.dataset.batchPick;
+    if (e.target.checked) BATCH_MODAL.selected.add(id); else BATCH_MODAL.selected.delete(id);
+    renderBatchList();
+    return;
+  }
   if (e.target.matches && e.target.matches("input[data-io-pick]")) {
     if (!IMPORT_STATE) return;
     const cid = e.target.dataset.ioPick;
@@ -6126,7 +6863,18 @@ document.addEventListener("input", (e) => {
 });
 document.addEventListener("change", (e) => {
   if (e.target && e.target.id === "set-ck-enabled") { setSaveCheckin(); return; }
+  if (e.target && e.target.id === "set-tk-enabled") { setSaveKeeper(); return; }
+  if (e.target && e.target.id === "set-qa-enabled") { setSaveQuotaAlert(); return; }
   if (e.target && e.target.id === "set-sync-toggle") { setSaveSync(!!e.target.checked); return; }
+  if (e.target.matches && e.target.matches("select[data-inst-bind]")) {
+    if (!PS_MODAL) return;
+    const id = e.target.dataset.id || "";
+    const val = e.target.value || "";
+    api("/api/workbuddy/instances/update", { platform: PS_MODAL.pid, id, bindAccountId: val })
+      .then(() => toast(val ? "已绑定账号" : "已取消绑定"))
+      .catch((err) => toast("绑定失败：" + (err.message || "未知错误"), 3200));
+    return;
+  }
   if (e.target && /^set-rf-(quota|account)-sel$/.test(e.target.id)) {
     const kind = e.target.id.includes("quota") ? "quota" : "account";
     const wrap = $(`#set-rf-${kind}-custom`);

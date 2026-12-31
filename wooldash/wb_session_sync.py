@@ -27,10 +27,14 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from . import proc_utils
 from .backup_retention import backup_base_dir as _backup_base_dir
 
 SYNC_META_KEY = "workbuddy_session_sync"
@@ -43,7 +47,9 @@ SYNC_PLATFORM_LABELS = {
 }
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SYNC_LOCK = threading.RLock()
+_SWITCH_TLS = threading.local()
 _SYNC_WATCHER_STARTED = False
+_ACTIVE_JOURNALS: set[str] = set()
 _LEGACY_VSCDB_NAME = "codebuddy-sessions.vscdb"
 _AUX_KINDS = ("check-point", "file-tree", "plan-task", "genie-cache", "connectors")
 _ACTIVE_DELETED_SQL = "(deleted_at IS NULL OR deleted_at = -1)"
@@ -114,8 +120,137 @@ def _reject_symlink(path: str) -> None:
         pass
 
 
+_ROLLBACK_TABLE_FIELDS: dict[str, dict[str, list[str]]] = {
+    "workbuddy_db": {
+        "sessions": ["user_id", "space_id"],
+        "spaces": ["user_id"],
+    },
+    "legacy_db": {
+        "ItemTable": ["value"],
+    },
+    "codebuddy_catalog": {
+        "conversations": ["user_id", "revision"],
+        "conversation_runtime_sources": ["user_id"],
+        "catalog_applied_events": ["user_id"],
+        "catalog_metadata": ["head_revision"],
+    },
+}
+
+
+class _NoopBackup:
+    """计算 post-image 时使用：不做任何备份 / 记账。"""
+
+    def track_sqlite(self, *args, **kwargs):
+        return ""
+
+
+def _project_post_image(snapshot: str, meta: dict) -> str:
+    """在原始快照的临时副本上重放同一迁移，得到预期 post-image（对齐 Cockpit rollback）。"""
+    mode = str(meta.get("mode") or "")
+    if mode not in _ROLLBACK_TABLE_FIELDS:
+        return ""
+    tmpdir = tempfile.mkdtemp(prefix=".projected-", dir=os.path.dirname(snapshot))
+    expected = os.path.join(tmpdir, "expected.db")
+    try:
+        shutil.copy2(snapshot, expected)
+        source_uids = [str(u) for u in (meta.get("source_uids") or []) if str(u)]
+        target = str(meta.get("target_uid") or "")
+        selected_by_uid = None
+        raw_sel = meta.get("selected_by_uid")
+        if isinstance(raw_sel, dict):
+            selected_by_uid = {str(k): set(str(v) for v in (vals or []))
+                               for k, vals in raw_sel.items()}
+        noop = _NoopBackup()
+        if mode == "workbuddy_db":
+            _remap_workbuddy_db(expected, source_uids, target, noop)
+        elif mode == "legacy_db":
+            _remap_legacy_db(expected, source_uids, target, noop,
+                             selected_by_uid=selected_by_uid)
+        else:
+            _remap_codebuddy_catalog(expected, source_uids, target, noop,
+                                     selected_by_uid=selected_by_uid)
+        return expected
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return ""
+
+
+def _restore_projected_rows(live_path: str, original_path: str, projected_path: str,
+                            table: str, changed_fields: list[str]) -> int | None:
+    """只把仍等于 post-image 的行恢复为原始值；并发改动（已不同于 post-image）保持不动。
+
+    返回冲突（保留）的行数；表结构发生变化 / 无法确定主键时返回 None，由调用方按冲突
+    跳过该表（对齐 Cockpit workbuddy_session_rollback.rs），不退回整库恢复。
+    """
+    def _quote(name: str) -> str:
+        return '"' + str(name).replace('"', '""') + '"'
+
+    con = sqlite3.connect(live_path, timeout=8)
+    try:
+        con.execute("ATTACH DATABASE ? AS original", (original_path,))
+        con.execute("ATTACH DATABASE ? AS projected", (projected_path,))
+        info_o = con.execute(f"PRAGMA original.table_info({_quote(table)})").fetchall()
+        if not info_o:
+            return 0
+        info_live = con.execute(f"PRAGMA main.table_info({_quote(table)})").fetchall()
+        cols = [r[1] for r in info_o]
+        if cols != [r[1] for r in info_live]:
+            return None
+        pk_cols = [r[1] for r in sorted(info_o, key=lambda r: r[5]) if r[5] > 0]
+        if not pk_cols:
+            return None
+        fields = [f for f in changed_fields if f in cols]
+        if not fields:
+            return 0
+
+        def _rows(schema: str) -> dict[tuple, dict]:
+            cur = con.execute(f"SELECT * FROM {schema}.{_quote(table)}")
+            names = [d[0] for d in cur.description]
+            out: dict[tuple, dict] = {}
+            for row in cur.fetchall():
+                item = dict(zip(names, row))
+                out[tuple(item.get(c) for c in pk_cols)] = item
+            return out
+
+        original = _rows("original")
+        projected = _rows("projected")
+        live = _rows("main")
+        updates: list[tuple[tuple, dict]] = []
+        conflicts = 0
+        for key, orig in original.items():
+            proj = projected.get(key)
+            if proj is None:
+                continue
+            if all(orig.get(f) == proj.get(f) for f in fields):
+                continue
+            cur = live.get(key)
+            if cur is None or (cur != orig and cur != proj):
+                conflicts += 1
+                continue
+            if cur == proj:
+                updates.append((key, orig))
+        if updates:
+            con.execute("BEGIN IMMEDIATE")
+            sets = ", ".join(f"{_quote(f)} = ?" for f in fields)
+            where = " AND ".join(f"{_quote(c)} = ?" for c in pk_cols)
+            for key, orig in updates:
+                con.execute(
+                    f"UPDATE main.{_quote(table)} SET {sets} WHERE {where}",
+                    [orig.get(f) for f in fields] + list(key),
+                )
+            con.execute("COMMIT")
+        return conflicts
+    finally:
+        con.close()
+
+
 class _TransferBackup:
-    """按需创建备份目录；未发生任何写操作时不留空目录。"""
+    """按需创建备份目录与事务日志；未发生任何写操作时不留空目录。
+
+    每次写文件 / 目录 / SQLite 前先记录原始状态与备份；同步中途失败时可按逆序
+    完整回滚已改写内容（对齐 Cockpit 的会话迁移 journal / rollback 语义），
+    正常完成则提交并移除日志。
+    """
 
     def __init__(self, reason: str = "sync", namespace: str = "wb"):
         safe_reason = re.sub(r"[^0-9A-Za-z_-]+", "-", str(reason or "sync")).strip("-") or "sync"
@@ -123,32 +258,150 @@ class _TransferBackup:
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.root = os.path.join(_backup_base_dir(), f"{safe_ns}-sync-{safe_reason}-{ts}-{time.time_ns() % 1000000:06d}")
         self._created = False
+        self._steps: list[dict] = []
+        self._seen: set[str] = set()
+        self._journal_path = os.path.join(self.root, "journal.json")
+        self._finished = False
+        self.rollback_errors: list[str] = []
 
     def ensure(self) -> str:
         if not self._created:
             os.makedirs(self.root, exist_ok=True)
+            try:
+                os.chmod(self.root, 0o700)
+            except OSError:
+                pass
             self._created = True
         return self.root
 
     def target(self, *parts: str) -> str:
-        self._created = True
+        self.ensure()
         p = os.path.join(self.root, *[str(x) for x in parts if str(x)])
         os.makedirs(os.path.dirname(p), exist_ok=True)
         return p
 
+    def _save_journal(self, state: str = "pending") -> None:
+        self.ensure()
+        payload = {
+            "version": 1,
+            "state": state,
+            "pid": os.getpid(),
+            "pid_start": proc_utils.self_start_token(),
+            "created_at": int(time.time()),
+            "steps": self._steps,
+        }
+        tmp = f"{self._journal_path}.tmp-{os.getpid()}-{time.time_ns()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, self._journal_path)
+        if state == "pending":
+            _ACTIVE_JOURNALS.add(self._journal_path)
+        else:
+            _ACTIVE_JOURNALS.discard(self._journal_path)
+
+    def _auto_backup_path(self, kind: str, path: str) -> str:
+        idx = len(self._steps)
+        base = os.path.basename(path.rstrip("/\\")) or "item"
+        return self.target("originals", f"{idx:04d}-{kind}-{base}")
+
+    def _record(self, kind: str, path: str, existed: bool, backup_dst: str = "",
+                rollback: dict | None = None) -> None:
+        abs_path = os.path.abspath(path)
+        if abs_path in self._seen:
+            return
+        self._seen.add(abs_path)
+        rel = ""
+        if backup_dst:
+            try:
+                rel = os.path.relpath(backup_dst, self.root)
+            except ValueError:
+                rel = backup_dst
+        step = {
+            "kind": kind,
+            "path": abs_path,
+            "existed": bool(existed),
+            "backup": rel,
+        }
+        if isinstance(rollback, dict) and rollback.get("mode"):
+            step["rollback"] = rollback
+        self._steps.append(step)
+        if not self._finished:
+            self._save_journal("pending")
+
+    def track_file(self, path: str, backup_dst: str = "") -> None:
+        abs_path = os.path.abspath(path)
+        if abs_path in self._seen:
+            return
+        existed = os.path.isfile(abs_path)
+        if existed:
+            dst = backup_dst or self._auto_backup_path("file", abs_path)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if not os.path.exists(dst):
+                shutil.copy2(abs_path, dst)
+        else:
+            dst = ""
+        self._record("file", abs_path, existed, dst)
+
+    def track_dir(self, path: str, backup_dst: str = "") -> None:
+        abs_path = os.path.abspath(path)
+        if abs_path in self._seen:
+            return
+        existed = os.path.isdir(abs_path) and not os.path.islink(abs_path)
+        if existed:
+            dst = backup_dst or self._auto_backup_path("dir", abs_path)
+            if os.path.exists(dst):
+                shutil.rmtree(dst, ignore_errors=True)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            _copy_dir_recursive(abs_path, dst)
+        else:
+            dst = ""
+        self._record("dir", abs_path, existed, dst)
+
     def backup_file(self, src: str, *parts: str) -> str:
         dst = self.target(*parts)
-        if not os.path.exists(dst) and os.path.isfile(src):
-            shutil.copy2(src, dst)
+        self.track_file(src, backup_dst=dst)
         return dst
 
     def backup_dir(self, src: str, *parts: str) -> str:
         dst = self.target(*parts)
-        if not os.path.exists(dst) and os.path.isdir(src):
-            _copy_dir_recursive(src, dst)
+        self.track_dir(src, backup_dst=dst)
         return dst
 
-    def backup_sqlite(self, con: sqlite3.Connection, *parts: str) -> str:
+    def track_sqlite(self, path: str, con: sqlite3.Connection, *parts: str,
+                     rollback: dict | None = None) -> str:
+        abs_path = os.path.abspath(path)
+        if abs_path in self._seen:
+            return ""
+        existed = os.path.isfile(abs_path)
+        dst = ""
+        if existed:
+            dst = self.target(*parts) if parts else self._auto_backup_path("sqlite", abs_path)
+            if not os.path.exists(dst):
+                out = sqlite3.connect(dst, timeout=8)
+                try:
+                    con.backup(out)
+                    try:
+                        out.execute("PRAGMA journal_mode = DELETE")
+                    except sqlite3.Error:
+                        pass
+                    status = out.execute("PRAGMA quick_check(1)").fetchone()
+                    if not status or status[0] != "ok":
+                        raise RuntimeError(
+                            f"WorkBuddy 会话数据库备份完整性校验失败: {status[0] if status else 'unknown'}"
+                        )
+                finally:
+                    out.close()
+        self._record("sqlite", abs_path, existed, dst, rollback=rollback)
+        return dst
+
+    def backup_sqlite(self, con: sqlite3.Connection, *parts: str, path: str = "") -> str:
+        if path:
+            return self.track_sqlite(path, con, *parts)
         dst = self.target(*parts)
         if os.path.exists(dst):
             return dst
@@ -166,8 +419,184 @@ class _TransferBackup:
             out.close()
         return dst
 
+    def _remove_path(self, path: str) -> None:
+        if not os.path.lexists(path):
+            return
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+
+    def _restore_step(self, step: dict) -> None:
+        path = str(step.get("path") or "")
+        if not path:
+            return
+        kind = str(step.get("kind") or "file")
+        existed = bool(step.get("existed"))
+        backup_rel = str(step.get("backup") or "")
+        backup_path = os.path.join(self.root, backup_rel) if backup_rel else ""
+        if kind == "sqlite":
+            if existed:
+                if not backup_path or not os.path.isfile(backup_path):
+                    raise RuntimeError(f"缺少数据库备份快照：{path}")
+                if not os.path.exists(path):
+                    # 客户端在同步窗口内删除了数据库：视为独立编辑，不回滚重建（对齐 Cockpit）。
+                    return
+                rollback_meta = step.get("rollback")
+                if isinstance(rollback_meta, dict) and rollback_meta.get("mode"):
+                    spec = _ROLLBACK_TABLE_FIELDS.get(str(rollback_meta.get("mode")) or "", {})
+                    expected = _project_post_image(backup_path, rollback_meta) if spec else ""
+                    if expected:
+                        try:
+                            for table, fields in spec.items():
+                                # 表结构被客户端升级替换时跳过该表（保留冲突），绝不退回整库恢复。
+                                _restore_projected_rows(path, backup_path, expected, table, fields)
+                        finally:
+                            shutil.rmtree(os.path.dirname(expected), ignore_errors=True)
+                        return
+                # 仅当无法构建 post-image（备份不可读 / 未知回滚模式）时才退回整库快照恢复。
+                src = sqlite3.connect(backup_path, timeout=8)
+                dst = sqlite3.connect(path, timeout=8)
+                try:
+                    src.backup(dst)
+                    try:
+                        dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.Error:
+                        pass
+                    dst.commit()
+                finally:
+                    dst.close()
+                    src.close()
+            else:
+                for suffix in ("", "-wal", "-shm"):
+                    self._remove_path(path + suffix)
+            return
+        if kind == "dir":
+            if existed:
+                if not backup_path or not os.path.isdir(backup_path):
+                    raise RuntimeError(f"缺少目录备份：{path}")
+                self._remove_path(path)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                _copy_dir_recursive(backup_path, path)
+            else:
+                self._remove_path(path)
+            return
+        if existed:
+            if not backup_path or not os.path.isfile(backup_path):
+                raise RuntimeError(f"缺少文件备份：{path}")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            shutil.copy2(backup_path, path)
+        else:
+            self._remove_path(path)
+
+    def rollback(self) -> bool:
+        errors: list[str] = []
+        for step in reversed(self._steps):
+            try:
+                self._restore_step(step)
+            except Exception as exc:
+                errors.append(f"{step.get('path')}: {exc}")
+        self.rollback_errors = errors
+        self._finished = True
+        if self._created:
+            try:
+                # 回滚失败时保留 pending 状态，下次进程启动或同步时继续重试恢复。
+                self._save_journal("rolled_back" if not errors else "pending")
+            except Exception:
+                pass
+        if errors:
+            _ACTIVE_JOURNALS.discard(self._journal_path)
+            try:
+                print(f"[session-sync] 回滚未完成，已保留事务日志待重试：{self._journal_path}；"
+                      + "；".join(errors[:3]), file=sys.stderr, flush=True)
+            except Exception:
+                pass
+        return not errors
+
+    def commit(self) -> None:
+        self._finished = True
+        _ACTIVE_JOURNALS.discard(self._journal_path)
+        try:
+            if os.path.exists(self._journal_path):
+                os.remove(self._journal_path)
+        except OSError:
+            pass
+        # 清掉仅用于回滚的内部原始拷贝时保留用户要求的业务备份内容；
+        # 为避免备份目录过大，删除 originals/ 下已由正常备份路径覆盖的重复项。
+        try:
+            originals = os.path.join(self.root, "originals")
+            if os.path.isdir(originals):
+                shutil.rmtree(originals, ignore_errors=True)
+        except Exception:
+            pass
+
     def path(self) -> str:
         return self.root if self._created else ""
+
+
+def begin_switch_journal(platform: str, files: list[str],
+                         reason: str = "account_switch") -> _TransferBackup:
+    """为整次切号建立持久 journal：登录文件、标记与后续会话迁移共用一份。"""
+    backup = _TransferBackup(reason, namespace=f"switch-{_safe_component(platform)}")
+    for path in files:
+        if path:
+            backup.track_file(path)
+    backup._save_journal("pending")
+    return backup
+
+
+def _active_backup() -> _TransferBackup | None:
+    value = getattr(_SWITCH_TLS, "backup", None)
+    return value if isinstance(value, _TransferBackup) else None
+
+
+@contextmanager
+def activate_backup(backup: _TransferBackup):
+    previous = getattr(_SWITCH_TLS, "backup", None)
+    _SWITCH_TLS.backup = backup
+    try:
+        yield backup
+    finally:
+        _SWITCH_TLS.backup = previous
+
+
+def _recover_pending_journals() -> None:
+    """恢复上次进程异常退出遗留的会话同步事务（对齐 Cockpit journal 恢复）。"""
+    base = _backup_base_dir()
+    if not os.path.isdir(base):
+        return
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for name in names:
+        if "-sync-" not in name:
+            continue
+        jp = os.path.join(base, name, "journal.json")
+        if not os.path.isfile(jp):
+            continue
+        if jp in _ACTIVE_JOURNALS:
+            continue
+        try:
+            with open(jp, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("state") != "pending":
+            continue
+        pid = data.get("pid")
+        if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+            if proc_utils.same_process(pid, str(data.get("pid_start") or "")):
+                continue
+        helper = _TransferBackup.__new__(_TransferBackup)
+        helper.root = os.path.join(base, name)
+        helper._created = True
+        helper._steps = data.get("steps") if isinstance(data.get("steps"), list) else []
+        helper._seen = set()
+        helper._journal_path = jp
+        helper._finished = False
+        helper.rollback_errors = []
+        helper.rollback()
 
 
 # ---------------- 文件级会话正文同步（对齐 codebuddy_session_transfer.rs） ----------------
@@ -341,11 +770,15 @@ def _update_workspace_recent(recent: dict, cid: str, conv: dict) -> bool:
     return recent.pop(cid, None) is not None
 
 
-def _copy_auxiliary_workspace_roots(src_acct: str, dst_acct: str, ws_name: str) -> None:
+def _copy_auxiliary_workspace_roots(src_acct: str, dst_acct: str, ws_name: str,
+                                    backup: _TransferBackup | None = None) -> None:
     for kind in _AUX_KINDS:
         src = os.path.join(src_acct, kind, ws_name)
         if os.path.isdir(src) and not os.path.islink(src):
-            _copy_dir_atomic(src, os.path.join(dst_acct, kind, ws_name))
+            dst = os.path.join(dst_acct, kind, ws_name)
+            if backup is not None:
+                backup.track_dir(dst)
+            _copy_dir_atomic(src, dst)
 
 
 def _copy_auxiliary_conversation(src_acct: str, dst_acct: str, ws_name: str, cid: str,
@@ -359,6 +792,7 @@ def _copy_auxiliary_conversation(src_acct: str, dst_acct: str, ws_name: str, cid
             backup.backup_dir(dst, *backup_prefix, "auxiliary", kind, cid)
             _replace_dir_atomic(src, dst)
         elif not os.path.exists(dst):
+            backup.track_dir(dst)
             _copy_dir_atomic(src, dst)
 
 
@@ -379,9 +813,10 @@ def _merge_workspace_history(src_ws: str, dst_ws: str, src_acct: str, dst_acct: 
     backup_prefix = ("history", label, ide_name, ws_name)
 
     def _copy_aux_ws() -> None:
-        _copy_auxiliary_workspace_roots(src_acct, dst_acct, ws_name)
+        _copy_auxiliary_workspace_roots(src_acct, dst_acct, ws_name, backup)
 
     if not os.path.exists(dst_ws):
+        backup.track_dir(dst_ws)
         _copy_dir_atomic(src_ws, dst_ws)
         _copy_aux_ws()
         report["added"] += len(src_convs)
@@ -410,6 +845,8 @@ def _merge_workspace_history(src_ws: str, dst_ws: str, src_acct: str, dst_acct: 
             return report
         if os.path.isfile(dst_index_path):
             backup.backup_file(dst_index_path, *backup_prefix, "index.json")
+        else:
+            backup.track_file(dst_index_path)
         dst_index = {k: v for k, v in src_index.items() if k not in ("current", "conversations")}
         dst_index["conversations"] = []
         _write_json_atomic(dst_index_path, dst_index)
@@ -417,7 +854,6 @@ def _merge_workspace_history(src_ws: str, dst_ws: str, src_acct: str, dst_acct: 
     src_recent = _read_workspace_recent(os.path.join(src_ws, "recent.json"))
     dst_recent_path = os.path.join(dst_ws, "recent.json")
     dst_recent = _read_workspace_recent(dst_recent_path)
-    dst_had_recent = os.path.isfile(dst_recent_path)
     if src_recent is not None and dst_recent is None:
         dst_recent = {}
     recent_changed = False
@@ -461,6 +897,7 @@ def _merge_workspace_history(src_ws: str, dst_ws: str, src_acct: str, dst_acct: 
                 backup.backup_dir(dst_conv_dir, *backup_prefix, "orphaned-conversations", cid)
                 _replace_dir_atomic(src_conv_dir, dst_conv_dir)
             else:
+                backup.track_dir(dst_conv_dir)
                 _copy_dir_atomic(src_conv_dir, dst_conv_dir)
             _copy_auxiliary_conversation(src_acct, dst_acct, ws_name, cid, existed, backup, backup_prefix)
             if dst_recent is not None:
@@ -478,6 +915,8 @@ def _merge_workspace_history(src_ws: str, dst_ws: str, src_acct: str, dst_acct: 
                     or _conv_timestamp_ms(src_conv) > _conv_timestamp_ms(merged[target_idx])):
                 if os.path.isdir(dst_conv_dir):
                     backup.backup_dir(dst_conv_dir, *backup_prefix, "conversations", cid)
+                else:
+                    backup.track_dir(dst_conv_dir)
                 _replace_dir_atomic(src_conv_dir, dst_conv_dir)
                 _copy_auxiliary_conversation(src_acct, dst_acct, ws_name, cid, True, backup, backup_prefix)
                 if dst_recent is not None:
@@ -498,10 +937,14 @@ def _merge_workspace_history(src_ws: str, dst_ws: str, src_acct: str, dst_acct: 
     if index_changed:
         if os.path.isfile(dst_index_path):
             backup.backup_file(dst_index_path, *backup_prefix, "index.json")
+        else:
+            backup.track_file(dst_index_path)
         _write_json_atomic(dst_index_path, dst_index)
     if dst_recent is not None and recent_changed:
-        if dst_had_recent:
+        if os.path.isfile(dst_recent_path):
             backup.backup_file(dst_recent_path, *backup_prefix, "recent.json")
+        else:
+            backup.track_file(dst_recent_path)
         _write_json_atomic(dst_recent_path, dst_recent)
     return report
 
@@ -704,7 +1147,10 @@ def _remap_workbuddy_db(db_path: str, source_uids: list[str], target_uid: str,
             return out
 
         data_version = con.execute("PRAGMA data_version").fetchone()[0]
-        backup.backup_sqlite(con, "database", "workbuddy.db")
+        backup.track_sqlite(
+            db_path, con, "database", "workbuddy.db",
+            rollback={"mode": "workbuddy_db", "source_uids": list(source_uids),
+                      "target_uid": target_uid})
         con.execute("BEGIN IMMEDIATE")
         try:
             if con.execute("PRAGMA data_version").fetchone()[0] != data_version:
@@ -797,7 +1243,13 @@ def _remap_legacy_db(db_path: str, source_uids: list[str], target_uid: str,
         if con.execute(f"SELECT EXISTS(SELECT 1 FROM ItemTable WHERE {filt})", cond_args).fetchone()[0] != 1:
             return 0
         data_version = con.execute("PRAGMA data_version").fetchone()[0]
-        backup.backup_sqlite(con, "legacy-database", os.path.basename(db_path))
+        backup.track_sqlite(
+            db_path, con, "legacy-database", os.path.basename(db_path),
+            rollback={"mode": "legacy_db", "source_uids": list(source_uids),
+                      "target_uid": target_uid,
+                      "selected_by_uid": ({str(k): sorted(str(v) for v in vals)
+                                           for k, vals in selected_by_uid.items()}
+                                          if selected_by_uid else None)})
         con.execute("BEGIN IMMEDIATE")
         try:
             if con.execute("PRAGMA data_version").fetchone()[0] != data_version:
@@ -861,7 +1313,13 @@ def _remap_codebuddy_catalog(db_path: str, source_uids: list[str], target_uid: s
             return out
 
         data_version = con.execute("PRAGMA data_version").fetchone()[0]
-        backup.backup_sqlite(con, "codebuddy-catalog", "codebuddy.db")
+        backup.track_sqlite(
+            db_path, con, "codebuddy-catalog", "codebuddy.db",
+            rollback={"mode": "codebuddy_catalog", "source_uids": list(source_uids),
+                      "target_uid": target_uid,
+                      "selected_by_uid": ({str(k): sorted(str(v) for v in vals)
+                                           for k, vals in selected_by_uid.items()}
+                                          if selected_by_uid else None)})
         con.execute("BEGIN IMMEDIATE")
         try:
             if con.execute("PRAGMA data_version").fetchone()[0] != data_version:
@@ -1096,6 +1554,8 @@ def _transfer_local_pins(config_dir: str, db_path: str, source_uids: list[str],
     namespace["pinned"] = pins
     if os.path.isfile(primary):
         backup.backup_file(primary, "pins", "conversations.json")
+    else:
+        backup.track_file(primary)
     _write_json_atomic(primary, namespace)
     return added
 
@@ -1146,8 +1606,11 @@ def _merge_sidebar_snapshot(src_path: str, dst_path: str,
     try:
         _reject_symlink(dst_path)
         prefix = backup_prefix or ("snapshots",)
-        if backup is not None and os.path.isfile(dst_path):
-            backup.backup_file(dst_path, *prefix, "sidebar-list-snapshot.json")
+        if backup is not None:
+            if os.path.isfile(dst_path):
+                backup.backup_file(dst_path, *prefix, "sidebar-list-snapshot.json")
+            else:
+                backup.track_file(dst_path)
         os.makedirs(os.path.dirname(dst_path), exist_ok=True)
         _write_json_atomic(dst_path, out)
         return True
@@ -1174,8 +1637,11 @@ def _merge_uid_snapshot_files(base: str, src_uid: str, dst_uid: str,
     if os.path.isfile(src_route) and (not os.path.isfile(dst_route) or os.path.getmtime(src_route) > os.path.getmtime(dst_route)):
         try:
             _reject_symlink(dst_route)
-            if backup is not None and os.path.isfile(dst_route):
-                backup.backup_file(dst_route, *prefix, "startup-route.json")
+            if backup is not None:
+                if os.path.isfile(dst_route):
+                    backup.backup_file(dst_route, *prefix, "startup-route.json")
+                else:
+                    backup.track_file(dst_route)
             os.makedirs(dst_dir, exist_ok=True)
             shutil.copy2(src_route, dst_route)
             changed = True
@@ -1414,7 +1880,8 @@ def _sync_meta_load() -> dict:
                 default.update(d)
     except Exception:
         pass
-    default["enabled"] = bool(default.get("enabled", True))
+    from . import wb as _wb
+    default["enabled"] = _wb._as_bool(default.get("enabled"), True)
     plats = default.get("platforms") if isinstance(default.get("platforms"), dict) else {}
     if not isinstance(plats.get("workbuddy"), dict):
         plats["workbuddy"] = {
@@ -1632,12 +2099,30 @@ def _empty_sync_result(platform: str, enabled: bool, target: str, meta: dict, re
     }
 
 
+def _explicit_sources(target: str, prev: str, source_uids: list[str] | None) -> list[str]:
+    """对齐 Cockpit：切号会话迁移只合并“上一个来源账号 → 目标账号”。"""
+    raw = source_uids if source_uids is not None else ([prev] if prev else [])
+    out: list[str] = []
+    for uid in raw:
+        valid = _valid_uid(uid)
+        if valid and valid != target and valid not in out:
+            out.append(valid)
+    return out
+
+
 def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled: bool,
                                 meta: dict, prev: str, home: str,
                                 target_enterprise_id: str = "",
-                                source_enterprise_id: str = "") -> dict:
-    config_dir, db_path, _ = _workbuddy_paths(home, platform)
-    sources = _candidate_source_uids(platform, target, prev, home)
+                                source_enterprise_id: str = "",
+                                source_uids: list[str] | None = None,
+                                config_dir: str | None = None) -> dict:
+    runtime_override = bool(config_dir)
+    if runtime_override:
+        config_dir = os.path.abspath(os.path.expanduser(str(config_dir)))
+        db_path = os.path.join(config_dir, "workbuddy.db")
+    else:
+        config_dir, db_path, _ = _workbuddy_paths(home, platform)
+    sources = _explicit_sources(target, prev, source_uids)
     if not sources:
         changed_meta = prev != target
         if changed_meta:
@@ -1645,7 +2130,9 @@ def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled
             _sync_meta_save(meta)
         return _empty_sync_result(platform, enabled, target, meta, reason)
 
-    backup = _TransferBackup(reason, namespace="wb" if platform == "workbuddy" else "wba")
+    shared_backup = _active_backup()
+    backup = shared_backup or _TransferBackup(
+        reason, namespace="wb" if platform == "workbuddy" else "wba")
     history = {"added": 0, "replaced": 0, "workspaces": 0}
     try:
         # WorkBuddy 国内版：先同步正文文件，再改索引；国际版无本地 extension 正文目录
@@ -1660,7 +2147,14 @@ def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled
         db_rep = _remap_workbuddy_db(db_path, sources, target, backup)
 
         legacy_db = ""
-        for cand in _workbuddy_legacy_db_candidates(home, platform, config_dir):
+        if runtime_override:
+            legacy_candidates = [
+                os.path.join(config_dir, "app", _LEGACY_VSCDB_NAME),
+                os.path.join(config_dir, _LEGACY_VSCDB_NAME),
+            ]
+        else:
+            legacy_candidates = _workbuddy_legacy_db_candidates(home, platform, config_dir)
+        for cand in legacy_candidates:
             if os.path.isfile(cand):
                 legacy_db = cand
                 break
@@ -1690,9 +2184,17 @@ def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled
             except Exception:
                 pass
     except Exception as exc:
-        # 失败不清理备份，保留上一份完整恢复点
-        return {"ok": False, "enabled": enabled, "platform": platform, "error": f"会话同步失败：{exc}",
-                "target": target, "current_uid": target, "sources": sources, "from": sources, "reason": reason}
+        # 自动回滚已改写的会话文件/数据库/Catalog，保留备份供排查
+        rollback_pending = shared_backup is not None
+        rollback_ok = (not rollback_pending) and backup.rollback()
+        err = f"会话同步失败：{exc}"
+        if not rollback_ok and not rollback_pending:
+            err += f"；回滚失败：{'；'.join(backup.rollback_errors[:2])}"
+        return {"ok": False, "enabled": enabled, "platform": platform, "error": err,
+                "target": target, "current_uid": target, "sources": sources, "from": sources,
+                "reason": reason, "rolled_back": rollback_ok,
+                "rollback_pending": rollback_pending,
+                "backup": backup.path()}
 
     moved = {
         "sessions": db_rep.get("sessions", 0),
@@ -1729,7 +2231,9 @@ def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled
     pmeta["last_uid"] = target
     pmeta["last_sync"] = last_sync
     _sync_meta_save(meta)
-    if backup_path:
+    if shared_backup is None:
+        backup.commit()
+    if backup_path and shared_backup is None:
         try:
             from .backup_retention import prune_session_backups
             prune_session_backups()
@@ -1745,16 +2249,20 @@ def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled
 
 
 def _sync_codebuddy_locked(platform: str, target: str, reason: str, enabled: bool,
-                           meta: dict, prev: str, home: str) -> dict:
+                           meta: dict, prev: str, home: str,
+                           source_uids: list[str] | None = None,
+                           user_data_dir: str | None = None) -> dict:
     catalog = _codebuddy_catalog_db_path(home)
-    sources = _candidate_source_uids(platform, target, prev, home)
+    sources = _explicit_sources(target, prev, source_uids)
     if not sources:
         if prev != target:
             meta["platforms"][platform]["last_uid"] = target
             _sync_meta_save(meta)
         return _empty_sync_result(platform, enabled, target, meta, reason)
 
-    backup = _TransferBackup(reason, namespace="cb-cn" if platform == "codebuddy_cn" else "cb-intl")
+    shared_backup = _active_backup()
+    backup = shared_backup or _TransferBackup(
+        reason, namespace="cb-cn" if platform == "codebuddy_cn" else "cb-intl")
     history = {"added": 0, "replaced": 0, "workspaces": 0}
     try:
         ext_dir = _codebuddy_extension_data_dir(home)
@@ -1775,13 +2283,28 @@ def _sync_codebuddy_locked(platform: str, target: str, reason: str, enabled: boo
         catalog_rep = _remap_codebuddy_catalog(catalog, sources, target, backup,
                                                selected_by_uid=selection)
         legacy_changed = 0
-        for dbp in _codebuddy_legacy_dbs(home, platform):
+        if user_data_dir:
+            legacy_dbs = [os.path.join(
+                os.path.abspath(os.path.expanduser(str(user_data_dir))),
+                _LEGACY_VSCDB_NAME)]
+            legacy_dbs = [p for p in legacy_dbs if os.path.isfile(p)]
+        else:
+            legacy_dbs = _codebuddy_legacy_dbs(home, platform)
+        for dbp in legacy_dbs:
             legacy_changed += _remap_legacy_db(dbp, sources, target, backup,
                                                selected_by_uid=selection)
     except Exception as exc:
-        # 失败不清理备份，保留上一份完整恢复点
-        return {"ok": False, "enabled": enabled, "platform": platform, "error": f"会话同步失败：{exc}",
-                "target": target, "current_uid": target, "sources": sources, "from": sources, "reason": reason}
+        # 自动回滚已改写的会话文件/数据库/Catalog，保留备份供排查
+        rollback_pending = shared_backup is not None
+        rollback_ok = (not rollback_pending) and backup.rollback()
+        err = f"会话同步失败：{exc}"
+        if not rollback_ok and not rollback_pending:
+            err += f"；回滚失败：{'；'.join(backup.rollback_errors[:2])}"
+        return {"ok": False, "enabled": enabled, "platform": platform, "error": err,
+                "target": target, "current_uid": target, "sources": sources, "from": sources,
+                "reason": reason, "rolled_back": rollback_ok,
+                "rollback_pending": rollback_pending,
+                "backup": backup.path()}
 
     moved = {
         "conversations": catalog_rep.get("conversations", 0),
@@ -1815,7 +2338,9 @@ def _sync_codebuddy_locked(platform: str, target: str, reason: str, enabled: boo
     pmeta["last_uid"] = target
     pmeta["last_sync"] = last_sync
     _sync_meta_save(meta)
-    if backup_path:
+    if shared_backup is None:
+        backup.commit()
+    if backup_path and shared_backup is None:
         try:
             from .backup_retention import prune_session_backups
             prune_session_backups()
@@ -1831,7 +2356,10 @@ def _sync_codebuddy_locked(platform: str, target: str, reason: str, enabled: boo
 
 def _sync_family_platform(platform: str, target_uid: str = "", reason: str = "account_switch",
                           force: bool = False, target_enterprise_id: str = "",
-                          source_enterprise_id: str = "") -> dict:
+                          source_enterprise_id: str = "",
+                          source_uids: list[str] | None = None,
+                          config_dir: str | None = None,
+                          user_data_dir: str | None = None) -> dict:
     if platform not in SYNC_PLATFORMS:
         return {"ok": False, "error": "不支持的同步平台"}
     with _SYNC_LOCK:
@@ -1839,15 +2367,15 @@ def _sync_family_platform(platform: str, target_uid: str = "", reason: str = "ac
         enabled = bool(meta.get("enabled", True))
         cur = current_account_uid(platform)
         prev_meta = _valid_uid(meta["platforms"][platform].get("last_uid"))
+        explicit = source_uids is not None
         if not force and not enabled:
             return {"ok": True, "enabled": False, "platform": platform, "skipped": "disabled",
                     "current_uid": cur, "last_uid": prev_meta}
         switched = bool(prev_meta and cur and prev_meta != cur)
         if platform in ("codebuddy_cn", "codebuddy"):
             owner = codebuddy_catalog_owner(_home())
-            # 检测到该平台本身发生切号时优先放行（用户刚在该客户端登录，说明它才是活跃端）；
-            # 未切号（含本地当前 UID 读不到）且共享目录属于另一客户端时跳过，避免旧客户端残留账号反向改写归属。
-            if owner and owner != platform and not switched:
+            # 检测到该平台本身发生切号（或显式切号同步）时优先放行；否则共享目录属于另一客户端时跳过。
+            if owner and owner != platform and not switched and not explicit:
                 return {"ok": True, "enabled": enabled, "platform": platform,
                         "skipped": "catalog_owner_other", "catalog_owner": owner,
                         "current_uid": cur, "last_uid": prev_meta,
@@ -1862,14 +2390,21 @@ def _sync_family_platform(platform: str, target_uid: str = "", reason: str = "ac
             return _sync_workbuddy_like_locked(
                 platform, target, reason, enabled, meta, prev, home,
                 target_enterprise_id=target_enterprise_id,
-                source_enterprise_id=source_enterprise_id)
-        return _sync_codebuddy_locked(platform, target, reason, enabled, meta, prev, home)
+                source_enterprise_id=source_enterprise_id,
+                source_uids=source_uids,
+                config_dir=config_dir)
+        return _sync_codebuddy_locked(platform, target, reason, enabled, meta, prev, home,
+                                      source_uids=source_uids,
+                                      user_data_dir=user_data_dir)
 
 
 def sync_workbuddy_sessions(target_uid: str = "", reason: str = "account_switch",
                             force: bool = False, platform: str = "workbuddy",
                             target_enterprise_id: str = "",
-                            source_enterprise_id: str = "") -> dict:
+                            source_enterprise_id: str = "",
+                            source_uids: list[str] | None = None,
+                            config_dir: str | None = None,
+                            user_data_dir: str | None = None) -> dict:
     """同步指定 WorkBuddy 系列平台的本地会话到当前账号 uid。
     platform 可为 workbuddy / workbuddy_ai / codebuddy_cn / codebuddy，或 all。"""
     if platform == "all":
@@ -1877,12 +2412,16 @@ def sync_workbuddy_sessions(target_uid: str = "", reason: str = "account_switch"
     return _sync_family_platform(
         platform, target_uid=target_uid, reason=reason, force=force,
         target_enterprise_id=target_enterprise_id,
-        source_enterprise_id=source_enterprise_id)
+        source_enterprise_id=source_enterprise_id,
+        source_uids=source_uids,
+        config_dir=config_dir, user_data_dir=user_data_dir)
 
 
 def sync_after_switch(platform: str, target_uid: str, source_uid: str = "", *,
                       target_enterprise_id: str = "",
-                      source_enterprise_id: str = "") -> dict | None:
+                      source_enterprise_id: str = "",
+                      config_dir: str | None = None,
+                      user_data_dir: str | None = None) -> dict | None:
     """切号写入登录态后立即同步本地会话；未开启会话同步时返回 None。
 
     共享 Catalog（WorkBuddy Code 国内 / 国际版）只有在检测到“已切号”时才会迁移，
@@ -1892,8 +2431,11 @@ def sync_after_switch(platform: str, target_uid: str, source_uid: str = "", *,
     meta = _sync_meta_load()
     if not bool(meta.get("enabled", True)):
         return None
+    if _active_backup() is None:
+        _recover_pending_journals()
     target = _valid_uid(target_uid)
     source = _valid_uid(source_uid)
+    explicit_sources = [source] if source and source != target else []
     meta_changed = False
     prev_meta_uid = ""
     try:
@@ -1906,7 +2448,9 @@ def sync_after_switch(platform: str, target_uid: str, source_uid: str = "", *,
         res = sync_workbuddy_sessions(
             target_uid=target, reason="account_switch", force=True, platform=platform,
             target_enterprise_id=target_enterprise_id,
-            source_enterprise_id=source_enterprise_id)
+            source_enterprise_id=source_enterprise_id,
+            source_uids=explicit_sources,
+            config_dir=config_dir, user_data_dir=user_data_dir)
     except Exception as exc:
         res = {"ok": False, "error": str(exc)}
     if not isinstance(res, dict) or not res.get("ok"):
@@ -1921,7 +2465,8 @@ def sync_after_switch(platform: str, target_uid: str, source_uid: str = "", *,
 
 
 def sync_all_sessions(reason: str = "manual", force: bool = True) -> dict:
-    """同步全部 WorkBuddy / WorkBuddy Code 平台。"""
+    """同步全部 WorkBuddy / WorkBuddy Code 平台（仅上一个来源账号 → 当前账号）。"""
+    _recover_pending_journals()
     results: dict[str, dict] = {}
     for plat in SYNC_PLATFORMS:
         try:
@@ -1958,16 +2503,23 @@ def _maybe_sync_platform(platform: str, meta: dict | None = None) -> dict:
         if owner and owner != platform and not switched:
             return {**_sync_status_from_meta(platform, meta, cur, enabled=True),
                     "skipped": "catalog_owner_other", "catalog_owner": owner, "active": False}
-        # 共享 Catalog 只在“检测到切号”时自动迁移，避免旧客户端残留账号在每次
-        # 打开会话页时反复改写归属；首次使用或修复场景由手动同步/修复逻辑处理。
-        if not switched and prev:
-            return {**_sync_status_from_meta(platform, meta, cur, enabled=True),
-                    "catalog_owner": owner, "active": True}
-    # 首次观察到 CodeBuddy 账号时只记住 UID，后续切号才迁移共享会话。
-    sources = [] if shared_cb and not switched else _candidate_source_uids(platform, cur, prev, home)
-    if sources or switched:
-        reason = "account_switch" if switched else "sync_pending"
-        res = _sync_family_platform(platform, target_uid=cur, reason=reason, force=False)
+    if not prev:
+        # 首次观察到账号：只记录 UID，不自动迁移历史账号会话（对齐 Cockpit 仅切号时迁移）
+        with _SYNC_LOCK:
+            meta2 = _sync_meta_load()
+            p2 = meta2["platforms"].setdefault(platform, {})
+            if not _valid_uid(p2.get("last_uid")):
+                p2["last_uid"] = cur
+                _sync_meta_save(meta2)
+        out = _sync_status_from_meta(platform, _sync_meta_load(), cur, enabled=True)
+        if shared_cb:
+            out["catalog_owner"] = owner
+            out["active"] = True
+        return out
+    if switched:
+        # 仅迁移上一个账号 → 当前账号，不扫描/合并其它历史账号会话
+        res = _sync_family_platform(platform, target_uid=cur, reason="account_switch",
+                                    force=False, source_uids=[prev])
         if shared_cb:
             res.setdefault("catalog_owner", owner)
             res["active"] = res.get("skipped") != "catalog_owner_other"
@@ -1979,14 +2531,6 @@ def _maybe_sync_platform(platform: str, meta: dict | None = None) -> dict:
         res["current_uid"] = cur
         res["pending"] = True
         return res
-    if prev != cur:
-        with _SYNC_LOCK:
-            meta2 = _sync_meta_load()
-            p2 = meta2["platforms"].setdefault(platform, {})
-            if _valid_uid(p2.get("last_uid")) == prev and meta2.get("enabled", True):
-                p2["last_uid"] = cur
-                _sync_meta_save(meta2)
-        meta = _sync_meta_load()
     out = _sync_status_from_meta(platform, meta, cur, enabled=True)
     if shared_cb:
         out["catalog_owner"] = owner
@@ -2024,15 +2568,14 @@ def get_sync_config() -> dict:
         cur = current_account_uid(plat)
         pmeta = meta["platforms"].get(plat, {})
         prev = _valid_uid(pmeta.get("last_uid"))
-        sources = _candidate_source_uids(plat, cur, prev, home) if cur else []
+        switched = bool(cur and prev and prev != cur)
+        sources = [prev] if switched else []
         active = True
         owner = ""
         if plat in ("codebuddy_cn", "codebuddy"):
             owner = codebuddy_catalog_owner(home)
-            switched = bool(prev and cur and prev != cur)
             active = (not owner) or owner == plat or switched
             if not active or not switched:
-                # 共享 Catalog 仅在检测到切号时自动迁移；未切号时不报告待同步，与自动同步逻辑一致
                 sources = []
         by[plat] = {
             "ok": True,
@@ -2077,6 +2620,10 @@ def start_sync_watcher() -> None:
     if _SYNC_WATCHER_STARTED:
         return
     _SYNC_WATCHER_STARTED = True
+    try:
+        _recover_pending_journals()
+    except Exception:
+        pass
 
     def _loop():
         last_fp = None
