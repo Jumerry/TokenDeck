@@ -18,6 +18,8 @@ let JSON_IMPORT_STATE = null; // { platform }
 let EXPORT_STATE = null; // { platform, res, doc }
 let LOGIN = { id: null, url: null, timer: null, closeTimer: null, gen: 0, mode: "add", oauth: false, reauth: null };
 const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
+// 支持从本工具直接写入本机客户端登录态并切换的 WorkBuddy 桌面端平台
+const WB_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai"];
 // 可直接读取官方客户端本地登录文件的平台；其它平台的“本机账号导入”走 Cockpit 备份数据。
 const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong"];
 const COCKPIT_IMPORT_PLATFORMS = ["trae_cn", "minimaxcode", ...OAUTH_PLATFORMS];
@@ -691,6 +693,7 @@ const RO_DETAIL_SVG = `<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10
 const KEY_SVG = `<svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L19 4M15.5 7.5l2.5 2.5M12.5 10.5l2 2"/></svg>`;
 const COPY_SVG = `<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>`;
 const PLAY_SVG = `<svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>`;
+const SWITCH_SVG = `<svg viewBox="0 0 24 24"><path d="M4 8h13M14 5l3 3-3 3M20 16H7M10 13l-3 3 3 3"/></svg>`;
 const REFRESH_SVG = `<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></svg>`;
 const TASK_SVG = `<svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></svg>`;
 const PLUS_SVG = `<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>`;
@@ -770,6 +773,31 @@ async function openPlatform(pid, btn) {
     toast("打开失败：" + err.message);
   }
   if (btn && document.body.contains(btn)) btn.disabled = false;
+}
+
+async function switchWorkbuddyAccount(btn) {
+  const pf = btn.dataset.pf || "";
+  const acc = btn.dataset.acc || "";
+  const name = btn.dataset.name || "该账号";
+  if (!pf || !acc) { toast("缺少账号信息"); return; }
+  const appName = appDisplayName(pf) || platformMetaOf(pf).label;
+  if (!confirm(`切换到「${name}」？\n\n将关闭并重启本机 ${appName} 客户端，写入目标账号登录态，并按当前设置同步本地会话。`)) return;
+  btn.disabled = true; btn.classList.add("is-loading");
+  try {
+    const r = await api("/api/wb/switch", { platform: pf, account_id: acc });
+    const parts = [r.message || `已切换到「${name}」`];
+    if (r.session_sync && r.session_sync.moved_total) parts.push(`已同步 ${r.session_sync.moved_total} 个会话`);
+    if (r.warning) parts.push(r.warning);
+    toast(parts.join("；"), 4600);
+    [OV, ACC] = await Promise.all([
+      api("/api/overview").catch(() => OV),
+      api("/api/accounts").catch(() => ACC),
+    ]);
+    renderDash(); renderAccounts(); renderPlatformNav(); renderCreditModal();
+  } catch (err) {
+    toast("切换失败：" + (err && err.message ? err.message : "未知错误"), 5600);
+    if (document.body.contains(btn)) { btn.disabled = false; btn.classList.remove("is-loading"); }
+  }
 }
 
 async function runWbCheckin(btn, pid) {
@@ -1183,10 +1211,12 @@ function renderAccounts() {
     const pct = total != null && totalCap ? Math.min(100, Math.max(0, Math.round(total / totalCap * 100))) : null;
     const pctCls = pct == null ? "" : pct >= 50 ? "ok" : pct >= 20 ? "warn" : "bad";
     const exp = creditEarliestExpiry(cd);
+    const mReset = monthlySpan(cd?.monthly).reset;
+    const expIsReset = !!(exp && mReset && String(exp).slice(0, 16) === String(mReset).slice(0, 16));
     const dleft = daysUntil(exp);
     const expCls = dleft != null && dleft >= 0 && dleft <= 2 ? "soon" : "";
     const expTxt = exp
-      ? `到期 ${esc(exp.slice(5, 10))}${dleft != null ? ` · ${dleft < 0 ? "已过期" : dleft === 0 ? "今天" : dleft + " 天后"}` : ""}`
+      ? `${expIsReset ? "重置" : "到期"} ${esc(exp.slice(5, 10))}${dleft != null ? ` · ${dleft < 0 ? "已过期" : dleft === 0 ? "今天" : dleft + " 天后"}` : ""}`
       : (total != null ? "无固定到期时间" : "");
     const dispName = a.alias || a.name || "TRAE 账号";
     const isCurrent = !!a.current;
@@ -1204,7 +1234,7 @@ function renderAccounts() {
         ? `<div class="q-nodata">登录已失效，请重新登录后刷新额度</div>`
         : total != null ? `<div class="q-amount"><b>${fmtC(total)}</b><span>/ ${fmtC(totalCap)}</span></div>
       <div class="bar"><div class="fill ${pctCls}" style="width:${pct ?? 0}%"></div></div>` : `<div class="q-nodata">积分尚未获取，点底部刷新按钮重试</div>`}
-      ${invalid ? `<div class="q-reauth-row"><button class="btn primary q-reauth-btn" type="button" data-act="relogin" data-pf="${esc(a.platform)}">${KEY_SVG}<span>重新登录</span></button><span class="q-reauth-tip">${esc(meta.label)} 登录已失效</span></div>` : `${monthlyStripHtml(cd?.monthly)}
+      ${invalid ? `<div class="q-reauth-row"><button class="btn primary q-reauth-btn" type="button" data-act="relogin" data-pf="${esc(a.platform)}">${KEY_SVG}<span>重新登录</span></button><span class="q-reauth-tip">${esc(meta.label)} 登录已失效</span></div>` : `${monthlyStripHtml(cd?.monthly)}${!cd?.monthly && a.reset_at ? resetRowHtml(a.reset_at) : ""}
       <div class="q-foot">
         <span class="q-exp ${expCls}">${expTxt || " "}</span>
         <span class="status-pill ${statusCls}"><i></i>${statusTxt}</span>
@@ -1235,8 +1265,10 @@ function renderAccounts() {
     const expEst = !!(a.next_expiry && (a.packages || []).some((p) =>
       p.expire_estimated && p.expire_at && String(p.expire_at).slice(0, 10) === String(a.next_expiry).slice(0, 10)));
     const expRule = (a.packages || []).find((p) => !p.expire_at && p.group && /有效期|永久|周期|企业/.test(p.group))?.group || "";
+    const mReset = monthlySpan(a.monthly, a.packages).reset;
+    const expIsReset = !!(a.next_expiry && mReset && String(a.next_expiry).slice(0, 16) === String(mReset).slice(0, 16));
     const expTxt = invalid ? "" : a.next_expiry
-      ? `${expEst ? "预计到期" : "到期"} ${esc(String(a.next_expiry).slice(5, 16))}${dleft != null ? ` · ${dleft < 0 ? "已过期" : dleft === 0 ? "今天" : dleft + " 天后"}` : ""}`
+      ? `${expIsReset ? "重置" : (expEst ? "预计到期" : "到期")} ${esc(String(a.next_expiry).slice(5, 16))}${dleft != null ? ` · ${dleft < 0 ? "已过期" : dleft === 0 ? "今天" : dleft + " 天后"}` : ""}`
       : (hasNum ? (expRule || "无固定到期时间") : "");
     const ck = readOnlyCheckinState(a);
     const ckAct = roCheckinAction(pid, a);
@@ -1260,6 +1292,7 @@ function renderAccounts() {
       ${hasNum ? `<div class="q-amount"><b>${fmtNum(a.remaining)}</b>${total != null ? `<span>/ ${fmtNum(total)}</span>` : `<span class="q-amount-sub">可用额度</span>`}</div>
       ${pct != null ? `<div class="bar"><div class="fill ${pctCls}" style="width:${pct}%"></div></div>` : ""}` : (canReauth ? "" : `<div class="q-nodata">${invalid || failed ? "暂时拿不到额度信息" : "该平台暂不返回积分余额"}</div>`)}
       ${!invalid ? monthlyStripHtml(a.monthly, a.packages) : ""}
+      ${!invalid && !a.monthly && a.reset_at ? resetRowHtml(a.reset_at) : ""}
       ${!invalid && a.plan_note ? `<div class="q-plan-note">${esc(a.plan_note)}</div>` : ""}
       <div class="q-foot">
         <span class="q-exp ${expCls}">${expTxt || " "}</span>
@@ -1268,6 +1301,7 @@ function renderAccounts() {
       <div class="m-actions">
         <button class="m-detail-btn" type="button" data-act="ro-detail" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" title="查看额度明细">${RO_DETAIL_SVG}<span>额度明细</span></button>
         <div class="card-actions">
+          ${WB_SWITCH_PLATFORMS.includes(pid) ? `<button class="card-action-btn" type="button" data-act="switch-account" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(dispName)}" ${isCurrent ? "disabled" : ""} title="${isCurrent ? "当前正在使用该账号" : "切换到此账号（写入客户端登录态并重启）"}">${SWITCH_SVG}</button>` : ""}
           <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(pid)}" title="打开 ${esc(appDisplayName(pid) || cg?.label || meta.label)}">${PLAY_SVG}</button>
           <button class="card-action-btn" type="button" data-act="ro-refresh" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" title="刷新额度与签到状态">${REFRESH_SVG}</button>
           ${invalid
@@ -1771,6 +1805,55 @@ function fmtUnixSec(sec) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 const GIFT_SVG = `<svg viewBox="0 0 24 24"><path d="M20 12v8H4v-8M2 7h20v5H2zM12 22V7M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>`;
+const RESET_CLOCK_SVG = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.2V12l3 1.8"/></svg>`;
+function fmtResetCountdown(resetAt, now = Date.now()) {
+  const info = expiryInfo(resetAt);
+  if (!info) return null;
+  const diff = info.ts - now;
+  if (diff <= 0) return { text: "已重置", expired: true };
+  const mins = Math.floor(diff / 60000);
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor((mins % 1440) / 60);
+  const minutes = mins % 60;
+  let text = "<1分";
+  if (days > 0) text = `${days}天${hours ? `${hours}小时` : ""}`;
+  else if (hours > 0) text = `${hours}小时${minutes ? `${minutes}分` : ""}`;
+  else if (minutes > 0) text = `${minutes}分`;
+  return { text, expired: false };
+}
+function fmtResetAbs(resetAt) {
+  const info = expiryInfo(resetAt);
+  if (!info) return "";
+  if (!info.hasTime) return info.dateKey.slice(5);
+  const hh = String(info.d.getHours()).padStart(2, "0");
+  const mm = String(info.d.getMinutes()).padStart(2, "0");
+  return `${info.dateKey.slice(5)} ${hh}:${mm}`;
+}
+function resetRelativeText(cd) {
+  if (!cd) return "";
+  return cd.expired ? "已重置" : `距重置 ${cd.text}`;
+}
+function resetChipHtml(resetAt, cls = "") {
+  const cd = fmtResetCountdown(resetAt);
+  if (!cd) return "";
+  const klass = [cls, cd.expired ? "done" : ""].filter(Boolean).join(" ");
+  return `<span${klass ? ` class="${klass}"` : ""} title="重置时间 ${esc(fmtResetAbs(resetAt))}" data-reset-at="${esc(resetAt)}">${RESET_CLOCK_SVG}<span data-reset-text>${esc(resetRelativeText(cd))}</span></span>`;
+}
+function resetRowHtml(resetAt) {
+  const cd = fmtResetCountdown(resetAt);
+  if (!cd) return "";
+  return `<div class="q-reset-row" title="重置时间 ${esc(fmtResetAbs(resetAt))}" data-reset-at="${esc(resetAt)}">${RESET_CLOCK_SVG}<span data-reset-text>${esc(resetRelativeText(cd))}</span><em>${esc(fmtResetAbs(resetAt))}</em></div>`;
+}
+function updateResetCountdowns() {
+  document.querySelectorAll("[data-reset-at]").forEach((el) => {
+    const cd = fmtResetCountdown(el.dataset.resetAt);
+    if (!cd) return;
+    const txt = el.querySelector("[data-reset-text]");
+    if (txt) txt.textContent = resetRelativeText(cd);
+    el.classList.toggle("done", !!cd.expired);
+    el.title = `重置时间 ${fmtResetAbs(el.dataset.resetAt)}`;
+  });
+}
 function monthlySpan(m, pkgs) {
   if (!m) m = {};
   const mp = (pkgs || []).filter((p) => p.monthly);
@@ -1782,11 +1865,13 @@ function monthlySpan(m, pkgs) {
     const es = mp.map((p) => p.expire_at).filter(Boolean).sort();
     exp = es[0] || "";
   }
-  return { rem, total, exp };
+  let reset = m.reset_at || "";
+  if (exp && (!reset || String(exp).length > String(reset).length)) reset = exp;
+  return { rem, total, exp, reset };
 }
 function monthlyStripHtml(m, pkgs) {
   if (!m) return "";
-  const { rem, total } = monthlySpan(m, pkgs);
+  const { rem, total, reset } = monthlySpan(m, pkgs);
   if (rem == null && total == null) return "";
   const used = total != null && rem != null ? Math.max(total - rem, 0) : null;
   const pct = total ? Math.max(0, Math.min(100, Math.round((rem || 0) / total * 1000) / 10)) : null;
@@ -1795,11 +1880,12 @@ function monthlyStripHtml(m, pkgs) {
     <span class="q-monthly-k">基础体验包</span>
     <span class="q-monthly-v">已使用 <b>${used != null ? fmtC(used) : "—"}</b>${total != null ? `<span>/${fmtC(total)}</span>` : ""}</span>
     ${pct != null ? `<span class="q-monthly-pct">剩余${fmtC(pct)}%</span>` : ""}
+    ${reset ? resetChipHtml(reset, "q-monthly-exp") : ""}
   </div>`;
 }
 function cmMonthlyHtml(m, pkgs) {
   if (!m) return "";
-  const { rem, total, exp } = monthlySpan(m, pkgs);
+  const { rem, total, exp, reset } = monthlySpan(m, pkgs);
   if (rem == null && total == null) return "";
   const used = total != null && rem != null ? Math.max(total - rem, 0) : null;
   const pct = total ? Math.max(0, Math.min(100, Math.round((rem || 0) / total * 1000) / 10)) : null;
@@ -1811,7 +1897,7 @@ function cmMonthlyHtml(m, pkgs) {
       <span class="cm-monthly-val">${usedTxt}${pct != null ? ` · 剩余<b>${fmtC(pct)}%</b>` : ""}</span>
     </div>
     ${pct != null ? `<div class="bar cm-monthly-bar"><div class="fill ${cls}" style="width:${pct}%"></div></div>` : ""}
-    <div class="cm-monthly-foot"><span>剩余 ${rem != null ? fmtC(rem) : "—"}</span>${exp ? `<span>到期 ${esc(String(exp).slice(0, 16))}</span>` : ""}</div>
+    <div class="cm-monthly-foot"><span>剩余 ${rem != null ? fmtC(rem) : "—"}</span>${reset ? `<span class="cm-monthly-reset">${resetChipHtml(reset)} · ${esc(fmtResetAbs(reset) || String(exp).slice(0, 16))}</span>` : ""}</div>
   </div>`;
 }
 
@@ -2600,6 +2686,8 @@ let PS_HIDDEN = []; // 当前平台已隐藏账号 [{account_id, name}]
 let PS_TAB = "checkin"; // 当前选中的设置页签
 let PS_RF_SAVING = false;
 let PS_RF_PENDING = null;
+let PS_MODAL_GEN = 0;
+let PS_CK_SEQ = 0, PS_SYNC_SEQ = 0, PS_REFRESH_SEQ = 0, PS_HIDDEN_SEQ = 0, PS_INFO_SEQ = 0, PS_APPS_SEQ = 0;
 const PS_REFRESH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong"];
 const PS_REFRESH_PRESETS = {
   quota: [0, 1, 2, 5, 10, 15, 30, 60, 120, 360],
@@ -2636,7 +2724,8 @@ function psTimeSelect(id, max, val, label) {
 async function openPlatformSettings(pid, opt = {}) {
   if (!pid) return;
   const tabs = psTabsFor(pid);
-  PS_MODAL = { pid, info: null, loading: true, error: "", busy: "" };
+  const gen = ++PS_MODAL_GEN;
+  PS_MODAL = { pid, gen, info: null, loading: true, error: "", busy: "" };
   PS_SYNC = PLATFORM_FAMILY.cbwb.includes(pid) ? { loading: true, busy: false, data: null, error: "" } : null;
   PS_REFRESH = PS_REFRESH_PLATFORMS.includes(pid) ? { loading: true, data: null, error: "" } : null;
   PS_CK = ckModeOf(pid) !== "none" ? { loading: true, saving: false, data: null, error: "" } : null;
@@ -2653,14 +2742,16 @@ async function openPlatformSettings(pid, opt = {}) {
   await psLoadInfo(pid, !!opt.refresh);
 }
 async function psLoadCheckin(pid) {
+  const gen = PS_MODAL?.gen;
+  const seq = ++PS_CK_SEQ;
   try {
     const cfg = await api("/api/checkin/config");
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_CK_SEQ === seq) {
       PS_CK = { loading: false, saving: false, data: cfg, error: "" };
       if (PS_TAB === "checkin") renderPlatformSettings();
     }
   } catch (e) {
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_CK_SEQ === seq) {
       PS_CK = { loading: false, saving: false, data: null, error: e.message || "读取失败" };
       if (PS_TAB === "checkin") renderPlatformSettings();
     }
@@ -2669,6 +2760,7 @@ async function psLoadCheckin(pid) {
 async function psSaveCheckin() {
   if (!PS_MODAL || !PS_CK || PS_CK.saving) return;
   const pid = PS_MODAL.pid;
+  const gen = PS_MODAL.gen;
   const showErr = (msg) => { const el = $("#ps-ck-err"); if (el) { el.textContent = msg; el.hidden = !msg; } };
   showErr("");
   if (!$("#ps-ck-enabled")) return;
@@ -2682,6 +2774,7 @@ async function psSaveCheckin() {
   if (!Number.isInteger(retries) || retries < 0 || retries > 10) { showErr("失败重试次数需为 0–10 的整数"); return; }
   if (!Number.isInteger(interval) || interval < 1 || interval > 240) { showErr("重试间隔需为 1–240 分钟的整数"); return; }
   PS_CK = { ...PS_CK, saving: true };
+  PS_CK_SEQ += 1;
   const btn = $("#ps-ck-save");
   if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
   try {
@@ -2690,7 +2783,8 @@ async function psSaveCheckin() {
     };
     if (xhxOpen) payload.xhx_claim_auto_open = !!xhxOpen.checked;
     const r = await api("/api/checkin/config", payload);
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    PS_CK_SEQ += 1;
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid) {
       PS_CK = { loading: false, saving: false, data: r.config || null, error: "" };
     }
     [TASKS, ACC, OV] = await Promise.all([
@@ -2702,19 +2796,20 @@ async function psSaveCheckin() {
     toast("签到设置已保存");
     renderDash(); if (VIEW === "accounts") renderAccounts(); renderTasks(); renderCheckinModal();
   } catch (e) {
-    if (PS_MODAL && PS_CK) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_CK) {
       PS_CK = { ...PS_CK, saving: false };
       const b = $("#ps-ck-save");
       if (b) { b.disabled = false; b.textContent = "保存签到设置"; }
     }
-    showErr(e.message || "保存失败");
+    if (PS_MODAL && PS_MODAL.gen === gen) showErr(e.message || "保存失败");
     return;
   }
-  if (PS_MODAL && PS_MODAL.pid === pid && PS_TAB === "checkin") renderPlatformSettings();
+  if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_TAB === "checkin") renderPlatformSettings();
 }
 async function psRunCheckin(btn) {
   if (!PS_MODAL) return;
   const pid = PS_MODAL.pid;
+  const gen = PS_MODAL.gen;
   if (btn) { btn.disabled = true; btn.classList.add("is-loading"); btn.textContent = "签到中…"; }
   try {
     const r = await api("/api/checkin/run-all", { platform: pid });
@@ -2735,9 +2830,10 @@ async function psRunCheckin(btn) {
   } catch (err) {
     toast("签到失败：" + (err.message || "请稍后重试"), 3600);
   }
-  if (PS_MODAL && PS_MODAL.pid === pid && PS_TAB === "checkin") renderPlatformSettings();
+  if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_TAB === "checkin") renderPlatformSettings();
 }
 async function psRefreshCkStatus(btn) {
+  const gen = PS_MODAL?.gen;
   if (btn) { btn.disabled = true; btn.classList.add("is-loading"); }
   try {
     const r = await api("/api/checkin/refresh-status", {});
@@ -2746,11 +2842,12 @@ async function psRefreshCkStatus(btn) {
   } catch (err) {
     toast("刷新失败：" + (err.message || "请稍后重试"), 3600);
   }
-  if (PS_MODAL && PS_TAB === "checkin") renderPlatformSettings();
+  if (PS_MODAL && PS_MODAL.gen === gen && PS_TAB === "checkin") renderPlatformSettings();
 }
 async function psSyncNow(btn) {
   if (!PS_MODAL) return;
   const pid = PS_MODAL.pid;
+  const gen = PS_MODAL.gen;
   if (btn) { btn.disabled = true; btn.textContent = "同步中…"; }
   try {
     const r = await api("/api/sessions/sync-now", { platform: pid });
@@ -2763,56 +2860,67 @@ async function psSyncNow(btn) {
     await psLoadSync(pid);
   } catch (e) {
     toast("会话同步失败：" + (e.message || "请稍后重试"), 3600);
-    if (PS_MODAL && PS_TAB === "sync") renderPlatformSettings();
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_TAB === "sync") renderPlatformSettings();
   }
 }
 async function psLoadHidden(pid) {
+  const gen = PS_MODAL?.gen;
+  const seq = ++PS_HIDDEN_SEQ;
   try {
     const r = await api(`/api/ro/hidden?platform=${encodeURIComponent(pid)}`);
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_HIDDEN_SEQ === seq) {
       PS_HIDDEN = Array.isArray(r.items) ? r.items : [];
       if (PS_TAB === "account") renderPlatformSettings();
     }
   } catch (_) {}
 }
 async function psLoadSync(pid) {
+  const gen = PS_MODAL?.gen;
+  const seq = ++PS_SYNC_SEQ;
   try {
     const r = await api("/api/sessions/sync-config");
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_SYNC_SEQ === seq && PS_SYNC) {
       PS_SYNC = { loading: false, busy: false, data: r, error: "" };
       if (PS_TAB === "sync") renderPlatformSettings();
     }
   } catch (e) {
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_SYNC_SEQ === seq && PS_SYNC) {
       PS_SYNC = { loading: false, busy: false, data: null, error: e.message || "读取失败" };
       if (PS_TAB === "sync") renderPlatformSettings();
     }
   }
 }
 async function psSetSync(enabled) {
-  if (!PS_SYNC) return;
+  if (!PS_SYNC || !PS_MODAL) return;
+  const gen = PS_MODAL.gen;
   PS_SYNC = { ...PS_SYNC, busy: true };
+  PS_SYNC_SEQ += 1;
   renderPlatformSettings();
   try {
     const r = await api("/api/sessions/sync-config", { enabled: !!enabled });
+    PS_SYNC_SEQ += 1;
+    if (!PS_MODAL || PS_MODAL.gen !== gen) return;
     PS_SYNC = { loading: false, busy: false, data: r, error: "" };
     SESS = null;
     toast(r.enabled ? "已开启会话同步" : "已关闭会话同步");
   } catch (e) {
+    if (!PS_MODAL || PS_MODAL.gen !== gen) return;
     PS_SYNC = { ...PS_SYNC, busy: false };
     toast("设置失败：" + (e.message || "请稍后重试"), 3200);
   }
   renderPlatformSettings();
 }
 async function psLoadRefresh(pid) {
+  const gen = PS_MODAL?.gen;
+  const seq = ++PS_REFRESH_SEQ;
   try {
     const r = await api("/api/platform-refresh/config");
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_REFRESH_SEQ === seq && PS_REFRESH) {
       PS_REFRESH = { loading: false, data: r, error: "" };
       if (PS_TAB === "refresh") renderPlatformSettings();
     }
   } catch (e) {
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_REFRESH_SEQ === seq && PS_REFRESH) {
       PS_REFRESH = { loading: false, data: null, error: e.message || "读取失败" };
       if (PS_TAB === "refresh") renderPlatformSettings();
     }
@@ -2841,6 +2949,7 @@ function psReadRefreshForm() {
 async function psAutoSaveRefresh(explicit) {
   if (!PS_MODAL || !PS_REFRESH) return;
   const pid = PS_MODAL.pid;
+  const gen = PS_MODAL.gen;
   const form = explicit ? { quota_minutes: explicit.quota_minutes, account_minutes: explicit.account_minutes } : psReadRefreshForm();
   if (form.error) {
     toast(form.error, 3200);
@@ -2848,58 +2957,61 @@ async function psAutoSaveRefresh(explicit) {
     return;
   }
   // 上一次保存还没回来时，记下最新表单值，串行补发，避免快速连续修改被丢弃
-  if (PS_RF_SAVING) { PS_RF_PENDING = { pid, ...form }; return; }
+  if (PS_RF_SAVING) { PS_RF_PENDING = { pid, gen, ...form }; return; }
   PS_RF_SAVING = true;
-  let payload = { pid, ...form };
+  PS_REFRESH_SEQ += 1;
+  let payload = { pid, gen, ...form };
   let saved = false;
   try {
     while (payload) {
-      if (!PS_MODAL || PS_MODAL.pid !== payload.pid || !PS_REFRESH) { PS_RF_PENDING = null; break; }
+      if (!PS_MODAL || PS_MODAL.gen !== payload.gen || PS_MODAL.pid !== payload.pid || !PS_REFRESH) break;
       await api("/api/platform-refresh/config", {
         platform: payload.pid, quota_minutes: payload.quota_minutes, account_minutes: payload.account_minutes,
       });
+      PS_REFRESH_SEQ += 1;
       saved = true;
       payload = PS_RF_PENDING;
       PS_RF_PENDING = null;
-      if (payload && (!PS_MODAL || PS_MODAL.pid !== payload.pid)) payload = null;
+      if (payload && (!PS_MODAL || PS_MODAL.gen !== payload.gen || PS_MODAL.pid !== payload.pid)) payload = null;
     }
-    if (saved && PS_MODAL && PS_MODAL.pid === pid) {
+    if (saved && PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid) {
       toast("已自动保存");
       await psLoadRefresh(pid);
     }
   } catch (e) {
     PS_RF_PENDING = null;
-    toast("保存失败：" + (e.message || "请稍后重试"), 3600);
-    if (PS_MODAL && PS_MODAL.pid === pid) await psLoadRefresh(pid).catch(() => null);
+    if (PS_MODAL && PS_MODAL.gen === gen) toast("保存失败：" + (e.message || "请稍后重试"), 3600);
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid) await psLoadRefresh(pid).catch(() => null);
   } finally {
     PS_RF_SAVING = false;
-    if (PS_RF_PENDING && PS_MODAL && PS_MODAL.pid === PS_RF_PENDING.pid) {
+    if (PS_RF_PENDING) {
       const pending = PS_RF_PENDING; PS_RF_PENDING = null;
-      psAutoSaveRefresh(pending);
-    } else if (PS_RF_PENDING) {
-      PS_RF_PENDING = null;
+      if (PS_MODAL && PS_MODAL.gen === pending.gen && PS_MODAL.pid === pending.pid) psAutoSaveRefresh(pending);
     }
   }
 }
 function closePlatformSettings() { PS_MODAL = null; PS_SYNC = null; PS_REFRESH = null; PS_CK = null; PS_RF_PENDING = null; const m = $("#modal-pfsettings"); if (m) m.hidden = true; if (VIEW === "settings") loadSettings(true); }
 async function psLoadInfo(pid, refresh) {
+  const gen = PS_MODAL?.gen;
+  const seq = ++PS_INFO_SEQ;
   try {
     const r = await api(`/api/app-info?platform=${encodeURIComponent(pid)}${refresh ? "&refresh=1" : ""}`);
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_INFO_SEQ === seq) {
       PS_MODAL.info = r.info; PS_MODAL.loading = false; PS_MODAL.error = "";
       if (PS_TAB === "app" || PS_TAB === "account") renderPlatformSettings();
     }
   } catch (e) {
-    if (PS_MODAL && PS_MODAL.pid === pid) {
+    if (PS_MODAL && PS_MODAL.gen === gen && PS_MODAL.pid === pid && PS_INFO_SEQ === seq) {
       PS_MODAL.loading = false; PS_MODAL.error = e.message || "读取失败";
       if (PS_TAB === "app" || PS_TAB === "account") renderPlatformSettings();
     }
   }
 }
 async function psRefreshAppsCache() {
+  const seq = ++PS_APPS_SEQ;
   try {
     const r = await api("/api/apps");
-    if (r && r.apps) APPS = r.apps;
+    if (r && r.apps && PS_APPS_SEQ === seq) APPS = r.apps;
   } catch (_) {}
   if (VIEW === "accounts") renderAccounts();
 }
@@ -3159,6 +3271,7 @@ function renderPlatformSettings() {
 async function psAction(act, btn) {
   if (!PS_MODAL) return;
   const pid = PS_MODAL.pid;
+  const gen = PS_MODAL.gen;
   if (act === "tab") {
     const t = btn?.dataset?.tab || "checkin";
     if (psTabsFor(pid).some((x) => x.id === t)) {
@@ -3184,11 +3297,11 @@ async function psAction(act, btn) {
     btn.disabled = true; btn.textContent = "刷新中…";
     try {
       const r = await api("/api/platform-refresh/run", { platform: pid, kind });
-      toast(r.message || (kind === "quota" ? "配额已刷新" : "账号已刷新"), 3200);
+      if (PS_MODAL && PS_MODAL.gen === gen) toast(r.message || (kind === "quota" ? "配额已刷新" : "账号已刷新"), 3200);
       await psLoadRefresh(pid);
       if (VIEW === "accounts") { OV = await api("/api/overview"); ACC = await api("/api/accounts"); renderAccounts(); renderDash(); }
     } catch (e) {
-      toast((kind === "quota" ? "刷新配额失败：" : "刷新账号失败：") + (e.message || "请稍后重试"), 4200);
+      if (PS_MODAL && PS_MODAL.gen === gen) toast((kind === "quota" ? "刷新配额失败：" : "刷新账号失败：") + (e.message || "请稍后重试"), 4200);
       await psLoadRefresh(pid).catch(() => null);
     }
     return;
@@ -3197,8 +3310,10 @@ async function psAction(act, btn) {
     PS_MODAL.busy = "rescan"; renderPlatformSettings();
     await psLoadInfo(pid, true);
     await psRefreshAppsCache();
-    if (PS_MODAL) { PS_MODAL.busy = ""; renderPlatformSettings(); }
-    toast("已重新检测本机应用");
+    if (PS_MODAL && PS_MODAL.gen === gen) {
+      PS_MODAL.busy = ""; renderPlatformSettings();
+      toast("已重新检测本机应用");
+    }
     return;
   }
   if (act === "save-path") {
@@ -3206,22 +3321,22 @@ async function psAction(act, btn) {
     PS_MODAL.busy = "save"; renderPlatformSettings();
     try {
       const r = await api("/api/app-path", { platform: pid, path: val });
-      if (PS_MODAL) PS_MODAL.info = r.info;
+      if (PS_MODAL && PS_MODAL.gen === gen) PS_MODAL.info = r.info;
       await psRefreshAppsCache();
-      toast(val ? "应用路径已保存" : "已恢复自动检测");
-    } catch (e) { toast(e.message || "保存失败", 3600); }
-    if (PS_MODAL) { PS_MODAL.busy = ""; renderPlatformSettings(); }
+      if (PS_MODAL && PS_MODAL.gen === gen) toast(val ? "应用路径已保存" : "已恢复自动检测");
+    } catch (e) { if (PS_MODAL && PS_MODAL.gen === gen) toast(e.message || "保存失败", 3600); }
+    if (PS_MODAL && PS_MODAL.gen === gen) { PS_MODAL.busy = ""; renderPlatformSettings(); }
     return;
   }
   if (act === "clear-path") {
     PS_MODAL.busy = "clear"; renderPlatformSettings();
     try {
       const r = await api("/api/app-path", { platform: pid, path: "" });
-      if (PS_MODAL) PS_MODAL.info = r.info;
+      if (PS_MODAL && PS_MODAL.gen === gen) PS_MODAL.info = r.info;
       await psRefreshAppsCache();
-      toast("已恢复自动检测");
-    } catch (e) { toast(e.message || "操作失败", 3600); }
-    if (PS_MODAL) { PS_MODAL.busy = ""; renderPlatformSettings(); }
+      if (PS_MODAL && PS_MODAL.gen === gen) toast("已恢复自动检测");
+    } catch (e) { if (PS_MODAL && PS_MODAL.gen === gen) toast(e.message || "操作失败", 3600); }
+    if (PS_MODAL && PS_MODAL.gen === gen) { PS_MODAL.busy = ""; renderPlatformSettings(); }
     return;
   }
   if (act === "unhide") {
@@ -3230,12 +3345,12 @@ async function psAction(act, btn) {
     PS_MODAL.busy = "unhide"; renderPlatformSettings();
     try {
       await api("/api/ro/hide", { platform: pid, account_id: accId, hidden: false });
-      PS_HIDDEN = (PS_HIDDEN || []).filter((it) => it.account_id !== accId);
+      if (PS_MODAL && PS_MODAL.gen === gen) PS_HIDDEN = (PS_HIDDEN || []).filter((it) => it.account_id !== accId);
       OV = await api("/api/overview");
       ACC = await api("/api/accounts");
-      toast("已恢复显示");
-    } catch (e) { toast(e.message || "恢复失败", 3600); }
-    if (PS_MODAL) { PS_MODAL.busy = ""; renderPlatformSettings(); }
+      if (PS_MODAL && PS_MODAL.gen === gen) toast("已恢复显示");
+    } catch (e) { if (PS_MODAL && PS_MODAL.gen === gen) toast(e.message || "恢复失败", 3600); }
+    if (PS_MODAL && PS_MODAL.gen === gen) { PS_MODAL.busy = ""; renderPlatformSettings(); }
     if (VIEW === "accounts") renderAccounts();
     return;
   }
@@ -3244,24 +3359,24 @@ async function psAction(act, btn) {
     try {
       const r = await api("/api/app-path/pick", { platform: pid });
       if (r && r.ok && r.info) {
-        if (PS_MODAL) PS_MODAL.info = r.info;
+        if (PS_MODAL && PS_MODAL.gen === gen) PS_MODAL.info = r.info;
         await psRefreshAppsCache();
-        toast("已关联应用：" + (r.info.app_name || r.info.app || ""));
+        if (PS_MODAL && PS_MODAL.gen === gen) toast("已关联应用：" + (r.info.app_name || r.info.app || ""));
       }
     } catch (e) {
-      if (!/取消|cancel/i.test(e.message || "")) toast(e.message || "选择应用失败", 3600);
+      if (PS_MODAL && PS_MODAL.gen === gen && !/取消|cancel/i.test(e.message || "")) toast(e.message || "选择应用失败", 3600);
     }
-    if (PS_MODAL) { PS_MODAL.busy = ""; renderPlatformSettings(); }
+    if (PS_MODAL && PS_MODAL.gen === gen) { PS_MODAL.busy = ""; renderPlatformSettings(); }
     return;
   }
   if (act === "open") {
     if (btn) btn.disabled = true;
     try {
       const r = await api("/api/open-app", { platform: pid });
-      toast(r.via === "app" ? `已打开 ${r.name || "本机应用"}` : "已用浏览器打开官网");
+      if (PS_MODAL && PS_MODAL.gen === gen) toast(r.via === "app" ? `已打开 ${r.name || "本机应用"}` : "已用浏览器打开官网");
       await psRefreshAppsCache();
-      closePlatformSettings();
-    } catch (e) { toast(e.message || "打开失败", 3600); if (btn) btn.disabled = false; }
+      if (PS_MODAL && PS_MODAL.gen === gen) closePlatformSettings();
+    } catch (e) { if (PS_MODAL && PS_MODAL.gen === gen) toast(e.message || "打开失败", 3600); if (btn) btn.disabled = false; }
     return;
   }
   if (act === "site") {
@@ -3630,7 +3745,7 @@ async function copyLogsCurrent() {
 /* ---------------- 应用更新 ---------------- */
 let UPDATE_STATE = {
   loading: false, loaded: false, info: null, error: "", status: null,
-  requested: false,
+  requested: false, seq: 0, statusSeq: 0,
 };
 let UPDATE_POLL_TIMER = null;
 const UPDATE_FALLBACK_URL = "https://github.com/Jumerry/TokenDeck/releases/latest";
@@ -3709,20 +3824,28 @@ function renderUpdateCardDom() {
   if (!el) return;
   el.outerHTML = updateCardHtml();
 }
+function invalidateUpdateLoads() {
+  UPDATE_STATE.seq += 1;
+  UPDATE_STATE.loading = false;
+}
 async function loadUpdateInfo(force = false) {
-  if (UPDATE_STATE.loading) return UPDATE_STATE.info;
+  if (UPDATE_STATE.loading && !force) return UPDATE_STATE.info;
+  const seq = ++UPDATE_STATE.seq;
   UPDATE_STATE.loading = true;
   if (VIEW === "settings") renderUpdateCardDom();
   try {
     const info = await api(`/api/update/check${force ? "?force=1" : ""}`);
+    if (seq !== UPDATE_STATE.seq) return UPDATE_STATE.info;
     UPDATE_STATE.info = info;
     UPDATE_STATE.error = info && info.ok === false ? (info.error || "检查更新失败") : "";
     if (info?.desktop_update) { await loadUpdateStatus(); startUpdatePoll(); }
     UPDATE_STATE.loaded = true;
   } catch (e) {
+    if (seq !== UPDATE_STATE.seq) return UPDATE_STATE.info;
     UPDATE_STATE.error = e.message || "检查更新失败";
     UPDATE_STATE.loaded = true;
   }
+  if (seq !== UPDATE_STATE.seq) return UPDATE_STATE.info;
   UPDATE_STATE.loading = false;
   updateNavBadge();
   if (VIEW === "settings") renderUpdateCardDom();
@@ -3743,8 +3866,10 @@ async function updateCheckAction() {
   else toast(`当前已是最新版本 v${info.current_version || ""}`, 2800);
 }
 async function loadUpdateStatus() {
+  const seq = ++UPDATE_STATE.statusSeq;
   const previous = UPDATE_STATE.status?.status;
   const r = await api("/api/update/status");
+  if (seq !== UPDATE_STATE.statusSeq) return;
   UPDATE_STATE.status = r.state || {};
   if (UPDATE_STATE.status.status === "installing" && previous !== "installing") {
     toast("正在安装更新，TokenDeck 将自动重新打开。", 5000);
@@ -3791,7 +3916,8 @@ async function setAutoUpdate(input) {
   input.disabled = true;
   try {
     const r = await api("/api/update/config", { enabled: input.checked });
-    UPDATE_STATE.info.auto_enabled = r.enabled;
+    invalidateUpdateLoads();
+    if (UPDATE_STATE.info) UPDATE_STATE.info = { ...UPDATE_STATE.info, auto_enabled: r.enabled };
     startUpdatePoll();
   } catch (e) {
     toast(e.message || "保存自动更新设置失败", 3600);
@@ -3807,7 +3933,7 @@ async function updateOpenRelease() {
 
 /* ---------------- 设置 ---------------- */
 let SETTINGS = {
-  loaded: false, loading: false, busy: "",
+  loaded: false, loading: false, busy: "", seq: 0,
   ck: null, rf: null, sync: null,
   errCk: "", errRf: "", errSync: "",
 };
@@ -3828,9 +3954,13 @@ function setTheme(theme) {
   try { localStorage.setItem("wool-theme", cur); } catch (_) {}
   if (VIEW === "settings") renderSettings();
 }
+function invalidateSettingsLoads() {
+  SETTINGS.seq = (SETTINGS.seq || 0) + 1;
+  SETTINGS.loading = false;
+}
 async function loadSettings(force = false) {
-  if (SETTINGS.loading) return;
-  if (SETTINGS.loaded && !force) { if (VIEW === "settings") renderSettings(); return; }
+  if (!force && (SETTINGS.loading || SETTINGS.loaded)) { if (VIEW === "settings") renderSettings(); return; }
+  const seq = ++SETTINGS.seq;
   SETTINGS.loading = true;
   if (VIEW === "settings") renderSettings();
   const wrap = (p) => p.then((d) => ({ ok: true, d })).catch((e) => ({ ok: false, e: e.message || "读取失败" }));
@@ -3840,13 +3970,16 @@ async function loadSettings(force = false) {
       wrap(api("/api/platform-refresh/config")),
       wrap(api("/api/sessions/sync-config")),
     ]);
+    if (seq !== SETTINGS.seq) return;
     if (ck.ok) { SETTINGS.ck = ck.d; SETTINGS.errCk = ""; } else SETTINGS.errCk = ck.e;
     if (rf.ok) { SETTINGS.rf = rf.d; SETTINGS.errRf = ""; } else SETTINGS.errRf = rf.e;
     if (sy.ok) { SETTINGS.sync = sy.d; SETTINGS.errSync = ""; } else SETTINGS.errSync = sy.e;
     SETTINGS.loaded = true;
   } finally {
-    SETTINGS.loading = false;
-    if (VIEW === "settings") renderSettings();
+    if (seq === SETTINGS.seq) {
+      SETTINGS.loading = false;
+      if (VIEW === "settings") renderSettings();
+    }
   }
 }
 function setShowCkErr(msg) {
@@ -3866,6 +3999,7 @@ async function setSaveCheckin() {
   if (!Number.isInteger(retries) || retries < 0 || retries > 10) { setShowCkErr("失败重试次数需为 0–10 的整数"); return; }
   if (!Number.isInteger(interval) || interval < 1 || interval > 240) { setShowCkErr("重试间隔需为 1–240 分钟的整数"); return; }
   SETTINGS.busy = "ck";
+  invalidateSettingsLoads();
   const btn = document.querySelector('[data-set-act="ck-save"]');
   if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
   try {
@@ -3873,6 +4007,7 @@ async function setSaveCheckin() {
     const payload = { enabled, window_start: ws, window_end: we, max_retries: retries, retry_interval: interval };
     if (xhxOpen) payload.xhx_claim_auto_open = !!xhxOpen.checked;
     const r = await api("/api/checkin/config", payload);
+    invalidateSettingsLoads();
     if (r.config) { SETTINGS.ck = r.config; fillCheckinSettings(r.config); }
     [TASKS, ACC, OV] = await Promise.all([
       api("/api/tasks").catch(() => TASKS),
@@ -3911,11 +4046,13 @@ async function setApplyRefreshAll() {
   const pids = PS_REFRESH_PLATFORMS.filter((pid) => plats[pid]);
   if (!pids.length) { toast("暂无可配置的平台"); return; }
   SETTINGS.busy = "rf";
+  invalidateSettingsLoads();
   renderSettings();
   try {
     const results = await Promise.all(pids.map((pid) => api("/api/platform-refresh/config", {
       platform: pid, quota_minutes: q.value, account_minutes: a.value,
     }).then(() => ({ ok: true })).catch((e) => ({ ok: false, error: e.message || "失败" }))));
+    invalidateSettingsLoads();
     const failed = results.filter((x) => !x.ok);
     if (failed.length) toast(`已应用 ${results.length - failed.length} 个平台，失败 ${failed.length} 个：${failed[0].error}`, 4200);
     else toast("已应用到全部平台");
@@ -3930,9 +4067,11 @@ async function setApplyRefreshAll() {
 async function setSaveSync(enabled) {
   if (!SETTINGS.sync || SETTINGS.busy) return;
   SETTINGS.busy = "sync-toggle";
+  invalidateSettingsLoads();
   renderSettings();
   try {
     const r = await api("/api/sessions/sync-config", { enabled: !!enabled });
+    invalidateSettingsLoads();
     SETTINGS.sync = r;
     SESS = null;
     toast(r && r.enabled ? "已开启会话同步" : "已关闭会话同步");
@@ -3945,9 +4084,11 @@ async function setSaveSync(enabled) {
 async function setSyncNowAll() {
   if (!SETTINGS.sync || SETTINGS.busy) return;
   SETTINGS.busy = "sync-now";
+  invalidateSettingsLoads();
   renderSettings();
   try {
     const r = await api("/api/sessions/sync-now", { platform: "all" });
+    invalidateSettingsLoads();
     const moved = Number(r.moved_total || 0);
     if (r.ok === false) toast(r.error || "会话同步失败", 4000);
     else if (r.changed || moved) toast(`会话同步完成，共处理 ${moved} 个会话`);
@@ -5693,6 +5834,7 @@ document.addEventListener("click", async (e) => {
       return;
     }
     if (act === "open-app") { openPlatform(actBtn.dataset.pf, actBtn); return; }
+    if (act === "switch-account") { switchWorkbuddyAccount(actBtn); return; }
     if (act === "pf-refresh") { refreshPlatform(actBtn.dataset.pf, actBtn, act); return; }
     if (act === "ro-refresh") { refreshRoAccount(actBtn); return; }
     if (act === "ro-checkin") { checkinRoAccount(actBtn); return; }
@@ -6098,6 +6240,12 @@ setInterval(async () => {
     UI_POLLING = false;
   }
 }, 30000);
+setInterval(() => {
+  if (!document.hidden) updateResetCountdowns();
+}, 30000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) updateResetCountdowns();
+});
 /* ===================== 弹窗滚动隔离：打开弹窗时锁定外层页面，并阻止滚轮/触摸滚动穿透 ===================== */
 (function initModalScrollGuard() {
   const root = document.documentElement;

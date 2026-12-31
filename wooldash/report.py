@@ -139,6 +139,7 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
                 "remaining": remaining,
                 "total": cap,
                 "monthly": monthly,
+                "reset_at": (monthly or {}).get("reset_at") or (monthly or {}).get("expire_at"),
                 "next_expiry": trae.earliest_expiry(detail),
                 "error": m.get("last_error") if invalid else None,
                 "checked_at": int(time.time()),
@@ -590,19 +591,24 @@ def _ro_account_view(r: dict, scope, direct: bool, _ck, plat: str = "", acct_met
     status = q.get("status")
     if status != "invalid" and isinstance(ck, dict) and ck.get("status") == "invalid":
         status = "invalid"
+    monthly = q.get("monthly") if isinstance(q.get("monthly"), dict) else None
+    reset_at = q.get("reset_at") or ""
+    monthly_reset = (monthly or {}).get("reset_at") or (monthly or {}).get("expire_at") or ""
+    if monthly_reset and (not reset_at or len(str(monthly_reset)) > len(str(reset_at))):
+        reset_at = monthly_reset
     return {"id": r["account_id"], "name": r["name"], "plan": r["plan"],
             "current": bool(is_current),
             "alias": m.get("alias") or "", "tag": m.get("tag") or "",
             "remaining": rem,
             "total": q.get("total"),
-            "monthly": q.get("monthly") if isinstance(q.get("monthly"), dict) else None,
+            "monthly": monthly,
             "next_expiry": q.get("next_expiry"),
             "status": status,
             "plan_note": str(raw.get("planNote") or "") if status not in ("invalid", "error", "failed") else "",
             "packages": pkgs,
             "quota_status": status,
             "quota_updated_at": q.get("updated_at"),
-            "reset_at": q.get("reset_at"),
+            "reset_at": reset_at,
             "checkin_supported": bool(scope) or direct,
             "checkin": ck}
 

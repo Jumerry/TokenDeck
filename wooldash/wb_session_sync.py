@@ -920,10 +920,14 @@ def _pin_id(item) -> str:
 
 
 def _transfer_local_pins(config_dir: str, db_path: str, source_uids: list[str],
-                         target_uid: str, backup: _TransferBackup) -> int:
+                         target_uid: str, backup: _TransferBackup,
+                         source_enterprises: dict[str, str] | None = None,
+                         target_enterprise_id: str = "") -> int:
     source_pins: list[dict] = []
     for src in source_uids:
-        src_ent = _account_enterprise_id(config_dir, src)
+        src_ent = _safe_component((source_enterprises or {}).get(src))
+        if not src_ent:
+            src_ent = _account_enterprise_id(config_dir, src)
         for p in _pin_paths_for_uid(config_dir, src, src_ent):
             if not os.path.isfile(p):
                 continue
@@ -948,7 +952,9 @@ def _transfer_local_pins(config_dir: str, db_path: str, source_uids: list[str],
     if not source_pins:
         return 0
 
-    target_ent = _account_enterprise_id(config_dir, target_uid)
+    target_ent = _safe_component(target_enterprise_id)
+    if not target_ent:
+        target_ent = _account_enterprise_id(config_dir, target_uid)
     target_paths = _pin_paths_for_uid(config_dir, target_uid, target_ent)
     primary = target_paths[0] if target_paths else os.path.join(
         _storage_root(config_dir), f"user-{target_uid}-{target_ent or 'personal'}", "global", "conversations.json"
@@ -1519,7 +1525,9 @@ def _empty_sync_result(platform: str, enabled: bool, target: str, meta: dict, re
 
 
 def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled: bool,
-                                meta: dict, prev: str, home: str) -> dict:
+                                meta: dict, prev: str, home: str,
+                                target_enterprise_id: str = "",
+                                source_enterprise_id: str = "") -> dict:
     config_dir, db_path, _ = _workbuddy_paths(home, platform)
     sources = _candidate_source_uids(platform, target, prev, home)
     if not sources:
@@ -1553,7 +1561,15 @@ def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled
         pins_added = 0
         pin_error = ""
         try:
-            pins_added = _transfer_local_pins(config_dir, db_path, sources, target, backup)
+            source_enterprises: dict[str, str] = {}
+            known_source = _valid_uid(prev)
+            known_source_ent = _safe_component(source_enterprise_id)
+            if known_source and known_source_ent:
+                source_enterprises[known_source] = known_source_ent
+            pins_added = _transfer_local_pins(
+                config_dir, db_path, sources, target, backup,
+                source_enterprises=source_enterprises,
+                target_enterprise_id=target_enterprise_id)
         except Exception as exc:
             pin_error = str(exc)
 
@@ -1706,7 +1722,8 @@ def _sync_codebuddy_locked(platform: str, target: str, reason: str, enabled: boo
 
 
 def _sync_family_platform(platform: str, target_uid: str = "", reason: str = "account_switch",
-                          force: bool = False) -> dict:
+                          force: bool = False, target_enterprise_id: str = "",
+                          source_enterprise_id: str = "") -> dict:
     if platform not in SYNC_PLATFORMS:
         return {"ok": False, "error": "不支持的同步平台"}
     with _SYNC_LOCK:
@@ -1734,17 +1751,25 @@ def _sync_family_platform(platform: str, target_uid: str = "", reason: str = "ac
         prev = _valid_uid(meta["platforms"][platform].get("last_uid"))
         home = _home()
         if platform in ("workbuddy", "workbuddy_ai"):
-            return _sync_workbuddy_like_locked(platform, target, reason, enabled, meta, prev, home)
+            return _sync_workbuddy_like_locked(
+                platform, target, reason, enabled, meta, prev, home,
+                target_enterprise_id=target_enterprise_id,
+                source_enterprise_id=source_enterprise_id)
         return _sync_codebuddy_locked(platform, target, reason, enabled, meta, prev, home)
 
 
 def sync_workbuddy_sessions(target_uid: str = "", reason: str = "account_switch",
-                            force: bool = False, platform: str = "workbuddy") -> dict:
+                            force: bool = False, platform: str = "workbuddy",
+                            target_enterprise_id: str = "",
+                            source_enterprise_id: str = "") -> dict:
     """同步指定 WorkBuddy 系列平台的本地会话到当前账号 uid。
     platform 可为 workbuddy / workbuddy_ai / codebuddy_cn / codebuddy，或 all。"""
     if platform == "all":
         return sync_all_sessions(reason=reason, force=force)
-    return _sync_family_platform(platform, target_uid=target_uid, reason=reason, force=force)
+    return _sync_family_platform(
+        platform, target_uid=target_uid, reason=reason, force=force,
+        target_enterprise_id=target_enterprise_id,
+        source_enterprise_id=source_enterprise_id)
 
 
 def sync_all_sessions(reason: str = "manual", force: bool = True) -> dict:

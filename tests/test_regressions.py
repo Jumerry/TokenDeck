@@ -61,6 +61,16 @@ class MergeAndQuotaTests(_support.IsolatedCase):
         ok = cockpit.merge_quota_result(oldq, {"status": "available", "remaining": 80}, 456)
         self.assertEqual(ok["remaining"], 80)
 
+    def test_ro_account_view_reset_at_prefers_monthly_time(self) -> None:
+        view = report._ro_account_view(
+            {"account_id": "a1", "name": "A", "plan": "免费版",
+             "quota": {"status": "available", "reset_at": "2027-01-17",
+                       "monthly": {"label": "基础体验包", "remaining": 0, "total": 0,
+                                   "expire_at": "2027-01-17 00:00"}}},
+            "", True, lambda r: {}, "huaweiyundao")
+        self.assertEqual(view["reset_at"], "2027-01-17 00:00")
+        self.assertEqual(view["monthly"]["expire_at"], "2027-01-17 00:00")
+
     def test_report_sync_failure_preserves_saved_balance(self) -> None:
         conn = store.connect()
         try:

@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 
-from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, xiaohuanxiong
+from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, wb_switch, xiaohuanxiong
 from .local_http import LoopbackHTTPServer
 
 def _resolve_web_dir() -> str:
@@ -270,6 +270,9 @@ class Handler(BaseHTTPRequestHandler):
                 for a in accounts.list_accounts(conn):
                     m = ameta.get(f"{a['platform']}::{a['id']}") or {}
                     item = {**a, "alias": m.get("alias") or "", "tag": m.get("tag") or ""}
+                    cd = item.get("credit_detail") if isinstance(item.get("credit_detail"), dict) else {}
+                    monthly = cd.get("monthly") if isinstance(cd.get("monthly"), dict) else {}
+                    item["reset_at"] = cd.get("reset_at") or monthly.get("reset_at") or monthly.get("expire_at") or None
                     item["current"] = report.account_is_current(
                         item.get("platform"), item.get("id"), item.get("uid"), current_uids)
                     managed.append(item)
@@ -946,6 +949,32 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, **res,
                             "error": res.get("error") or res.get("message") or "签到失败",
                             "auth": bool(res.get("auth") or res.get("status") == "invalid")}, 400)
+            return
+
+        if path == "/api/wb/switch":
+            plat = str(payload.get("platform") or "").strip()
+            acc_id = str(payload.get("account_id") or "").strip()
+            if not plat or not acc_id:
+                self._json({"ok": False, "error": "缺少平台或账号参数"}, 400)
+                return
+            conn = store.connect()
+            try:
+                app_paths = _app_overrides(conn)
+            finally:
+                conn.close()
+            res = wb_switch.switch_account(
+                plat, acc_id,
+                app_override=app_paths.get(plat),
+                launch=payload.get("launch", True) is not False,
+            )
+            if res.get("ok"):
+                msg = res.get("message") or "切换完成"
+                if res.get("warning"):
+                    msg += f"（{res.get('warning')}）"
+                _rt_log(f"[WorkBuddy 切号] {plat}/{acc_id}：{msg}")
+            else:
+                _rt_log(f"[WorkBuddy 切号] {plat}/{acc_id} 失败：{res.get('error') or '未知错误'}")
+            self._json(res, 200 if res.get("ok") else 400)
             return
 
         if path == "/api/wb/checkin-all":

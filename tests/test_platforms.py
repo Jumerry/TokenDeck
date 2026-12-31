@@ -508,6 +508,10 @@ class WorkBuddyTests(_support.IsolatedCase):
         self.assertEqual(pkg["expiresAtMs"], int(end_dt.replace(microsecond=0).timestamp() * 1000))
         self.assertEqual(data["monthly"]["remaining"], 40.0)
         self.assertEqual(data["monthly"]["total"], 100.0)
+        self.assertEqual(data["monthly"]["reset_at"], data["monthly"]["expire_at"])
+        sq = cockpit.summarize_quota("workbuddy_ai", {"quota": {
+            "data": data, "status": "available", "updatedAt": 1}})
+        self.assertEqual(sq["reset_at"], data["monthly"]["expire_at"])
 
         # 月度包优先展示 CycleResetTime（计费重置），而非更晚的 CycleEndTime
         rec_reset = {
@@ -519,6 +523,17 @@ class WorkBuddyTests(_support.IsolatedCase):
         data2 = cockpit._wb_resource_wrap("workbuddy", {"id": "a2"}, [rec_reset])["quota"]["data"]
         self.assertEqual(data2["packages"][0]["expiresAtMs"],
                          int(reset_dt.replace(microsecond=0).timestamp() * 1000))
+        self.assertEqual(data2["monthly"]["reset_at"], reset_str[:16])
+        sq2 = cockpit.summarize_quota("workbuddy", {"quota": {
+            "data": data2, "status": "available", "updatedAt": 1}})
+        self.assertEqual(sq2["reset_at"], reset_str[:16])
+        # 只有日期的 resetDate 不覆盖月度基础包带时间的重置时间
+        sq3 = cockpit.summarize_quota("huaweiyundao", {"quota": {"data": {
+            "resetDate": "2027-01-17",
+            "monthly": {"label": "基础体验包", "remaining": 0, "total": 0,
+                        "expire_at": "2027-01-17 00:00", "reset_at": "2027-01-17 00:00"},
+        }, "status": "available", "updatedAt": 1}})
+        self.assertEqual(sq3["reset_at"], "2027-01-17 00:00")
 
         # 兼容新版 resources 结构与摘要 Packages 兜底
         body_wrap = {"code": 0, "data": {"data": {"resources": [{

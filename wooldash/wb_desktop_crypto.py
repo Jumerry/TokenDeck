@@ -258,9 +258,22 @@ def get_key(international: bool = False, force: bool = False) -> bytes | None:
         return None
 
 
+_ROOT_TOKEN_FIELDS = ("accessToken", "access_token", "token", "refreshToken", "refresh_token")
+_ACCOUNT_SECRET_FIELDS = ("phoneNumber", "departmentFullName", "nickname")
+
+
 def _is_wrapper(obj) -> bool:
     return (isinstance(obj, dict) and len(obj) == 2 and obj.get("$wbEncrypted") == 1
             and isinstance(obj.get("envelope"), str))
+
+
+def has_encrypted_marker(value) -> bool:
+    """是否包含 ``$wbEncrypted`` 键（含格式异常的信封，用于写入前安全判断）。"""
+    if isinstance(value, dict):
+        return "$wbEncrypted" in value or any(has_encrypted_marker(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_encrypted_marker(v) for v in value)
+    return False
 
 
 def contains_encrypted_wrapper(value) -> bool:
@@ -343,6 +356,84 @@ def decode_session(value, international: bool = False):
         except Exception:
             return None
     return None
+
+
+def _seal_wrapper(plaintext: str, key: bytes) -> dict:
+    key_id = hashlib.sha256(key).hexdigest()[:16]
+    nonce = os.urandom(12)
+    sealed = aesgcm.encrypt(key, nonce, plaintext.encode("utf-8"), _aad(key_id))
+    split = len(sealed) - 16
+    envelope = {
+        "suite": 1,
+        "keyId": key_id,
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "authTag": base64.b64encode(sealed[split:]).decode("ascii"),
+        "ciphertext": base64.b64encode(sealed[:split]).decode("ascii"),
+    }
+    payload = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return {"$wbEncrypted": 1, "envelope": base64.b64encode(payload).decode("ascii")}
+
+
+def _seal_field(value: dict, name: str, key: bytes) -> None:
+    if name not in value:
+        return
+    field = value.get(name)
+    if isinstance(field, str):
+        value[name] = _seal_wrapper(field, key)
+    elif field is not None:
+        raise ValueError(f"encrypted field {name} is not a string")
+
+
+def _seal_account(value: dict, key: bytes) -> None:
+    for name in _ACCOUNT_SECRET_FIELDS:
+        _seal_field(value, name, key)
+
+
+def _encode_tree(value, key: bytes):
+    encoded = copy.deepcopy(value)
+    if not isinstance(encoded, dict):
+        raise ValueError("session must be a JSON object")
+    if has_encrypted_marker(encoded):
+        raise ValueError("session already contains encrypted fields")
+    auth = encoded.get("auth")
+    if isinstance(auth, dict):
+        for name in ("accessToken", "refreshToken"):
+            _seal_field(auth, name, key)
+    account = encoded.get("account")
+    if isinstance(account, dict):
+        _seal_account(account, key)
+    for name in ("accounts", "allAccounts"):
+        items = encoded.get(name)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    _seal_account(item, key)
+    return encoded
+
+
+def encode_session(value, template=None, international: bool = False):
+    """按官方桌面端格式加密会话字段。
+
+    国内版：auth / account / accounts / allAccounts 的敏感字段加密；若模板根级
+    令牌原本是加密信封，则保持根级令牌加密布局（不新增原本没有的根级令牌）。
+    国际版：只加密上述嵌套字段，不处理根级令牌。
+    """
+    edition = bool(international)
+    if has_encrypted_marker(value):
+        raise ValueError("session already contains encrypted fields")
+    key = get_key(edition)
+    if not key:
+        raise RuntimeError("无法读取 WorkBuddy 官方加密密钥，请确认已安装官方客户端")
+    encoded = _encode_tree(value, key)
+    if not edition and isinstance(template, dict):
+        for name in _ROOT_TOKEN_FIELDS:
+            if has_encrypted_marker(template.get(name)):
+                _seal_field(encoded, name, key)
+    return encoded
+
+
+def encode_for_edition(value, international: bool = False):
+    return encode_session(value, template=None, international=international)
 
 
 def clear_cache() -> None:

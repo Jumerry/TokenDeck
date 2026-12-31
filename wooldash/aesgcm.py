@@ -92,6 +92,25 @@ def _ghash(h: int, aad: bytes, ct: bytes) -> bytes:
     return y.to_bytes(16, "big")
 
 
+def encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes = b"") -> bytes:
+    """AES-256-GCM 加密；返回 ciphertext||tag（tag 为末尾 16 字节）。"""
+    if len(key) != 32 or len(nonce) != 12:
+        raise ValueError("参数长度无效")
+    rk = _expand_key(key)
+    h = int.from_bytes(_encrypt_block(rk, b"\x00" * 16), "big")
+    s0 = _encrypt_block(rk, nonce + b"\x00\x00\x00\x01")
+    out = bytearray()
+    ctr = 2
+    for i in range(0, len(plaintext), 16):
+        ks = _encrypt_block(rk, nonce + ctr.to_bytes(4, "big"))
+        chunk = plaintext[i:i + 16]
+        out.extend(a ^ b for a, b in zip(chunk, ks))
+        ctr += 1
+    ct = bytes(out)
+    tag = bytes(a ^ b for a, b in zip(s0, _ghash(h, aad, ct)))
+    return ct + tag
+
+
 def decrypt(key: bytes, nonce: bytes, ciphertext: bytes, aad: bytes = b"") -> bytes:
     """AES-256-GCM 解密；ciphertext 需包含末尾 16 字节 tag。"""
     if len(key) != 32 or len(nonce) != 12 or len(ciphertext) < 16:

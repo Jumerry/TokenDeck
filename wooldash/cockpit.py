@@ -473,6 +473,7 @@ def _monthly_summary(pkgs: list[dict]) -> dict | None:
            "total": round(total, 2) if has_total else None}
     if dts:
         out["expire_at"] = min(dts).strftime("%Y-%m-%d %H:%M")
+        out["reset_at"] = out["expire_at"]
     return out
 
 
@@ -836,6 +837,13 @@ def summarize_quota(platform: str, raw: dict) -> dict:
             out["reset_at"] = datetime.fromtimestamp(rst).strftime("%Y-%m-%d %H:%M")
         elif d.get("resetDate"):
             out["reset_at"] = str(d["resetDate"])[:16].replace("T", " ")
+        # 月度基础包的重置时间往往比 resetDate（仅日期）更精确，优先使用带时间的值。
+        monthly_reset = ""
+        if monthly:
+            monthly_reset = str(monthly.get("reset_at") or monthly.get("expire_at") or "").strip()
+        if monthly_reset and (
+                not out.get("reset_at") or len(monthly_reset) > len(str(out.get("reset_at") or ""))):
+            out["reset_at"] = monthly_reset[:16].replace("T", " ")
     return out
 
 
