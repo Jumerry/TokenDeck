@@ -13,7 +13,9 @@ try:
 except ImportError:
     import _support
 
-from wooldash import account_switch, codearts_crypto, codebuddy_switch, store, wb, wb_switch
+from wooldash import (
+    account_switch, codearts_crypto, codebuddy_switch, store, wb, wb_session_sync, wb_switch,
+)
 
 
 class CodeBuddySwitchTests(_support.IsolatedCase):
@@ -28,6 +30,8 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
             mock.patch.object(codebuddy_switch, "_crypto_platform", return_value="darwin"),
             mock.patch.object(wb_switch, "_resolve_app_path", return_value=None),
             mock.patch.object(wb, "_ensure_token", return_value=False),
+            mock.patch.object(wb_session_sync, "_home", return_value=self.home),
+            mock.patch.object(wb_session_sync, "_codebuddy_running_platforms", return_value=set()),
         ]
         for p in self._patches:
             p.start()
@@ -277,6 +281,70 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
         self.assertTrue(os.path.isfile(os.path.join(res["backup"], "state.vscdb")))
         if os.name != "nt":
             self.assertEqual(os.stat(res["backup"]).st_mode & 0o777, 0o700)
+
+    def _write_catalog(self, uid: str) -> str:
+        catalog = wb_session_sync._codebuddy_catalog_db_path(self.home)
+        _support.make_sqlite(
+            catalog,
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT, "
+            "revision INTEGER, deleted_at INTEGER);"
+            f"INSERT INTO conversations VALUES ('c1', '{uid}', 1, NULL);",
+        )
+        return catalog
+
+    def _catalog_owner(self, catalog: str) -> str:
+        con = sqlite3.connect(catalog)
+        try:
+            return str(con.execute("SELECT user_id FROM conversations WHERE id='c1'").fetchone()[0])
+        finally:
+            con.close()
+
+    def test_switch_migrates_codebuddy_catalog_sessions(self) -> None:
+        platform = "codebuddy_cn"
+        old_uid = "old-uid-sync"
+        new_uid = "new-uid-sync"
+        self._write_state_db(platform, self._native_session(old_uid, "o", "r"), old_uid)
+        self._save_account(platform, old_uid)
+        acc_id = self._save_account(platform, new_uid)
+        catalog = self._write_catalog(old_uid)
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue((res.get("session_sync") or {}).get("moved_total", 0) >= 1, res)
+        self.assertEqual(self._catalog_owner(catalog), new_uid)
+
+    def test_switch_respects_session_sync_disabled(self) -> None:
+        platform = "codebuddy_cn"
+        old_uid = "old-uid-sync-off"
+        new_uid = "new-uid-sync-off"
+        self._write_state_db(platform, self._native_session(old_uid, "o", "r"), old_uid)
+        self._save_account(platform, old_uid)
+        acc_id = self._save_account(platform, new_uid)
+        catalog = self._write_catalog(old_uid)
+        wb_session_sync.set_sync_config(False)
+        res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("session_sync"), {})
+        self.assertEqual(self._catalog_owner(catalog), old_uid)
+
+    def test_switch_aborts_and_rolls_back_when_session_sync_fails(self) -> None:
+        platform = "codebuddy_cn"
+        old_uid = "old-uid-sync-fail"
+        new_uid = "new-uid-sync-fail"
+        db_path = self._write_state_db(platform, self._native_session(old_uid, "o", "r"), old_uid)
+        self._save_account(platform, old_uid)
+        acc_id = self._save_account(platform, new_uid)
+        shared_paths = codebuddy_switch._shared_auth_paths(platform)
+        before_db = self._read_bytes(db_path)
+        with mock.patch.object(wb_session_sync, "sync_workbuddy_sessions",
+                               return_value={"ok": False, "error": "catalog locked"}):
+            res = codebuddy_switch.switch_account(platform, acc_id, launch=False)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("catalog locked", res.get("error") or "")
+        self.assertEqual(self._read_bytes(db_path), before_db)
+        for path in shared_paths:
+            self.assertFalse(os.path.exists(path), path)
+        meta = wb_session_sync._sync_meta_load()
+        self.assertEqual(meta["platforms"][platform]["last_uid"], "")
 
     def test_unsupported_platform_is_rejected(self) -> None:
         res = codebuddy_switch.switch_account("workbuddy", "acc", launch=False)

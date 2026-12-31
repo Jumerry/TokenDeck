@@ -1128,37 +1128,17 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
 
     # 登录文件已成功切换后再迁移本地会话：写入失败（例如并发修改）时不会出现
     # 会话已迁移、登录态却仍是原账号的不一致状态。
-    session_sync = None
-    meta = wb_session_sync._sync_meta_load()
-    meta_changed = False
-    prev_meta_uid = ""
-    if bool(meta.get("enabled", True)):
-        try:
-            pmeta = meta["platforms"].setdefault(platform, {"last_uid": "", "last_sync": None})
-            prev_meta_uid = _safe_uid(pmeta.get("last_uid"))
-            if source_uid and source_uid != uid and source_uid != prev_meta_uid:
-                pmeta["last_uid"] = source_uid
-                wb_session_sync._sync_meta_save(meta)
-                meta_changed = True
-            session_sync = wb_session_sync.sync_workbuddy_sessions(
-                target_uid=uid, reason="account_switch", force=True, platform=platform,
-                target_enterprise_id=raw_enterprise, source_enterprise_id=source_eid)
-        except Exception as exc:
-            session_sync = {"ok": False, "error": str(exc)}
-        if not isinstance(session_sync, dict) or not session_sync.get("ok"):
-            err = (session_sync or {}).get("error") if isinstance(session_sync, dict) else "未知错误"
-            if meta_changed:
-                try:
-                    meta2 = wb_session_sync._sync_meta_load()
-                    meta2["platforms"].setdefault(platform, {})["last_uid"] = prev_meta_uid
-                    wb_session_sync._sync_meta_save(meta2)
-                except Exception:
-                    pass
-            rollback_ok = _rollback_switch(auth_path, marker_path, existing, marker_before, content)
-            message = f"切换已中止：本地会话同步失败：{err or '未知错误'}"
-            if not rollback_ok:
-                message += "；恢复原登录信息失败，请从备份恢复"
-            return _abort(message, backup_dir)
+    session_sync = wb_session_sync.sync_after_switch(
+        platform, uid, source_uid,
+        target_enterprise_id=raw_enterprise, source_enterprise_id=source_eid)
+    if session_sync is not None and (
+            not isinstance(session_sync, dict) or not session_sync.get("ok")):
+        err = (session_sync or {}).get("error") if isinstance(session_sync, dict) else "未知错误"
+        rollback_ok = _rollback_switch(auth_path, marker_path, existing, marker_before, content)
+        message = f"切换已中止：本地会话同步失败：{err or '未知错误'}"
+        if not rollback_ok:
+            message += "；恢复原登录信息失败，请从备份恢复"
+        return _abort(message, backup_dir)
 
     wb.clear_cache(platform)
     try:

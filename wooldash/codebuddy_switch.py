@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 
-from . import aesgcm, ospaths, report, sessions, store, wb, wb_switch, winapi
+from . import aesgcm, ospaths, report, sessions, store, wb, wb_session_sync, wb_switch, winapi
 from .backup_retention import backup_base_dir
 
 PLATFORMS = ("codebuddy_cn", "codebuddy")
@@ -577,6 +577,18 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
     except SwitchError as exc:
         return _abort(str(exc))
 
+    def _restore_login() -> bool:
+        try:
+            _restore_file_set(db_path, db_snapshot)
+            for path in shared_paths:
+                if path in shared_snapshot:
+                    _write_private(path, shared_snapshot[path])
+                elif os.path.exists(path):
+                    os.remove(path)
+            return True
+        except Exception:
+            return False
+
     try:
         backup_dir = _backup(platform, db_path, shared_paths)
     except Exception as exc:
@@ -610,21 +622,18 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
             if _session_uid(obj) != uid:
                 raise SwitchError("写入共享登录文件后 UID 校验失败")
     except Exception as exc:
-        try:
-            _restore_file_set(db_path, db_snapshot)
-            for path in shared_paths:
-                if path in shared_snapshot:
-                    _write_private(path, shared_snapshot[path])
-                else:
-                    try:
-                        if os.path.exists(path):
-                            os.remove(path)
-                    except OSError:
-                        pass
-            rollback_ok = True
-        except Exception:
-            rollback_ok = False
+        rollback_ok = _restore_login()
         message = str(exc) if isinstance(exc, SwitchError) else f"校验 WorkBuddy Code 登录态失败：{exc}"
+        if not rollback_ok:
+            message += "；恢复原登录态失败，请从备份恢复"
+        return _abort(message, backup_dir)
+
+    session_sync = wb_session_sync.sync_after_switch(platform, uid, old_uid)
+    if session_sync is not None and (
+            not isinstance(session_sync, dict) or not session_sync.get("ok")):
+        err = (session_sync or {}).get("error") if isinstance(session_sync, dict) else "未知错误"
+        rollback_ok = _restore_login()
+        message = f"切换已中止：本地会话同步失败：{err or '未知错误'}"
         if not rollback_ok:
             message += "；恢复原登录态失败，请从备份恢复"
         return _abort(message, backup_dir)
@@ -669,6 +678,7 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
         "stopped": stopped,
         "launched": launched,
         "backup": backup_dir,
+        "session_sync": wb_switch._session_sync_summary(session_sync, uid),
         "warning": "；".join(warnings),
         "message": f"已切换到「{name}」并重启客户端" if launched else f"已切换到「{name}」",
     }

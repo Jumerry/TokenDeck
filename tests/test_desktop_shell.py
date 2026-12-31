@@ -32,7 +32,9 @@ class DesktopShellTests(unittest.TestCase):
             '"codebuddy_cn", "codebuddy", "trae_cn"]',
             js,
         )
-        self.assertIn('const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai"]', js)
+        self.assertIn(
+            'const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"]',
+            js)
         self.assertIn('api("/api/accounts/switch", { platform: pf, account_id: acc })', js)
         self.assertIn('act === "switch-account"', js)
         self.assertNotIn("WB_SWITCH_PLATFORMS", js)

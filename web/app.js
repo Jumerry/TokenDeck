@@ -20,8 +20,8 @@ let LOGIN = { id: null, url: null, timer: null, closeTimer: null, gen: 0, mode: 
 const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 // 支持从本工具直接写入本机客户端登录态并切换的桌面端平台
 const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", "codebuddy_cn", "codebuddy", "trae_cn"];
-// 仅 WorkBuddy 桌面端支持切号时迁移本地会话
-const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai"];
+// WorkBuddy 系列（含 WorkBuddy Code 国内 / 国际版）切号时迁移本地会话
+const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 // 可直接读取官方客户端本地登录文件的平台；其它平台的“本机账号导入”走 Cockpit 备份数据。
 const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong"];
 const COCKPIT_IMPORT_PLATFORMS = ["trae_cn", "minimaxcode", ...OAUTH_PLATFORMS];

@@ -2,7 +2,7 @@
 ; 由 GitHub Actions windows-latest 在打包 PyInstaller onedir 后调用 ISCC 编译
 #define MyAppName "TokenDeck"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.9"
+  #define MyAppVersion "0.4.10"
 #endif
 #define MyAppPublisher "Jumerry"
 #define MyAppURL "https://github.com/Jumerry/TokenDeck"

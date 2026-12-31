@@ -37,12 +37,13 @@
 | TRAE 国内版切号 | `storage.json` 重写 `iCubeAuthInfo://icube.cloudide`（`tc` 信封）、`iCubeAuthInfo://icube-dc:<device_id>` 设备密钥与 `usertag`（合并 uid→cn），清理旧账号身份字段；补齐 `trae._icube_encrypt_text` 与 `p256_public_pem_from_private_pem`。 |
 | 应用名跨区域修正 | `apps.py` 中 `workbuddy_ai` / `trae_cn` / `codebuddy_cn` 不再误匹配另一端客户端；Windows 应用索引增加去空格归一匹配。 |
 | 观察项（0.4.8 已交付） | 前端额度卡片展示配额重置倒计时；设置页异步自动刷新 / 保存增加会话代次校验（stale-response 防护）。 |
+| 切号会话同步补全（0.4.10） | 对照 Cockpit：WorkBuddy 四端切号同步本地会话（`wb_session_sync.sync_after_switch`）；WorkBuddy Code 切号补齐 `CodeBuddyExtension` 正文、`codebuddy.db` Catalog 与旧版 vscdb 迁移，失败回滚登录态；TRAE 会话共享（Cockpit 已显式关闭）与 MiniMax（无会话共享）不适用。 |
 
-### 0.4.9 实际复测（macOS arm64，CPython 3.9.6）
+### 0.4.9 – 0.4.10 实际复测（macOS arm64，CPython 3.9.6）
 
 | 检查项 | 结果 |
 | --- | --- |
-| 自动化测试套件 | **212 个用例：209 通过 + 3 跳过**（Windows 专属 DPAPI / PowerShell 桌面更新用例） |
+| 自动化测试套件 | **215 个用例：212 通过 + 3 跳过**（Windows 专属 DPAPI / PowerShell 桌面更新用例） |
 | 跨平台兼容性冒烟（`scripts/compat_smoke.py`） | **36 / 36 通过** |
 | 前端语法 / Swift 解析 / 静态编译 | `node --check web/app.js`、`swiftc -parse app/main.swift`、`compileall`、`pyflakes` 全部通过 |
 | 本机真实客户端切号验证 | WorkBuddy（Jumerry ↔ 137****0201）与 WorkBuddy Code 国内版切号成功，写入后回读复核通过 |

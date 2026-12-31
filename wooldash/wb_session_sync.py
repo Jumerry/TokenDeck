@@ -1772,6 +1772,46 @@ def sync_workbuddy_sessions(target_uid: str = "", reason: str = "account_switch"
         source_enterprise_id=source_enterprise_id)
 
 
+def sync_after_switch(platform: str, target_uid: str, source_uid: str = "", *,
+                      target_enterprise_id: str = "",
+                      source_enterprise_id: str = "") -> dict | None:
+    """切号写入登录态后立即同步本地会话；未开启会话同步时返回 None。
+
+    共享 Catalog（WorkBuddy Code 国内 / 国际版）只有在检测到“已切号”时才会迁移，
+    因此在调用同步前先把该平台的 last_uid 设为来源账号；同步失败时恢复原值，由
+    调用方回滚登录态。
+    """
+    meta = _sync_meta_load()
+    if not bool(meta.get("enabled", True)):
+        return None
+    target = _valid_uid(target_uid)
+    source = _valid_uid(source_uid)
+    meta_changed = False
+    prev_meta_uid = ""
+    try:
+        pmeta = meta["platforms"].setdefault(platform, {"last_uid": "", "last_sync": None})
+        prev_meta_uid = _valid_uid(pmeta.get("last_uid"))
+        if source and source != target and source != prev_meta_uid:
+            pmeta["last_uid"] = source
+            _sync_meta_save(meta)
+            meta_changed = True
+        res = sync_workbuddy_sessions(
+            target_uid=target, reason="account_switch", force=True, platform=platform,
+            target_enterprise_id=target_enterprise_id,
+            source_enterprise_id=source_enterprise_id)
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+    if not isinstance(res, dict) or not res.get("ok"):
+        if meta_changed:
+            try:
+                meta2 = _sync_meta_load()
+                meta2["platforms"].setdefault(platform, {})["last_uid"] = prev_meta_uid
+                _sync_meta_save(meta2)
+            except Exception:
+                pass
+    return res
+
+
 def sync_all_sessions(reason: str = "manual", force: bool = True) -> dict:
     """同步全部 WorkBuddy / WorkBuddy Code 平台。"""
     results: dict[str, dict] = {}
