@@ -220,7 +220,8 @@ class TraeSwitchTests(_support.IsolatedCase):
         res = trae_switch.switch_account(acc_id, launch=False)
         self.assertTrue(res.get("ok"), res)
         self.assertTrue(os.path.isfile(os.path.join(res["backup"], "storage.json")))
-        self.assertEqual(os.stat(res["backup"]).st_mode & 0o777, 0o700)
+        if os.name != "nt":
+            self.assertEqual(os.stat(res["backup"]).st_mode & 0o777, 0o700)
 
     def test_account_switch_dispatch_routes_trae(self) -> None:
         with mock.patch.object(trae_switch, "switch_account", return_value={"ok": True}) as fn:

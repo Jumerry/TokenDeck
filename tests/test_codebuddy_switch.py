@@ -275,7 +275,8 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
         self.assertTrue(res.get("ok"), res)
         self.assertTrue(os.path.isdir(res["backup"]))
         self.assertTrue(os.path.isfile(os.path.join(res["backup"], "state.vscdb")))
-        self.assertEqual(os.stat(res["backup"]).st_mode & 0o777, 0o700)
+        if os.name != "nt":
+            self.assertEqual(os.stat(res["backup"]).st_mode & 0o777, 0o700)
 
     def test_unsupported_platform_is_rejected(self) -> None:
         res = codebuddy_switch.switch_account("workbuddy", "acc", launch=False)
