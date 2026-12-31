@@ -38,6 +38,7 @@
 | 应用名跨区域修正 | `apps.py` 中 `workbuddy_ai` / `trae_cn` / `codebuddy_cn` 不再误匹配另一端客户端；Windows 应用索引增加去空格归一匹配。 |
 | 观察项（0.4.8 已交付） | 前端额度卡片展示配额重置倒计时；设置页异步自动刷新 / 保存增加会话代次校验（stale-response 防护）。 |
 | 切号会话同步补全（0.4.10） | 对照 Cockpit：WorkBuddy 四端切号同步本地会话（`wb_session_sync.sync_after_switch`）；WorkBuddy Code 切号补齐 `CodeBuddyExtension` 正文、`codebuddy.db` Catalog 与旧版 vscdb 迁移，失败回滚登录态；TRAE 会话共享（Cockpit 已显式关闭）与 MiniMax（无会话共享）不适用。 |
+| 打开按钮默认切号（0.4.11） | 移除账号卡片独立「切换账号」按钮，可切号平台的卡片「打开」按钮在目标账号非当前账号时默认先写入登录态（WorkBuddy 四端按设置同步会话）并启动客户端；当前账号 / `already_current` 直接打开客户端；不再弹切换确认框。 |
 
 ### 0.4.9 – 0.4.10 实际复测（macOS arm64，CPython 3.9.6）
 

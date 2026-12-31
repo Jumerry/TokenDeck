@@ -36,10 +36,17 @@ class DesktopShellTests(unittest.TestCase):
             'const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"]',
             js)
         self.assertIn('api("/api/accounts/switch", { platform: pf, account_id: acc })', js)
-        self.assertIn('act === "switch-account"', js)
+        self.assertIn('if (act === "open-app") { openAccount(actBtn); return; }', js)
         self.assertNotIn("WB_SWITCH_PLATFORMS", js)
-        # 托管账号（TRAE 国内版）也要渲染切号按钮
-        self.assertEqual(js.count('data-act="switch-account"'), 2)
+        # 不再渲染独立切号按钮：可切号平台的账号卡片「打开」按钮默认先切号再启动。
+        self.assertNotIn('data-act="switch-account"', js)
+        self.assertNotIn('act === "switch-account"', js)
+        self.assertNotIn("SWITCH_SVG", js)
+        # 两类卡片（托管 / 只读）的「打开」按钮都带 data-acc 条件输出（当前账号不输出）
+        self.assertEqual(js.count('${canSwitch ? ` data-acc='), 2)
+        self.assertEqual(js.count('data-act="open-app"'), 2)
+        # 接口返回 already_current 时回退为直接打开客户端
+        self.assertIn("if (r.already_current)", js)
 
     def test_platform_app_names_do_not_cross_regions(self) -> None:
         from wooldash import apps

@@ -695,7 +695,6 @@ const RO_DETAIL_SVG = `<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10
 const KEY_SVG = `<svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L19 4M15.5 7.5l2.5 2.5M12.5 10.5l2 2"/></svg>`;
 const COPY_SVG = `<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>`;
 const PLAY_SVG = `<svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>`;
-const SWITCH_SVG = `<svg viewBox="0 0 24 24"><path d="M4 8h13M14 5l3 3-3 3M20 16H7M10 13l-3 3 3 3"/></svg>`;
 const REFRESH_SVG = `<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></svg>`;
 const TASK_SVG = `<svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></svg>`;
 const PLUS_SVG = `<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>`;
@@ -777,17 +776,21 @@ async function openPlatform(pid, btn) {
   if (btn && document.body.contains(btn)) btn.disabled = false;
 }
 
-async function switchAccount(btn) {
+// 卡片「打开」按钮：可切号且非当前账号时，默认先切换客户端登录态再启动；当前账号直接打开
+async function openAccount(btn) {
   const pf = btn.dataset.pf || "";
   const acc = btn.dataset.acc || "";
-  const name = btn.dataset.name || "该账号";
-  if (!pf || !acc) { toast("缺少账号信息"); return; }
-  const appName = appDisplayName(pf) || platformMetaOf(pf).label;
-  const syncHint = SESSION_SYNC_SWITCH_PLATFORMS.includes(pf) ? "，并按当前设置同步本地会话" : "";
-  if (!confirm(`切换到「${name}」？\n\n将关闭并重启本机 ${appName} 客户端，写入目标账号登录态${syncHint}。`)) return;
+  if (!pf) return;
+  if (!acc || !SWITCH_PLATFORMS.includes(pf)) { await openPlatform(pf, btn); return; }
   btn.disabled = true; btn.classList.add("is-loading");
   try {
     const r = await api("/api/accounts/switch", { platform: pf, account_id: acc });
+    if (r.already_current) {
+      btn.classList.remove("is-loading");
+      await openPlatform(pf, btn);
+      return;
+    }
+    const name = btn.dataset.name || "该账号";
     const parts = [r.message || `已切换到「${name}」`];
     if (r.session_sync && r.session_sync.moved_total) parts.push(`已同步 ${r.session_sync.moved_total} 个会话`);
     if (r.warning) parts.push(r.warning);
@@ -1223,6 +1226,11 @@ function renderAccounts() {
       : (total != null ? "无固定到期时间" : "");
     const dispName = a.alias || a.name || "TRAE 账号";
     const isCurrent = !!a.current;
+    const canSwitch = SWITCH_PLATFORMS.includes(a.platform) && !isCurrent && !!a.id;
+    const syncHint = SESSION_SYNC_SWITCH_PLATFORMS.includes(a.platform) ? "并同步本地会话" : "";
+    const openTitle = canSwitch
+      ? `打开并切换到「${dispName}」（写入客户端登录态${syncHint}）`
+      : `打开 ${appDisplayName(a.platform) || meta.label}`;
     const curBadge = isCurrent ? `<span class="cur-badge" title="本机客户端当前正在使用的账号">当前使用</span>` : "";
     return `<div class="q-card q-card-managed ${invalid ? "bad" : ""}${isCurrent ? " q-card-current" : ""}" data-id="${a.id}">
       <div class="q-top">
@@ -1245,8 +1253,7 @@ function renderAccounts() {
       <div class="m-actions">
         <button class="m-detail-btn" type="button" data-act="credit-detail" title="查看额度明细">${RO_DETAIL_SVG}<span>额度明细</span></button>
         <div class="card-actions">
-          ${SWITCH_PLATFORMS.includes(a.platform) ? `<button class="card-action-btn" type="button" data-act="switch-account" data-pf="${esc(a.platform)}" data-acc="${esc(a.id || "")}" data-name="${esc(dispName)}" ${isCurrent ? "disabled" : ""} title="${isCurrent ? "当前正在使用该账号" : "切换到此账号（写入客户端登录态并重启）"}">${SWITCH_SVG}</button>` : ""}
-          <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(a.platform)}" title="打开 ${esc(appDisplayName(a.platform) || meta.label)}">${PLAY_SVG}</button>
+          <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(a.platform)}"${canSwitch ? ` data-acc="${esc(a.id)}" data-name="${esc(dispName)}"` : ""} title="${esc(openTitle)}">${PLAY_SVG}</button>
           <button class="card-action-btn" type="button" data-act="credits" title="刷新额度与签到状态">${REFRESH_SVG}</button>
           ${invalid
             ? ""
@@ -1281,6 +1288,11 @@ function renderAccounts() {
     const dispName = a.alias || a.name || "—";
     const ckDone = ["success", "already_checked"].includes(a.checkin?.status);
     const isCurrent = !!a.current;
+    const canSwitch = SWITCH_PLATFORMS.includes(pid) && !isCurrent && !!a.id;
+    const syncHint = SESSION_SYNC_SWITCH_PLATFORMS.includes(pid) ? "并同步本地会话" : "";
+    const openTitle = canSwitch
+      ? `打开并切换到「${dispName}」（写入客户端登录态${syncHint}）`
+      : `打开 ${appDisplayName(pid) || cg?.label || meta.label}`;
     const curBadge = isCurrent ? `<span class="cur-badge" title="本机客户端当前正在使用的账号">当前使用</span>` : "";
     return `<div class="q-card q-card-managed q-card-ro ${invalid || failed ? "bad" : ""}${isCurrent ? " q-card-current" : ""}">
       <div class="q-top">
@@ -1305,8 +1317,7 @@ function renderAccounts() {
       <div class="m-actions">
         <button class="m-detail-btn" type="button" data-act="ro-detail" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" title="查看额度明细">${RO_DETAIL_SVG}<span>额度明细</span></button>
         <div class="card-actions">
-          ${SWITCH_PLATFORMS.includes(pid) ? `<button class="card-action-btn" type="button" data-act="switch-account" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(dispName)}" ${isCurrent ? "disabled" : ""} title="${isCurrent ? "当前正在使用该账号" : "切换到此账号（写入客户端登录态并重启）"}">${SWITCH_SVG}</button>` : ""}
-          <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(pid)}" title="打开 ${esc(appDisplayName(pid) || cg?.label || meta.label)}">${PLAY_SVG}</button>
+          <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(pid)}"${canSwitch ? ` data-acc="${esc(a.id)}" data-name="${esc(dispName)}"` : ""} title="${esc(openTitle)}">${PLAY_SVG}</button>
           <button class="card-action-btn" type="button" data-act="ro-refresh" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" title="刷新额度与签到状态">${REFRESH_SVG}</button>
           ${invalid
             ? `<button class="card-action-btn warn" type="button" disabled title="登录已失效，请重新登录对应客户端">${CAL_SVG}</button>`
@@ -5837,8 +5848,7 @@ document.addEventListener("click", async (e) => {
       }
       return;
     }
-    if (act === "open-app") { openPlatform(actBtn.dataset.pf, actBtn); return; }
-    if (act === "switch-account") { switchAccount(actBtn); return; }
+    if (act === "open-app") { openAccount(actBtn); return; }
     if (act === "pf-refresh") { refreshPlatform(actBtn.dataset.pf, actBtn, act); return; }
     if (act === "ro-refresh") { refreshRoAccount(actBtn); return; }
     if (act === "ro-checkin") { checkinRoAccount(actBtn); return; }
