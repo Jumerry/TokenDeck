@@ -11,7 +11,7 @@
   <img alt="backend" src="https://img.shields.io/badge/backend-Python%203.9%2B%20%C2%B7%20stdlib-3776ab?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="frontend" src="https://img.shields.io/badge/frontend-Vanilla%20JS%20%C2%B7%20Zero%20Deps-f59e0b?style=flat-square&amp;logo=javascript&amp;logoColor=black">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square">
-  <img alt="version" src="https://img.shields.io/badge/version-0.4.11-6366f1?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.4.12-6366f1?style=flat-square">
 </p>
 
 [功能特性](#-功能特性) · [已接入平台](#-已接入平台) · [快速开始](#-快速开始) · [桌面端与发布](#-桌面端与发布) · [架构一览](#-架构一览) · [安全与隐私](#-安全与隐私) · [文档](#-文档)
@@ -104,7 +104,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 ```bash
 ./app/build.sh                        # 编译原生壳 + 内置后端 -> dist/TokenDeck.app（需 PyInstaller）
 open dist/TokenDeck.app               # 启动：拉起本地后端并打开原生窗口
-./app/build_macos_release.sh 0.4.11   # 生成 release/TokenDeck-0.4.11-macOS-{arm64,x86_64}.{zip,dmg}
+./app/build_macos_release.sh 0.4.12   # 生成 release/TokenDeck-0.4.12-macOS-{arm64,x86_64}.{zip,dmg}
 ```
 
 - **原生壳**：Swift + WKWebView，按芯片分别构建 **arm64 / x86_64 单架构包**，最低 macOS 14.0；关闭窗口即退出并结束后端；后端异常退出时壳自动拉起；默认端口 8765 被占用时自动在 **8765–8784** 选择空闲端口。

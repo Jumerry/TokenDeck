@@ -8,9 +8,11 @@ WorkBuddy 5.x 将会话正文按 UID 存放在
 1. 复制/合并会话正文、工作区索引、recent.json 与辅助目录（check-point /
    file-tree / plan-task / genie-cache / connectors）；
 2. 仅重映射本地且未删除的 ``sessions``（``transport='local'`` 且
-   ``deleted_at IS NULL OR deleted_at = -1``）以及未删除的 ``spaces``，
-   云缓存行与已删除记录保持原归属；
-3. 修复 5.12+ JOIN spaces 过滤导致的孤儿 ``space_id``；
+   ``deleted_at IS NULL OR deleted_at = -1``）以及未删除的本地 ``spaces``，
+   云缓存行与已删除记录保持原归属；目标账号已有同键本地空间时直接复用
+   （对齐 Cockpit ``matching_local_spaces``），不产生重复工作区；
+3. 重映射会话的 ``space_id`` 到复用/已有目标空间，其余孤儿引用置空
+   （修复 5.12+ JOIN spaces 过滤导致的会话不可见）；
 4. 重映射旧版 ``codebuddy-sessions.vscdb`` 中 ``session:*`` 记录的 ``userId``；
 5. 合并 ``~/.workbuddy/storage/user-<uid>-*/conversations.json`` 里的置顶项；
 6. 兼容旧版 ``sidebar-list-snapshot.json`` / ``startup-route.json`` 快照。
@@ -220,6 +222,14 @@ def _copy_dir_recursive(src: str, dst: str) -> None:
         shutil.copy2(src, dst)
     else:
         raise RuntimeError(f"不支持的 WorkBuddy 会话文件类型: {src}")
+
+
+def _same_directory(a: str, b: str) -> bool:
+    """判断两个路径是否指向同一目录（Windows 联接 / 符号链接共享目录场景）。"""
+    try:
+        return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _copy_dir_atomic(src: str, dst: str) -> None:
@@ -532,6 +542,10 @@ def _sync_history_between_accounts(ext_dir: str, source_uid: str, target_uid: st
         return out
     dst_outer = os.path.join(ext_dir, target_uid)
     _reject_symlink(dst_outer)
+    # 账号目录若通过 Windows 联接指向同一份历史（客户端“共享本地空间”），
+    # 再合并只会原地复制，直接跳过文件层，仅保留数据库归属重映射。
+    if _same_directory(src_outer, dst_outer):
+        return out
     for ide_name in sorted(os.listdir(src_outer)):
         ide_src = os.path.join(src_outer, ide_name)
         if not os.path.isdir(ide_src) or os.path.islink(ide_src):
@@ -543,6 +557,8 @@ def _sync_history_between_accounts(ext_dir: str, source_uid: str, target_uid: st
         dst_ide = os.path.join(ext_dir, target_uid, ide_name)
         _reject_symlink(dst_ide)
         dst_acct = os.path.join(dst_ide, target_uid)
+        if _same_directory(src_acct, dst_acct):
+            continue
         for ws_name in sorted(os.listdir(src_history)):
             src_ws = os.path.join(src_history, ws_name)
             if not os.path.isdir(src_ws) or os.path.islink(src_ws):
@@ -582,10 +598,66 @@ def _has_table(con: sqlite3.Connection, table: str) -> bool:
     ).fetchone()[0] == 1
 
 
+def _matching_local_spaces(con: sqlite3.Connection, sp_cols: set[str],
+                           source_uids: list[str], target_uid: str,
+                           tabs: set[str]) -> dict[str, str] | None:
+    """对齐 Cockpit `matching_local_spaces`：复用目标账号已有的同键本地空间。
+
+    同键 = 同一设备、名称、来源类型、主/建目录与目录列表。命中时来源空间不再搬移，
+    其余同键来源空间改指向它，避免切号往返后出现重复工作区。结构不满足时返回 None，
+    调用方退回整体搬移来源空间。
+    """
+    needed = {"transport", "device_id", "name", "primary_folder_path",
+              "create_folder_path", "source_kind", "status", "created_at"}
+    if not needed.issubset(sp_cols) or "space_folders" not in tabs:
+        return None
+    if not {"space_id", "path"}.issubset(_table_columns(con, "space_folders")):
+        return None
+    ph = ",".join("?" for _ in source_uids)
+    active = f" AND {_ACTIVE_DELETED_SQL}" if "deleted_at" in sp_cols else ""
+    rows = con.execute(
+        f"SELECT id, user_id, device_id, name, source_kind, created_at, "
+        f"COALESCE(primary_folder_path, create_folder_path) AS folder "
+        f"FROM spaces WHERE (user_id IN ({ph}) OR user_id = ?) "
+        f"AND transport = 'local' AND status = 'active'{active} "
+        f"AND COALESCE(primary_folder_path, create_folder_path, '') != ''",
+        list(source_uids) + [target_uid],
+    ).fetchall()
+    if not rows:
+        return {}
+    ids = [str(r[0]) for r in rows]
+    paths: dict[str, list[str]] = {}
+    for i in range(0, len(ids), 400):
+        chunk = ids[i:i + 400]
+        ph2 = ",".join("?" for _ in chunk)
+        for sid, path in con.execute(
+                f"SELECT space_id, path FROM space_folders WHERE space_id IN ({ph2}) "
+                f"ORDER BY space_id, path", chunk):
+            paths.setdefault(str(sid), []).append(str(path))
+    groups: dict[tuple, list[tuple]] = {}
+    for r in rows:
+        sid = str(r[0])
+        key = (r[2], r[3], r[4], r[6], tuple(paths.get(sid, ())))
+        created = r[5] if isinstance(r[5], (int, float)) and not isinstance(r[5], bool) else float("-inf")
+        owner = str(r[1])
+        groups.setdefault(key, []).append((0 if owner == target_uid else 1, created, sid, owner))
+    mapping: dict[str, str] = {}
+    for items in groups.values():
+        items.sort()
+        dest = items[0][2]
+        for _, _, sid, owner in items:
+            if sid != dest and owner != target_uid:
+                mapping[sid] = dest
+    return mapping
+
+
 def _remap_workbuddy_db(db_path: str, source_uids: list[str], target_uid: str,
                         backup: _TransferBackup) -> dict:
     out = {"sessions": 0, "spaces": 0, "orphan_space_ids": 0}
     if not db_path or not os.path.isfile(db_path) or not source_uids:
+        return out
+    source_uids = [uid for uid in dict.fromkeys(source_uids) if uid and uid != target_uid]
+    if not source_uids:
         return out
     con = _sqlite_connect(db_path)
     try:
@@ -598,20 +670,36 @@ def _remap_workbuddy_db(db_path: str, source_uids: list[str], target_uid: str,
             return out
         s_active = _ACTIVE_DELETED_SQL if "deleted_at" in s_cols else "1=1"
         s_local = " AND transport = 'local'" if "transport" in s_cols else ""
-        sp_active = _ACTIVE_DELETED_SQL if "deleted_at" in sp_cols else "1=1"
         ph = ",".join("?" for _ in source_uids)
-        args = list(source_uids) + [target_uid]
 
+        space_map: dict[str, str] | None = None
+        if "spaces" in tabs and {"id", "user_id"}.issubset(sp_cols) and "space_id" in s_cols:
+            space_map = _matching_local_spaces(con, sp_cols, source_uids, target_uid, tabs)
+        reuse = space_map is not None
+
+        sp_where = ""
+        sp_args: list = []
+        if "spaces" in tabs and {"id", "user_id"}.issubset(sp_cols):
+            clauses = [f"user_id IN ({ph})", "user_id != ?"]
+            sp_args = list(source_uids) + [target_uid]
+            if "deleted_at" in sp_cols:
+                clauses.append(_ACTIVE_DELETED_SQL)
+            if "transport" in sp_cols:
+                clauses.append("transport = 'local'")
+            if reuse and space_map:
+                excluded = sorted(space_map)
+                clauses.append(f"id NOT IN ({','.join('?' for _ in excluded)})")
+                sp_args.extend(excluded)
+            sp_where = " AND ".join(clauses)
+
+        sess_where = f"user_id IN ({ph}) AND user_id != ? AND {s_active}{s_local}"
+        sess_args = list(source_uids) + [target_uid]
         session_updates = con.execute(
-            f"SELECT EXISTS(SELECT 1 FROM sessions WHERE user_id IN ({ph}) AND user_id != ? "
-            f"AND {s_active}{s_local})", args
+            f"SELECT EXISTS(SELECT 1 FROM sessions WHERE {sess_where})", sess_args
         ).fetchone()[0] == 1
-        space_updates = False
-        if "spaces" in tabs and "user_id" in sp_cols:
-            space_updates = con.execute(
-                f"SELECT EXISTS(SELECT 1 FROM spaces WHERE user_id IN ({ph}) AND user_id != ? "
-                f"AND {sp_active})", args
-            ).fetchone()[0] == 1
+        space_updates = bool(sp_where) and con.execute(
+            f"SELECT EXISTS(SELECT 1 FROM spaces WHERE {sp_where})", sp_args
+        ).fetchone()[0] == 1
         if not session_updates and not space_updates:
             return out
 
@@ -621,27 +709,47 @@ def _remap_workbuddy_db(db_path: str, source_uids: list[str], target_uid: str,
         try:
             if con.execute("PRAGMA data_version").fetchone()[0] != data_version:
                 raise RuntimeError("WorkBuddy 会话数据库已被其他进程修改，请重试")
-            if session_updates:
-                cur = con.execute(
-                    f"UPDATE sessions SET user_id = ? WHERE user_id IN ({ph}) AND user_id != ? "
-                    f"AND {s_active}{s_local}", [target_uid] + args
-                )
-                out["sessions"] = cur.rowcount or 0
             if space_updates:
                 cur = con.execute(
-                    f"UPDATE spaces SET user_id = ? WHERE user_id IN ({ph}) AND user_id != ? "
-                    f"AND {sp_active}", [target_uid] + args
+                    f"UPDATE spaces SET user_id = ? WHERE {sp_where}",
+                    [target_uid] + sp_args
                 )
                 out["spaces"] = cur.rowcount or 0
-            # 5.12+ 客户端用 JOIN spaces 过滤会话；清理刚搬来的会话的孤儿 space_id。
-            if "spaces" in tabs and "space_id" in s_cols:
-                cur = con.execute(
-                    f"UPDATE sessions SET space_id = NULL WHERE user_id = ? AND {s_active} "
-                    f"AND space_id IS NOT NULL AND space_id != '-1' "
-                    f"AND NOT EXISTS (SELECT 1 FROM spaces sp WHERE sp.id = sessions.space_id "
-                    f"AND sp.user_id = ?)", (target_uid, target_uid)
-                )
-                out["orphan_space_ids"] = cur.rowcount or 0
+            if session_updates:
+                if "space_id" in s_cols and "spaces" in tabs:
+                    # 5.12+ 客户端用 JOIN spaces 过滤会话：复用同键目标空间，
+                    # 保留目标账号已有空间引用，其余孤儿引用置空（对齐 Cockpit）。
+                    target_spaces = {
+                        str(r[0]) for r in con.execute(
+                            "SELECT id FROM spaces WHERE user_id = ?"
+                            + (f" AND {_ACTIVE_DELETED_SQL}" if "deleted_at" in sp_cols else ""),
+                            (target_uid,),
+                        )
+                    }
+                    rows = con.execute(
+                        f"SELECT id, space_id FROM sessions WHERE {sess_where}", sess_args
+                    ).fetchall()
+                    for sid, old_space in rows:
+                        if old_space is None or str(old_space) in ("", "-1"):
+                            new_space = old_space
+                        elif space_map and str(old_space) in space_map:
+                            new_space = space_map[str(old_space)]
+                        elif str(old_space) in target_spaces:
+                            new_space = old_space
+                        else:
+                            new_space = None
+                            out["orphan_space_ids"] += 1
+                        con.execute(
+                            "UPDATE sessions SET user_id = ?, space_id = ? WHERE id = ?",
+                            (target_uid, new_space, sid),
+                        )
+                        out["sessions"] += 1
+                else:
+                    cur = con.execute(
+                        f"UPDATE sessions SET user_id = ? WHERE {sess_where}",
+                        [target_uid] + sess_args
+                    )
+                    out["sessions"] = cur.rowcount or 0
             con.execute("COMMIT")
         except Exception:
             try:
