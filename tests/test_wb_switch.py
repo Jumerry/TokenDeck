@@ -843,7 +843,7 @@ class WorkBuddySwitchApiTests(_support.IsolatedCase):
         self.assertEqual(code, 400)
         self.assertIn("缺少", json.loads(raw).get("error") or "")
 
-        with mock.patch.object(server.wb_switch, "switch_account",
+        with mock.patch.object(server.account_switch, "switch_account",
                                return_value={"ok": True, "message": "已切换"}) as sw:
             code, raw = self._req("POST", "/api/wb/switch",
                                   {"platform": "workbuddy", "account_id": "acc"})
@@ -852,12 +852,21 @@ class WorkBuddySwitchApiTests(_support.IsolatedCase):
         sw.assert_called_once_with(
             "workbuddy", "acc", app_override=None, launch=True)
 
-        with mock.patch.object(server.wb_switch, "switch_account",
+        with mock.patch.object(server.account_switch, "switch_account",
                                return_value={"ok": False, "error": "登录已失效"}):
             code, raw = self._req("POST", "/api/wb/switch",
                                   {"platform": "workbuddy", "account_id": "acc"})
         self.assertEqual(code, 400)
         self.assertIn("失效", json.loads(raw).get("error") or "")
+
+    def test_accounts_switch_route_uses_unified_dispatch(self) -> None:
+        with mock.patch.object(server.account_switch, "switch_account",
+                               return_value={"ok": True, "message": "已切换"}) as sw:
+            code, raw = self._req("POST", "/api/accounts/switch",
+                                  {"platform": "codebuddy_cn", "account_id": "acc-cn"})
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw).get("ok"))
+        sw.assert_called_once_with("codebuddy_cn", "acc-cn", app_override=None, launch=True)
 
 
 if __name__ == "__main__":

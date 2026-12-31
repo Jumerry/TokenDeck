@@ -40,7 +40,7 @@ for arch in $ARCHS; do
   # 校验：壳与内置后端均只包含目标架构，且不混入另一架构
   SHELL_ARCHS="$(lipo -archs "$APP_DIR/Contents/MacOS/TokenDeck")"
   if [ "$SHELL_ARCHS" != "$arch" ]; then
-    echo "ERROR: 原生壳架构与目标不符（期望 $arch，实际 $SHELL_ARCHS）" >&2
+    echo "ERROR: 原生壳架构与目标不符（期望 ${arch}，实际 ${SHELL_ARCHS}）" >&2
     exit 1
   fi
   BACKEND="$APP_DIR/Contents/Resources/wool/backend/macos-$arch/TokenDeckBackend"
@@ -50,7 +50,7 @@ for arch in $ARCHS; do
   fi
   BACKEND_ARCHS="$(lipo -archs "$BACKEND")"
   if [ "$BACKEND_ARCHS" != "$arch" ]; then
-    echo "ERROR: 内置后端架构与目标不符（期望 $arch，实际 $BACKEND_ARCHS）" >&2
+    echo "ERROR: 内置后端架构与目标不符（期望 ${arch}，实际 ${BACKEND_ARCHS}）" >&2
     exit 1
   fi
   if [ "$arch" = "arm64" ]; then OTHER="x86_64"; else OTHER="arm64"; fi

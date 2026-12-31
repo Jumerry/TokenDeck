@@ -15,13 +15,14 @@ import webbrowser
 
 # 平台 → (候选 .app 名称, 官网兜底地址)
 PLATFORM_APPS = {
-    "trae_cn": (["Trae CN.app", "Trae.app"], "https://www.trae.cn/"),
+    # 不同区域客户端是独立应用，不能用国际版作为国内版的兜底，否则切号会误关另一端。
+    "trae_cn": (["Trae CN.app"], "https://www.trae.cn/"),
     "trae": (["Trae.app"], "https://www.trae.ai/"),
-    "trae_solo_cn": (["Trae Solo CN.app", "Trae CN.app"], "https://www.trae.cn/"),
-    "codebuddy_cn": (["WorkBuddy Code CN.app", "WorkBuddy Code.app", "CodeBuddy CN.app"], "https://www.codebuddy.cn/"),
-    "codebuddy": (["WorkBuddy Code.app", "CodeBuddy.app"], "https://www.codebuddy.ai/"),
+    "trae_solo_cn": (["Trae Solo CN.app"], "https://www.trae.cn/"),
+    "codebuddy_cn": (["WorkBuddy Code CN.app"], "https://www.codebuddy.cn/"),
+    "codebuddy": (["CodeBuddy.app", "WorkBuddy Code.app"], "https://www.codebuddy.ai/"),
     "workbuddy": (["WorkBuddy.app"], "https://www.workbuddy.cn/"),
-    "workbuddy_ai": (["WorkBuddy AI.app", "WorkBuddy.app"], "https://www.workbuddy.ai/"),
+    "workbuddy_ai": (["WorkBuddy AI.app", "WorkBuddyAI.app"], "https://www.workbuddy.ai/"),
     "qoder": (["Qoder IDE.app", "Qoder.app"], "https://qoder.com/"),
     "qoder_cn": (["Qoder CN.app", "Qoder IDE.app", "Qoder.app"], "https://qoder.cn/"),
     "minimaxcode": (["MiniMax Code.app", "MiniMax.app"], "https://agent.minimax.cn/"),
@@ -125,6 +126,13 @@ def _find_app_windows(names: list[str]) -> str | None:
         hit = idx.get(b.lower() + ".lnk") or idx.get(b.lower() + ".exe")
         if hit:
             return hit
+    # 快捷方式 / 可执行文件名可能省略空格（如 "WorkBuddyCodeCN.exe"），按字母数字归一后再匹配一次。
+    wanted = {"".join(ch for ch in b.lower() if ch.isalnum()) for b in bases}
+    wanted.discard("")
+    for key, path in idx.items():
+        stem = os.path.splitext(key)[0]
+        if "".join(ch for ch in stem.lower() if ch.isalnum()) in wanted:
+            return path
     return None
 
 

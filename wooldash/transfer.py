@@ -381,7 +381,8 @@ def _merge_one(conn: sqlite3.Connection, c: dict, now: int, source: str) -> dict
         "device_key": c.get("device_key") or "",
         "extra": {"source": source,
                   "cockpit_id": (c.get("cockpit_id") if str(source).startswith("cockpit") else None),
-                  "api_host": "https://api.trae.cn", "plan_type": c.get("plan") or ""},
+                  "api_host": "https://api.trae.cn", "plan_type": c.get("plan") or "",
+                  "refresh_expires_at": int(c.get("refresh_expires_at") or 0)},
     }
     if existing:
         # JSON 导入可能只带 access token：保留旧 refresh/设备信息，避免覆盖后无法续期。

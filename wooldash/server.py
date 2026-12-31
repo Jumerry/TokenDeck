@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 
-from . import accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, wb_switch, xiaohuanxiong
+from . import account_switch, accounts, apps, cockpit, convert, huaweiyundao, logs as logs_mod, mm, mm_oauth, oauth_login, platform_refresh, report, scheduler, sessions, store, trae, transfer, updater, wb, xiaohuanxiong
 from .local_http import LoopbackHTTPServer
 
 def _resolve_web_dir() -> str:
@@ -951,7 +951,7 @@ class Handler(BaseHTTPRequestHandler):
                             "auth": bool(res.get("auth") or res.get("status") == "invalid")}, 400)
             return
 
-        if path == "/api/wb/switch":
+        if path in ("/api/wb/switch", "/api/accounts/switch"):
             plat = str(payload.get("platform") or "").strip()
             acc_id = str(payload.get("account_id") or "").strip()
             if not plat or not acc_id:
@@ -962,7 +962,7 @@ class Handler(BaseHTTPRequestHandler):
                 app_paths = _app_overrides(conn)
             finally:
                 conn.close()
-            res = wb_switch.switch_account(
+            res = account_switch.switch_account(
                 plat, acc_id,
                 app_override=app_paths.get(plat),
                 launch=payload.get("launch", True) is not False,
@@ -971,9 +971,9 @@ class Handler(BaseHTTPRequestHandler):
                 msg = res.get("message") or "切换完成"
                 if res.get("warning"):
                     msg += f"（{res.get('warning')}）"
-                _rt_log(f"[WorkBuddy 切号] {plat}/{acc_id}：{msg}")
+                _rt_log(f"[账号切换] {plat}/{acc_id}：{msg}")
             else:
-                _rt_log(f"[WorkBuddy 切号] {plat}/{acc_id} 失败：{res.get('error') or '未知错误'}")
+                _rt_log(f"[账号切换] {plat}/{acc_id} 失败：{res.get('error') or '未知错误'}")
             self._json(res, 200 if res.get("ok") else 400)
             return
 

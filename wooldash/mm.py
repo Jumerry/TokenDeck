@@ -139,20 +139,30 @@ def local_auth_dir() -> str:
     return os.path.expanduser("~/.minimax/auth")
 
 
+def _region_from_auth_path(path: str) -> str:
+    """由客户端命名空间路径推断工具内 region（目录用 cn / en，工具内用 cn / intl）。"""
+    parts = [p.lower() for p in os.path.normpath(path).split(os.sep)]
+    if len(parts) >= 3:
+        raw = parts[-3]
+        if raw in ("en", "intl", "international", "global"):
+            return "intl"
+        if raw == "cn":
+            return "cn"
+    if any(p in ("intl", "international", "global") for p in parts):
+        return "intl"
+    return "cn"
+
+
 def _local_auth_files() -> list[tuple[str, str]]:
     """返回 [(auth.json 路径, region)]；region 取自 auth/prod/<region>/mcode-public 路径。"""
     env = os.environ.get("MINIMAX_AUTH_JSON")
     if env:
         p = os.path.expanduser(env)
-        return [(p, "intl" if "intl" in p.split(os.sep) else "cn")] if os.path.isfile(p) else []
+        return [(p, _region_from_auth_path(p))] if os.path.isfile(p) else []
     home = os.path.expanduser("~")
     out: list[tuple[str, str]] = []
     for path in sorted(glob.glob(os.path.join(home, ".minimax", "auth", "*", "*", "mcode-public", "auth.json"))):
-        parts = path.split(os.sep)
-        region = str(parts[-3]).lower() if len(parts) >= 3 else "cn"
-        if region not in ("cn", "intl"):
-            region = "cn"
-        out.append((path, region))
+        out.append((path, _region_from_auth_path(path)))
     return out
 
 
@@ -184,6 +194,23 @@ def _local_identity(region: str) -> dict:
     return {}
 
 
+def _imported_identity_by_token() -> dict[str, dict]:
+    """access_token / refresh_token → 已导入账号，用于补齐 auth.json 未保存的身份信息。"""
+    out: dict[str, dict] = {}
+    try:
+        rows = _imported()
+    except Exception:
+        return out
+    for row in rows:
+        if not (row.get("uid") or row.get("dedupe_key")):
+            continue
+        for token in (row.get("access_token"), row.get("refresh_token")):
+            tok = str(token or "").strip()
+            if len(tok) >= 12:
+                out.setdefault(tok, row)
+    return out
+
+
 def read_local_accounts(force: bool = False) -> list[dict]:
     """只读读取本机 MiniMax Code 客户端登录态（~/.minimax/auth/.../auth.json）。"""
     out: list[dict] = []
@@ -207,6 +234,7 @@ def read_local_accounts(force: bool = False) -> list[dict]:
             records = data.get("records") if isinstance(data, dict) else None
             if isinstance(records, dict):
                 identity = _local_identity(region)
+                by_token = _imported_identity_by_token()
                 for key, rec in records.items():
                     if not isinstance(rec, dict):
                         continue
@@ -233,6 +261,13 @@ def read_local_accounts(force: bool = False) -> list[dict]:
                     email = str(identity.get("userMail") or identity.get("email") or "")
                     if not name:
                         name = email or uid
+                    # auth.json 只保存令牌，客户端身份配置可能还是切号前的旧用户；
+                    # 若与已导入账号的令牌一致，以账号库中的 UID / 名称 / 邮箱为准。
+                    matched = by_token.get(access) or by_token.get(refresh) or {}
+                    if matched:
+                        uid = str(matched.get("uid") or matched.get("dedupe_key") or uid)
+                        name = str(matched.get("name") or name)
+                        email = str(matched.get("email") or email)
                     aid = f"minimax_code_{hashlib.md5(uid.encode('utf-8')).hexdigest()}"
                     try:
                         generation = int(rec.get("generation") or 0)

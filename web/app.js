@@ -18,8 +18,10 @@ let JSON_IMPORT_STATE = null; // { platform }
 let EXPORT_STATE = null; // { platform, res, doc }
 let LOGIN = { id: null, url: null, timer: null, closeTimer: null, gen: 0, mode: "add", oauth: false, reauth: null };
 const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
-// 支持从本工具直接写入本机客户端登录态并切换的 WorkBuddy 桌面端平台
-const WB_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai"];
+// 支持从本工具直接写入本机客户端登录态并切换的桌面端平台
+const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", "codebuddy_cn", "codebuddy", "trae_cn"];
+// 仅 WorkBuddy 桌面端支持切号时迁移本地会话
+const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai"];
 // 可直接读取官方客户端本地登录文件的平台；其它平台的“本机账号导入”走 Cockpit 备份数据。
 const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong"];
 const COCKPIT_IMPORT_PLATFORMS = ["trae_cn", "minimaxcode", ...OAUTH_PLATFORMS];
@@ -775,16 +777,17 @@ async function openPlatform(pid, btn) {
   if (btn && document.body.contains(btn)) btn.disabled = false;
 }
 
-async function switchWorkbuddyAccount(btn) {
+async function switchAccount(btn) {
   const pf = btn.dataset.pf || "";
   const acc = btn.dataset.acc || "";
   const name = btn.dataset.name || "该账号";
   if (!pf || !acc) { toast("缺少账号信息"); return; }
   const appName = appDisplayName(pf) || platformMetaOf(pf).label;
-  if (!confirm(`切换到「${name}」？\n\n将关闭并重启本机 ${appName} 客户端，写入目标账号登录态，并按当前设置同步本地会话。`)) return;
+  const syncHint = SESSION_SYNC_SWITCH_PLATFORMS.includes(pf) ? "，并按当前设置同步本地会话" : "";
+  if (!confirm(`切换到「${name}」？\n\n将关闭并重启本机 ${appName} 客户端，写入目标账号登录态${syncHint}。`)) return;
   btn.disabled = true; btn.classList.add("is-loading");
   try {
-    const r = await api("/api/wb/switch", { platform: pf, account_id: acc });
+    const r = await api("/api/accounts/switch", { platform: pf, account_id: acc });
     const parts = [r.message || `已切换到「${name}」`];
     if (r.session_sync && r.session_sync.moved_total) parts.push(`已同步 ${r.session_sync.moved_total} 个会话`);
     if (r.warning) parts.push(r.warning);
@@ -1242,6 +1245,7 @@ function renderAccounts() {
       <div class="m-actions">
         <button class="m-detail-btn" type="button" data-act="credit-detail" title="查看额度明细">${RO_DETAIL_SVG}<span>额度明细</span></button>
         <div class="card-actions">
+          ${SWITCH_PLATFORMS.includes(a.platform) ? `<button class="card-action-btn" type="button" data-act="switch-account" data-pf="${esc(a.platform)}" data-acc="${esc(a.id || "")}" data-name="${esc(dispName)}" ${isCurrent ? "disabled" : ""} title="${isCurrent ? "当前正在使用该账号" : "切换到此账号（写入客户端登录态并重启）"}">${SWITCH_SVG}</button>` : ""}
           <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(a.platform)}" title="打开 ${esc(appDisplayName(a.platform) || meta.label)}">${PLAY_SVG}</button>
           <button class="card-action-btn" type="button" data-act="credits" title="刷新额度与签到状态">${REFRESH_SVG}</button>
           ${invalid
@@ -1301,7 +1305,7 @@ function renderAccounts() {
       <div class="m-actions">
         <button class="m-detail-btn" type="button" data-act="ro-detail" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" title="查看额度明细">${RO_DETAIL_SVG}<span>额度明细</span></button>
         <div class="card-actions">
-          ${WB_SWITCH_PLATFORMS.includes(pid) ? `<button class="card-action-btn" type="button" data-act="switch-account" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(dispName)}" ${isCurrent ? "disabled" : ""} title="${isCurrent ? "当前正在使用该账号" : "切换到此账号（写入客户端登录态并重启）"}">${SWITCH_SVG}</button>` : ""}
+          ${SWITCH_PLATFORMS.includes(pid) ? `<button class="card-action-btn" type="button" data-act="switch-account" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(dispName)}" ${isCurrent ? "disabled" : ""} title="${isCurrent ? "当前正在使用该账号" : "切换到此账号（写入客户端登录态并重启）"}">${SWITCH_SVG}</button>` : ""}
           <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(pid)}" title="打开 ${esc(appDisplayName(pid) || cg?.label || meta.label)}">${PLAY_SVG}</button>
           <button class="card-action-btn" type="button" data-act="ro-refresh" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" title="刷新额度与签到状态">${REFRESH_SVG}</button>
           ${invalid
@@ -5834,7 +5838,7 @@ document.addEventListener("click", async (e) => {
       return;
     }
     if (act === "open-app") { openPlatform(actBtn.dataset.pf, actBtn); return; }
-    if (act === "switch-account") { switchWorkbuddyAccount(actBtn); return; }
+    if (act === "switch-account") { switchAccount(actBtn); return; }
     if (act === "pf-refresh") { refreshPlatform(actBtn.dataset.pf, actBtn, act); return; }
     if (act === "ro-refresh") { refreshRoAccount(actBtn); return; }
     if (act === "ro-checkin") { checkinRoAccount(actBtn); return; }

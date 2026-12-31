@@ -518,6 +518,26 @@ def _icube_decrypt_text(text: str) -> bytes | None:
         return None
 
 
+def _icube_encrypt_text(payload: bytes) -> str:
+    """按 TRAE 客户端 iCubeAuthInfo 的 `tc` 信封加密（与 ``_icube_decrypt_text`` 对称）。
+
+    用于写入本机客户端 storage.json：6 字节头 ``tc 05 10 00 00`` + 32 字节随机种子
+    + AES-128-CBC(PKCS7, sha512(payload) || payload)，整体 base64。
+    """
+    from . import codearts_crypto as _cc
+    seed = os.urandom(32)
+    first = hashlib.sha512(seed).digest()
+    block = bytearray(128)
+    block[:64] = first
+    block[64:] = bytes(a ^ b for a, b in zip(_ICUBE_AES_VEC, _ICUBE_AES_XOR))
+    derived = hashlib.sha512(bytes(block)).digest()
+    aes_key, iv = derived[:16], derived[16:32]
+    body = hashlib.sha512(payload).digest() + bytes(payload)
+    cipher = _cc.aes128_cbc_encrypt(aes_key, iv, body)
+    raw = b"tc" + bytes([5, 16, 0, 0]) + seed + cipher
+    return base64.b64encode(raw).decode("ascii")
+
+
 def _parse_iso_ts(value) -> int:
     if value is None or value == "":
         return 0

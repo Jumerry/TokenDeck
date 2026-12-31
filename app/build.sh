@@ -39,7 +39,7 @@ HOST_ARCH="$(uname -m)"
 if [ "$HOST_ARCH" = "arm64" ]; then OTHER_ARCH="x86_64"; else OTHER_ARCH="arm64"; fi
 BUILD_ARCH="${TARGET_ARCH:-}"
 if [ -n "$BUILD_ARCH" ] && [ "$BUILD_ARCH" != "arm64" ] && [ "$BUILD_ARCH" != "x86_64" ]; then
-  echo "ERROR: TARGET_ARCH 仅支持 arm64 / x86_64（当前：$BUILD_ARCH）" >&2
+  echo "ERROR: TARGET_ARCH 仅支持 arm64 / x86_64（当前：${BUILD_ARCH}）" >&2
   exit 1
 fi
 BACKEND_BUILT=0
@@ -163,10 +163,10 @@ if [ -n "$BUILD_ARCH" ]; then
   ensure_backend "$BUILD_ARCH" || true
   if ! backend_arch_ok "$BACKEND_ROOT/macos-$BUILD_ARCH" "$BUILD_ARCH"; then
     if [ "${REQUIRE_UNIVERSAL_BACKEND:-0}" = "1" ]; then
-      echo "ERROR: 缺少内置后端架构：$BUILD_ARCH（需要可用的 PyInstaller 或 build/prebuilt-backends/macos-$BUILD_ARCH）" >&2
+      echo "ERROR: 缺少内置后端架构：${BUILD_ARCH}（需要可用的 PyInstaller 或 build/prebuilt-backends/macos-${BUILD_ARCH}）" >&2
       exit 1
     fi
-    echo "WARN: 缺少内置后端架构：$BUILD_ARCH；对应机器的版本需要系统 python3 兜底。" >&2
+    echo "WARN: 缺少内置后端架构：${BUILD_ARCH}；对应机器的版本需要系统 python3 兜底。" >&2
   fi
 else
   # 通用构建（未指定 TARGET_ARCH 时的开发构建）：宿主架构优先，其次另一架构
@@ -198,7 +198,7 @@ if [ -n "$BUILD_ARCH" ]; then
   swiftc -O -target "${BUILD_ARCH}-apple-macos14.0" -framework Cocoa -framework WebKit "$ROOT/app/main.swift" -o "$APP/Contents/MacOS/TokenDeck"
   SHELL_ARCHS="$(lipo -archs "$APP/Contents/MacOS/TokenDeck" 2>/dev/null || true)"
   if [ "$SHELL_ARCHS" != "$BUILD_ARCH" ]; then
-    echo "ERROR: 原生壳架构与目标不符（期望 $BUILD_ARCH，实际 ${SHELL_ARCHS:-未知}）" >&2
+    echo "ERROR: 原生壳架构与目标不符（期望 ${BUILD_ARCH}，实际 ${SHELL_ARCHS:-未知}）" >&2
     exit 1
   fi
 else

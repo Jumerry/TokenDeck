@@ -25,6 +25,28 @@
 
 > 仍需 CI 复核：Windows `windows-latest` 与 macOS Intel 矩阵、发布构建工作流（含 `SHA256SUMS.txt` 生成与两个架构包断言）。
 
+## 〇.1 0.4.8 – 0.4.9 增补（2026-12-31）
+
+| 改动 | 说明 |
+| --- | --- |
+| 全平台账号切换（0.4.8 / 0.4.9） | 新增 `wooldash/account_switch.py` 统一入口 `POST /api/accounts/switch`（兼容 `POST /api/wb/switch`），覆盖 `workbuddy` / `workbuddy_ai`（`wb_switch.py`）、`minimaxcode`（`mm_switch.py`）、`codebuddy_cn` / `codebuddy`（`codebuddy_switch.py`）、`trae_cn`（`trae_switch.py`）；华为云码道与商汤小浣熊上游无切号实现，接口返回明确提示、前端不显示按钮。 |
+| 桌面壳确认框修复（0.4.9） | `app/main.swift` 为 WKWebView 补 `WKUIDelegate` 的 alert / confirm / prompt 原生对话框：此前未实现时 `confirm()` 恒返回 `false`，切号与删除等确认操作会被静默取消（WorkBuddy 切号点击无反应的直接原因）。 |
+| WorkBuddy 切号复核 | 目标凭据校验 / 自动续期、停止并重启客户端、`$wbEncrypted` 重加密、按设置迁移会话（含 `.logged-out` 前身份与企业路径）、备份后原子替换并回读复核、失败回滚；「当前账号」判定同时比较 UID 与企业租户。本机真实客户端已端到端验证切换成功。 |
+| WorkBuddy Code 切号 | `state.vscdb`（Electron safeStorage / DPAPI）密文重加密 + 共享登录文件 + 设备指纹；国内版保持 5.x 嵌套 `{account, auth, accounts}` 布局，国际版保持 `converted` 扁平信封。 |
+| MiniMax Code 切号 | `auth.json` 记录 key 重算、`generation` +1、`auth-state.json` 同步；区域目录 `cn` / `en` 映射与按令牌校正本机身份。 |
+| TRAE 国内版切号 | `storage.json` 重写 `iCubeAuthInfo://icube.cloudide`（`tc` 信封）、`iCubeAuthInfo://icube-dc:<device_id>` 设备密钥与 `usertag`（合并 uid→cn），清理旧账号身份字段；补齐 `trae._icube_encrypt_text` 与 `p256_public_pem_from_private_pem`。 |
+| 应用名跨区域修正 | `apps.py` 中 `workbuddy_ai` / `trae_cn` / `codebuddy_cn` 不再误匹配另一端客户端；Windows 应用索引增加去空格归一匹配。 |
+| 观察项（0.4.8 已交付） | 前端额度卡片展示配额重置倒计时；设置页异步自动刷新 / 保存增加会话代次校验（stale-response 防护）。 |
+
+### 0.4.9 实际复测（macOS arm64，CPython 3.9.6）
+
+| 检查项 | 结果 |
+| --- | --- |
+| 自动化测试套件 | **212 个用例：209 通过 + 3 跳过**（Windows 专属 DPAPI / PowerShell 桌面更新用例） |
+| 跨平台兼容性冒烟（`scripts/compat_smoke.py`） | **36 / 36 通过** |
+| 前端语法 / Swift 解析 / 静态编译 | `node --check web/app.js`、`swiftc -parse app/main.swift`、`compileall`、`pyflakes` 全部通过 |
+| 本机真实客户端切号验证 | WorkBuddy（Jumerry ↔ 137****0201）与 WorkBuddy Code 国内版切号成功，写入后回读复核通过 |
+
 ## 一、结果摘要
 
 | 检查项 | 结果 |

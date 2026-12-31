@@ -84,6 +84,43 @@ def aes128_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     return bytes(out)
 
 
+def _encrypt_block128(rk: list[list[int]], block: bytes) -> bytes:
+    s = [block[i] ^ rk[0][i] for i in range(16)]
+    for r in range(1, len(rk)):
+        t = [_SBOX[s[(i + (i % 4) * 4) % 16]] for i in range(16)]
+        if r < len(rk) - 1:
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = t[c], t[c + 1], t[c + 2], t[c + 3]
+                x = a0 ^ a1 ^ a2 ^ a3
+                t[c] = a0 ^ x ^ _xtime(a0 ^ a1)
+                t[c + 1] = a1 ^ x ^ _xtime(a1 ^ a2)
+                t[c + 2] = a2 ^ x ^ _xtime(a2 ^ a3)
+                t[c + 3] = a3 ^ x ^ _xtime(a3 ^ a0)
+        k = rk[r]
+        s = [t[i] ^ k[i] for i in range(16)]
+    return bytes(s)
+
+
+def _pad_pkcs7(data: bytes) -> bytes:
+    pad = 16 - (len(data) % 16)
+    return data + bytes([pad]) * pad
+
+
+def aes128_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    if len(key) != 16 or len(iv) != 16:
+        raise ValueError("AES-128-CBC 参数长度无效")
+    rk = _expand_key128(key)
+    plain = _pad_pkcs7(bytes(data))
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(plain), 16):
+        block = bytes(a ^ b for a, b in zip(plain[i:i + 16], prev))
+        cur = _encrypt_block128(rk, block)
+        out.extend(cur)
+        prev = cur
+    return bytes(out)
+
+
 def _unpad_pkcs7(data: bytes) -> bytes:
     if not data:
         return data
@@ -117,6 +154,14 @@ def electron_safe_storage_decrypt(blob: bytes, passwords: list[str]) -> bytes:
             except Exception as exc:  # 口令不对时填充校验失败，换下一个
                 last_err = exc
     raise ValueError(f"无法解密 safeStorage 数据：{last_err or '口令无效'}")
+
+
+def electron_safe_storage_encrypt(plaintext: bytes, password: str) -> bytes:
+    """按 Electron safeStorage 的 macOS v10 布局加密（AES-128-CBC / PBKDF2-1003）。"""
+    if not password:
+        raise ValueError("缺少 safeStorage 口令")
+    key = hashlib.pbkdf2_hmac("sha1", password.encode("utf-8"), b"saltysalt", 1003, 16)
+    return b"v10" + aes128_cbc_encrypt(key, b" " * 16, plaintext)
 
 
 # ---------- P-256 / ES256（DPoP） ----------
@@ -225,6 +270,52 @@ def generate_p256_keypair_pem() -> tuple[str, str]:
         return f"-----BEGIN {label}-----\n" + "\n".join(lines) + f"\n-----END {label}-----\n"
 
     return pem("PRIVATE KEY", pkcs8), pem("PUBLIC KEY", spki)
+
+
+def _der_read(data: bytes, pos: int) -> tuple[int, bytes, int]:
+    tag = data[pos]
+    pos += 1
+    length = data[pos]
+    pos += 1
+    if length & 0x80:
+        width = length & 0x7F
+        length = int.from_bytes(data[pos:pos + width], "big")
+        pos += width
+    return tag, data[pos:pos + length], pos + length
+
+
+def p256_public_pem_from_private_pem(pem_text: str) -> str:
+    """从 PKCS#8 的 P-256 私钥 PEM 推导 SPKI 公钥 PEM（纯 Python，不依赖 openssl）。"""
+    text = str(pem_text or "").strip()
+    if "-----BEGIN PRIVATE KEY-----" not in text:
+        raise ValueError("仅支持 PKCS#8 私钥 PEM")
+    body = "".join(line.strip() for line in text.splitlines() if not line.startswith("-----"))
+    der = base64.b64decode(body)
+    tag, seq, _ = _der_read(der, 0)
+    if tag != 0x30:
+        raise ValueError("私钥 PEM 结构无效")
+    _t, _version, pos = _der_read(seq, 0)
+    _t, _alg, pos = _der_read(seq, pos)
+    t, ec_der, _ = _der_read(seq, pos)
+    if t != 0x04:
+        raise ValueError("私钥 PEM 缺少 EC 私钥数据")
+    t, ec_seq, _ = _der_read(ec_der, 0)
+    if t != 0x30:
+        raise ValueError("EC 私钥结构无效")
+    _t, _ec_version, p = _der_read(ec_seq, 0)
+    t, key_bytes, _ = _der_read(ec_seq, p)
+    if t != 0x04 or len(key_bytes) != 32:
+        raise ValueError("EC 私钥长度无效")
+    d = int.from_bytes(key_bytes, "big")
+    if not (1 <= d < _N):
+        raise ValueError("P-256 私钥无效")
+    x, y = _point_mul(d, _G)
+    pub_bytes = b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+    alg = bytes.fromhex("301306072a8648ce3d020106082a8648ce3d030107")
+    spki = b"\x30\x59" + alg + b"\x03\x42\x00" + pub_bytes
+    b64 = base64.b64encode(spki).decode("ascii")
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
 
 
 def jwk_to_private_int(jwk: dict) -> int:

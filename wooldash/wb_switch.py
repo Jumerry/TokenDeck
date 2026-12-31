@@ -723,6 +723,14 @@ def _find_running_pids(app_path: str | None, platform: str = "") -> list[int]:
             exe_names.update(("workbuddy.exe", "workbuddy-app.exe"))
         elif platform == "workbuddy_ai":
             exe_names.update(("workbuddyai.exe", "workbuddyai-app.exe"))
+        elif platform == "minimaxcode":
+            exe_names.update(("minimax code.exe", "minimaxcode.exe"))
+        elif platform == "codebuddy_cn":
+            exe_names.update(("codebuddycn.exe", "workbuddy code cn.exe"))
+        elif platform == "codebuddy":
+            exe_names.update(("codebuddy.exe",))
+        elif platform == "trae_cn":
+            exe_names.update(("trae cn.exe",))
         for pid, exe_path, cmdline in _process_entries():
             low_exe = os.path.normcase(exe_path).lower()
             low_cmd = cmdline.lower()

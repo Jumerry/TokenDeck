@@ -11,7 +11,7 @@
   <img alt="backend" src="https://img.shields.io/badge/backend-Python%203.9%2B%20%C2%B7%20stdlib-3776ab?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="frontend" src="https://img.shields.io/badge/frontend-Vanilla%20JS%20%C2%B7%20Zero%20Deps-f59e0b?style=flat-square&amp;logo=javascript&amp;logoColor=black">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square">
-  <img alt="version" src="https://img.shields.io/badge/version-0.4.8-6366f1?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.4.9-6366f1?style=flat-square">
 </p>
 
 [功能特性](#-功能特性) · [已接入平台](#-已接入平台) · [快速开始](#-快速开始) · [桌面端与发布](#-桌面端与发布) · [架构一览](#-架构一览) · [安全与隐私](#-安全与隐私) · [文档](#-文档)
@@ -49,7 +49,7 @@
 | **商汤小浣熊** | `xiaohuanxiong` | 官方网页授权（loopback 回调）、桌面端 `auth.json` / 浏览器 Cookie 只读、JSON 导入 | ⚠️ 官方验证码手动领取页（可自动打开） | ✅ 积分余额与时效 | ✅ | ✅ |
 
 - **WorkBuddy 新版客户端兼容**：官方桌面端 5.6+ 会将本地登录字段加密为 `$wbEncrypted` 信封，本工具从已安装客户端只读派生内存密钥（不落盘、不改写官方文件）解密读取；同时兼容嵌套/旧版扁平会话、企业租户请求头、按日切片额度与 `CycleResetTime` 重置时间。
-- **WorkBuddy 桌面端账号切换**：`workbuddy` / `workbuddy_ai` 账号卡片支持直接切换账号（`POST /api/wb/switch`）。按 Cockpit 桌面端切号流程关闭并重启客户端、以当前登录文件为底构建目标账号会话、保持 `$wbEncrypted` 加密布局、按设置迁移本地会话，并支持备份、写入前校验、失败回滚与清理 `.logged-out` 标记；`workbuddy` / `workbuddy_ai` 之外的 WorkBuddy Code 端仍请在官方客户端内切换。
+- **桌面端账号切换**：`workbuddy` / `workbuddy_ai`、`minimaxcode`、`codebuddy_cn` / `codebuddy`、`trae_cn` 账号卡片支持直接切换账号（`POST /api/accounts/switch`）。统一对齐 Cockpit 显式切号流程：先校验目标凭据（过期先续期），关闭并重启客户端、备份后按各客户端加密格式写入登录态（WorkBuddy `$wbEncrypted`、MiniMax `auth.json` 记录与 generation、CodeBuddy `state.vscdb` safeStorage 与共享登录文件、TRAE `iCubeAuthInfo` `tc` 信封加密），写入后回读复核、失败自动回滚；WorkBuddy 四端切换还按设置迁移本地会话。华为云码道（CodeArts Agent 全局存储）与商汤小浣熊（浏览器 Cookie）暂无上游切号实现，接口返回明确提示、账号卡片不显示切号按钮。
 
 - **Cockpit Tools（可选）**：仅用于一次性导入账号、补全签到历史；默认运行时不依赖 Cockpit CLI，也不改写其任何文件。
 - 待接入占位（仅保留官网 / 应用入口）：云知声、PhanthyWork、海绵音乐、秒悟、魔搭社区。
@@ -80,7 +80,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | `./wool digest` | 输出账号与签到文字摘要，适合接入通知机器人 |
 | `./wool serve --port 8765` | 启动本地看板（仅监听 `127.0.0.1`） |
 | `./wool doctor` | 环境与数据自检 |
-| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 8 端、兼容性、桌面自动更新与本机安全，173 个用例） |
+| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 8 端、兼容性、桌面自动更新与本机安全，212 个用例） |
 | `python scripts/compat_smoke.py` | 跨平台兼容性冒烟测试（macOS / Windows / Linux 通用，零依赖，36 项检查） |
 
 ### 3. 环境变量
@@ -104,7 +104,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 ```bash
 ./app/build.sh                        # 编译原生壳 + 内置后端 -> dist/TokenDeck.app（需 PyInstaller）
 open dist/TokenDeck.app               # 启动：拉起本地后端并打开原生窗口
-./app/build_macos_release.sh 0.4.8    # 生成 release/TokenDeck-0.4.8-macOS-{arm64,x86_64}.{zip,dmg}
+./app/build_macos_release.sh 0.4.9    # 生成 release/TokenDeck-0.4.9-macOS-{arm64,x86_64}.{zip,dmg}
 ```
 
 - **原生壳**：Swift + WKWebView，按芯片分别构建 **arm64 / x86_64 单架构包**，最低 macOS 14.0；关闭窗口即退出并结束后端；后端异常退出时壳自动拉起；默认端口 8765 被占用时自动在 **8765–8784** 选择空闲端口。

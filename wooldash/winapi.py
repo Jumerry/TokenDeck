@@ -40,6 +40,39 @@ def dpapi_unprotect(blob: bytes) -> bytes | None:
         return None
 
 
+def dpapi_protect(blob: bytes) -> bytes | None:
+    """调用 Windows CryptProtectData 用当前用户 DPAPI 加密；非 Windows 或失败返回 None。"""
+    if os.name != "nt" or not blob:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _DataBlob(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        buf = ctypes.create_string_buffer(blob, len(blob))
+        in_blob = _DataBlob(len(blob), buf)
+        out_blob = _DataBlob()
+        crypt32 = ctypes.windll.crypt32
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(_DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DataBlob),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+        if not crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel32.LocalFree.restype = ctypes.c_void_p
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
+
+
 def powershell_pick(script_body: str, timeout: int = 300) -> str:
     """运行一个 PowerShell 选择对话框脚本，返回用户选中的路径（取消/超时返回空串）。
 
