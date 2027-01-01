@@ -1120,6 +1120,18 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
             })
         if platform == mm_mod.PLATFORM:
             mm_mod.clear_cache()
+            for a in picked:
+                uid = str(a.get("uid") or "")
+                aid = str(a.get("id") or a.get("account_id") or "")
+                if not aid and uid:
+                    aid = f"minimax_code_{hashlib.md5(uid.encode('utf-8')).hexdigest()}"
+                if not (aid or uid):
+                    continue
+                try:
+                    mm_mod.touch_last_used({"account_id": aid, "dedupe_key": uid or aid,
+                                            "uid": uid})
+                except Exception:
+                    pass
         else:
             xhx_mod.clear_cache()
     before = {r["account_id"] for r in (store.load_accounts(conn).get(platform) or [])}

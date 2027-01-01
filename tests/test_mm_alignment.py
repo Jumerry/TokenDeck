@@ -915,6 +915,403 @@ class MiniMaxFeatureCoverageTests(_support.IsolatedCase):
         self.assertGreater(int(after.get("last_switched_at") or 0), 0)
 
 
+class MiniMaxAuditRegressionTests(_support.IsolatedCase):
+    def test_identity_once_accepts_email_or_nickname_and_rejects_empty(self) -> None:
+        class Response:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
+
+        email_only = {
+            "statusInfo": {"code": 0},
+            "data": {"userInfo": {"email": "User@Example.com", "subUserName": "Mail User"}},
+        }
+        with mock.patch.object(mm_oauth.urllib.request, "urlopen",
+                               return_value=Response(email_only)):
+            ident = mm_oauth._identity_once("tok", "https://agent.minimax.cn")
+        self.assertEqual(ident["uid"], "")
+        self.assertEqual(ident["email"], "User@Example.com")
+        self.assertEqual(ident["name"], "Mail User")
+
+        nickname_only = {
+            "statusInfo": {"code": 0},
+            "data": {"userInfo": {"subUserName": "Nick Only"}},
+        }
+        with mock.patch.object(mm_oauth.urllib.request, "urlopen",
+                               return_value=Response(nickname_only)):
+            ident2 = mm_oauth._identity_once("tok", "https://agent.minimax.cn")
+        self.assertEqual(ident2["name"], "Nick Only")
+        self.assertEqual(ident2["uid"], "")
+
+        empty = {"statusInfo": {"code": 0}, "data": {"userInfo": {}}}
+        with mock.patch.object(mm_oauth.urllib.request, "urlopen",
+                               return_value=Response(empty)):
+            with self.assertRaises(mm_oauth.MMPollError):
+                mm_oauth._identity_once("tok", "https://agent.minimax.cn")
+
+    def test_oauth_save_accepts_email_identity_and_updates_last_used(self) -> None:
+        ident = {"uid": "", "name": "Mail User", "email": "Mail@Example.com", "raw": {}}
+        with mock.patch.object(mm_oauth, "_identity", return_value=ident), \
+                mock.patch.object(mm, "refresh_account",
+                                  return_value={"ok": True, "warning": ""}):
+            res = mm_oauth._save_account(
+                {"region": "cn"},
+                {"access_token": "tok-mail-0001", "refresh_token": "rt-mail-0001",
+                 "expires_in": 3600})
+        self.assertEqual(res["uid"], "")
+        self.assertEqual(res["added"], True)
+        conn = store.connect()
+        try:
+            rows = store.imported_accounts(conn, "minimaxcode")
+        finally:
+            conn.close()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["dedupe_key"], "mail@example.com")
+        self.assertEqual(row["email"], "Mail@Example.com")
+        acc = mm.find_account(res["account_id"], force=True)
+        self.assertIsNotNone(acc)
+        self.assertGreater(int(acc.get("last_used") or 0), 0)
+
+    def test_reauth_rejects_identity_mismatch_and_cannot_overwrite_unknown_target(self) -> None:
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "minimaxcode", {
+                "dedupe_key": "legacy-mail", "account_id": "mm-mail",
+                "uid": "", "name": "Old Name", "email": "orig@example.com",
+                "access_token": "tok-orig", "refresh_token": "rt-orig",
+                "expires_at": _future(), "extra": {"region": "cn"},
+            })
+            store.save_imported_account(conn, "minimaxcode", {
+                "dedupe_key": "legacy-empty", "account_id": "mm-empty",
+                "uid": "", "name": "", "email": "",
+                "access_token": "tok-empty", "refresh_token": "rt-empty",
+                "expires_at": _future(), "extra": {"region": "cn"},
+            })
+        finally:
+            conn.close()
+
+        wrong = {"uid": "", "name": "Other", "email": "other@example.com", "raw": {}}
+        with mock.patch.object(mm_oauth, "_identity", return_value=wrong), \
+                mock.patch.object(mm, "refresh_account", return_value={"ok": True}):
+            with self.assertRaises(mm_oauth.MMPollError):
+                mm_oauth._save_account(
+                    {"region": "cn", "reauth": {"account_id": "mm-mail"}},
+                    {"access_token": "tok-wrong", "refresh_token": "rt-wrong",
+                     "expires_in": 3600})
+            with self.assertRaises(mm_oauth.MMPollError):
+                mm_oauth._save_account(
+                    {"region": "cn", "reauth": {"account_id": "mm-empty"}},
+                    {"access_token": "tok-wrong", "refresh_token": "rt-wrong",
+                     "expires_in": 3600})
+        conn = store.connect()
+        try:
+            rows = {row["account_id"]: row for row in store.imported_accounts(conn, "minimaxcode")}
+        finally:
+            conn.close()
+        self.assertEqual(rows["mm-mail"]["access_token"], "tok-orig")
+        self.assertEqual(rows["mm-empty"]["access_token"], "tok-empty")
+
+        same_mail = {"uid": "", "name": "New Name", "email": "ORIG@example.com", "raw": {}}
+        with mock.patch.object(mm_oauth, "_identity", return_value=same_mail), \
+                mock.patch.object(mm, "refresh_account", return_value={"ok": True}):
+            saved = mm_oauth._save_account(
+                {"region": "cn", "reauth": {"account_id": "mm-mail"}},
+                {"access_token": "tok-new", "refresh_token": "rt-new", "expires_in": 3600})
+        self.assertEqual(saved["name"], "New Name")
+        self.assertEqual(saved["email"], "ORIG@example.com")
+        conn = store.connect()
+        try:
+            row = next(r for r in store.imported_accounts(conn, "minimaxcode")
+                       if r["account_id"] == "mm-mail")
+        finally:
+            conn.close()
+        self.assertEqual(row["access_token"], "tok-new")
+        self.assertEqual(row["name"], "New Name")
+
+    def test_refresh_rotation_persist_failure_reports_error_and_still_syncs_client(self) -> None:
+        acc = {
+            "account_id": "mm-persist", "dedupe_key": "uid-persist",
+            "uid": "uid-persist", "access_token": "access-old",
+            "refresh_token": "refresh-old", "token_type": "Bearer",
+            "expires_at": int(time.time()) - 60, "region": "cn",
+        }
+        synced: list[dict] = []
+        with mock.patch.object(mm_oauth, "_pre_wait_for_client_refresh"), \
+                mock.patch.object(mm_switch, "candidate_local_accounts", return_value=[]), \
+                mock.patch.object(mm_switch, "shared_client_records", return_value=[]), \
+                mock.patch.object(mm_switch, "client_refresh_in_progress", return_value=False), \
+                mock.patch.object(mm, "local_client_running", return_value=False), \
+                mock.patch.object(mm_switch, "shared_client_paths", return_value=[]), \
+                mock.patch.object(mm_oauth, "_post_form", return_value=(200, {
+                    "access_token": "access-new", "refresh_token": "refresh-new",
+                    "token_type": "Bearer", "expires_in": 3600,
+                })), \
+                mock.patch.object(store, "update_imported_token", return_value=False), \
+                mock.patch.object(mm_switch, "push_refreshed_credentials",
+                                  side_effect=lambda *a, **kw: (
+                                      synced.append(kw) or {"ok": True, "updated": ["x"],
+                                                            "errors": []})) as push:
+            res = mm_oauth.refresh_account(acc)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["refreshed"])
+        self.assertFalse(res["saved"])
+        self.assertIn("写入账号库失败", res["error"])
+        push.assert_called_once()
+        self.assertEqual(synced[0]["new_access"], "access-new")
+        self.assertEqual(synced[0]["new_refresh"], "refresh-new")
+
+    def test_merge_accounts_normalizes_uid_and_email_duplicates(self) -> None:
+        now = time.time()
+        merged = mm._merge_accounts(
+            [{"uid": "UID-X", "access_token": "a", "expires_at": _future()}],
+            [{"uid": " uid-x ", "access_token": "b", "expires_at": _future(7200)}],
+            now,
+        )
+        self.assertEqual(len(merged), 1)
+        merged_email = mm._merge_accounts(
+            [{"uid": "", "email": "Same@Example.com", "access_token": "a",
+              "expires_at": _future()}],
+            [{"uid": "", "email": "same@example.com", "access_token": "b",
+              "expires_at": _future(7200)}],
+            now,
+        )
+        self.assertEqual(len(merged_email), 1)
+        different_uid = mm._merge_accounts(
+            [{"uid": "uid-a", "email": "same@example.com", "access_token": "a",
+              "expires_at": _future()}],
+            [{"uid": "uid-b", "email": "same@example.com", "access_token": "b",
+              "expires_at": _future(7200)}],
+            now,
+        )
+        self.assertEqual(len(different_uid), 2)
+
+    def test_checkin_already_checked_message_still_persists_metadata_and_refreshes_quota(self) -> None:
+        acc = _acc()
+        captured: dict = {}
+        status = {"ok": True, "today_checked_in": False, "active": True,
+                  "today_credit": 10, "streak_days": 4,
+                  "checkin_dates": ["2027-01-01"], "streak_bonus_days": 7}
+        body = {"base_resp": {"status_code": 0}, "message": "今日已签到"}
+        with mock.patch.object(mm, "status_for", return_value=status), \
+                mock.patch.object(mm, "_signed_req", return_value=(200, body)), \
+                mock.patch.object(mm, "update_checkin_info",
+                                  side_effect=lambda _a, info: captured.update(info) or True), \
+                mock.patch.object(mm, "quota",
+                                  return_value={"quota": {"status": "available"}}) as quota:
+            res = mm.checkin_account("minimaxcode", acc)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["status"], "already_checked")
+        self.assertEqual(captured.get("checkin_streak"), 4)
+        self.assertEqual(captured.get("checkin_dates"), ["2027-01-01"])
+        self.assertEqual(captured.get("streak_bonus_days"), 7)
+        quota.assert_called_once_with(acc)
+
+    def test_single_non_current_local_record_does_not_borrow_default_identity(self) -> None:
+        auth_file = os.path.join(self.root, "mm-auth", "prod", "cn", "mcode-public", "auth.json")
+        identity_file = os.path.join(self.root, "mm-identity.json")
+        os.makedirs(os.path.dirname(auth_file), exist_ok=True)
+        _support.write_json(auth_file, {
+            "schemaVersion": 1,
+            "records": {
+                "com.minimax.mcode.oauth.prod.cn\0record": {
+                    "schemaVersion": 1, "tokenType": "Bearer", "clientId": "mcode-public",
+                    "scopes": ["agent.default"], "audience": "agent-backend",
+                    "accessToken": "local-access-only-0001",
+                    "refreshToken": "local-refresh-only-0001",
+                    "expiresAtMs": _future() * 1000, "generation": 1,
+                },
+            },
+        })
+        _support.write_json(identity_file, {
+            "sharedUser": {"realUserID": "config-current-uid",
+                           "subUserName": "Config User",
+                           "email": "config@example.com"},
+        })
+        os.environ["MINIMAX_AUTH_JSON"] = auth_file
+        os.environ["MINIMAX_IDENTITY_JSON"] = identity_file
+        mm.clear_cache()
+        rows = mm.read_local_accounts(force=True)
+        self.assertEqual(len(rows), 1)
+        self.assertNotEqual(rows[0].get("uid"), "config-current-uid")
+        self.assertTrue(str(rows[0].get("uid") or "").startswith("mm_"))
+
+        _support.write_json(os.path.join(os.path.dirname(auth_file), "auth-state.json"), {
+            "schemaVersion": 2, "status": "authenticated", "generation": 1,
+        })
+        mm.clear_cache()
+        rows2 = mm.read_local_accounts(force=True)
+        self.assertEqual(rows2[0].get("uid"), "config-current-uid")
+
+    def test_local_client_running_requires_real_app_executable(self) -> None:
+        class Proc:
+            def __init__(self, stdout):
+                self.stdout = stdout
+
+        unrelated = Proc("1234 python /tmp/minimax-code-agent.py\n")
+        with mock.patch.dict(os.environ, {"MINIMAX_CLIENT_RUNNING": ""}), \
+                mock.patch.object(mm.os, "name", "posix"), \
+                mock.patch.object(mm.subprocess, "run", return_value=unrelated):
+            self.assertFalse(mm.local_client_running())
+        real = Proc(
+            "/Applications/MiniMax Code.app/Contents/MacOS/MiniMax Code --flag\n")
+        with mock.patch.dict(os.environ, {"MINIMAX_CLIENT_RUNNING": ""}), \
+                mock.patch.object(mm.os, "name", "posix"), \
+                mock.patch.object(mm.subprocess, "run", return_value=real):
+            self.assertTrue(mm.local_client_running())
+
+    def test_local_import_updates_last_used(self) -> None:
+        local = {"id": "minimax_code_rec", "account_id": "minimax_code_rec",
+                 "uid": "uid-local-recency", "name": "Local Recency",
+                 "email": "recency@example.test",
+                 "access_token": "tok-local-recency", "refresh_token": "rt-local-recency",
+                 "expires_at": _future(), "region": "cn", "source": "local",
+                 "extra": {"region": "cn"}}
+
+        def no_network_refresh(conn, platform):
+            report.sync_platform(conn, platform, with_quota=False, refresh_status=False)
+            return {}
+
+        with mock.patch.object(mm, "read_local_accounts", return_value=[dict(local)]), \
+                mock.patch.object(mm, "enrich_local_account", side_effect=lambda a: dict(a)), \
+                mock.patch.object(transfer, "_refresh_direct_after_import",
+                                  side_effect=no_network_refresh):
+            conn = store.connect()
+            try:
+                res = transfer._import_direct(conn, "minimaxcode")
+            finally:
+                conn.close()
+        self.assertTrue(res["ok"], res)
+        rows = mm.read_accounts(force=True)
+        row = next(r for r in rows if r.get("uid") == "uid-local-recency")
+        self.assertGreater(int(row.get("last_used") or 0), 0)
+
+    def test_email_only_identity_update_preserves_existing_uid(self) -> None:
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "minimaxcode", {
+                "dedupe_key": "uid-keep", "account_id": "mm-keep",
+                "uid": "uid-keep", "name": "Keep Name", "email": "Keep@Example.com",
+                "access_token": "tok-old", "refresh_token": "rt-old",
+                "expires_at": _future(), "extra": {"region": "cn"},
+            })
+        finally:
+            conn.close()
+        ident = {"uid": "", "name": "", "email": "KEEP@example.com", "raw": {}}
+        with mock.patch.object(mm_oauth, "_identity", return_value=ident), \
+                mock.patch.object(mm, "refresh_account", return_value={"ok": True}):
+            saved = mm_oauth._save_account(
+                {"region": "cn"},
+                {"access_token": "tok-new", "refresh_token": "rt-new", "expires_in": 3600})
+        self.assertEqual(saved["account_id"], "mm-keep")
+        self.assertEqual(saved["uid"], "uid-keep")
+        conn = store.connect()
+        try:
+            row = store.imported_accounts(conn, "minimaxcode")[0]
+        finally:
+            conn.close()
+        self.assertEqual(row["uid"], "uid-keep")
+        self.assertEqual(row["name"], "Keep Name")
+        self.assertEqual(row["access_token"], "tok-new")
+
+    def test_reauth_email_fallback_and_uid_conflict(self) -> None:
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "minimaxcode", {
+                "dedupe_key": "uid-reauth", "account_id": "mm-reauth",
+                "uid": "uid-reauth", "name": "Old", "email": "orig@example.com",
+                "access_token": "tok-orig", "refresh_token": "rt-orig",
+                "expires_at": _future(), "extra": {"region": "cn"},
+            })
+        finally:
+            conn.close()
+        conflict = {"uid": "other-uid", "name": "Other", "email": "orig@example.com", "raw": {}}
+        with mock.patch.object(mm_oauth, "_identity", return_value=conflict), \
+                mock.patch.object(mm, "refresh_account", return_value={"ok": True}):
+            with self.assertRaises(mm_oauth.MMPollError):
+                mm_oauth._save_account(
+                    {"region": "cn", "reauth": {"account_id": "mm-reauth"}},
+                    {"access_token": "tok-conflict", "refresh_token": "rt-conflict",
+                     "expires_in": 3600})
+        email_only = {"uid": "", "name": "Renamed", "email": "ORIG@Example.com", "raw": {}}
+        with mock.patch.object(mm_oauth, "_identity", return_value=email_only), \
+                mock.patch.object(mm, "refresh_account", return_value={"ok": True}):
+            saved = mm_oauth._save_account(
+                {"region": "cn", "reauth": {"account_id": "mm-reauth"}},
+                {"access_token": "tok-new", "refresh_token": "rt-new", "expires_in": 3600})
+        self.assertEqual(saved["uid"], "uid-reauth")
+        self.assertEqual(saved["name"], "Renamed")
+        conn = store.connect()
+        try:
+            row = store.imported_accounts(conn, "minimaxcode")[0]
+        finally:
+            conn.close()
+        self.assertEqual(row["uid"], "uid-reauth")
+        self.assertEqual(row["access_token"], "tok-new")
+
+    def test_paste_token_email_only_preserves_existing_uid(self) -> None:
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "minimaxcode", {
+                "dedupe_key": "uid-paste", "account_id": "mm-paste",
+                "uid": "uid-paste", "name": "Paste Name", "email": "paste@example.com",
+                "access_token": "tok-old", "refresh_token": "rt-old",
+                "expires_at": _future(), "extra": {"region": "cn"},
+            })
+        finally:
+            conn.close()
+        ident = {"uid": "", "name": "", "email": "PASTE@example.com", "raw": {}}
+        with mock.patch.object(mm_oauth, "_identity", return_value=ident), \
+                mock.patch.object(mm, "refresh_account_snapshot", return_value={"error": ""}):
+            res = mm.add_with_token("tok-paste-new", "cn")
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("account_id"), "mm-paste")
+        self.assertEqual(res.get("uid"), "uid-paste")
+        conn = store.connect()
+        try:
+            row = store.imported_accounts(conn, "minimaxcode")[0]
+        finally:
+            conn.close()
+        self.assertEqual(row["uid"], "uid-paste")
+        self.assertEqual(row["name"], "Paste Name")
+        self.assertEqual(row["access_token"], "tok-paste-new")
+
+    def test_local_client_running_ignores_path_in_unrelated_command_arguments(self) -> None:
+        class Proc:
+            def __init__(self, stdout):
+                self.stdout = stdout
+
+        negatives = (
+            'code "/Applications/MiniMax Code.app/Contents/MacOS/MiniMax Code" --wait\n',
+            "python /tmp/agent.py --app /Applications/MiniMax Code.app/Contents/MacOS/MiniMax Code\n",
+            "/bin/zsh -c '/Applications/MiniMax Code.app/Contents/MacOS/MiniMax Code'\n",
+        )
+        for stdout in negatives:
+            with mock.patch.dict(os.environ, {"MINIMAX_CLIENT_RUNNING": ""}), \
+                    mock.patch.object(mm.os, "name", "posix"), \
+                    mock.patch.object(mm.subprocess, "run", return_value=Proc(stdout)):
+                self.assertFalse(mm.local_client_running(), stdout)
+        positives = (
+            '"/Applications/MiniMax Code.app/Contents/MacOS/MiniMax Code" --flag\n',
+            "/Applications/MiniMax Code.app/Contents/Frameworks/MiniMax Code Helper.app"
+            "/Contents/MacOS/MiniMax Code Helper --type=gpu\n",
+            "/Applications/MiniMax.app/Contents/MacOS/MiniMax\n",
+        )
+        for stdout in positives:
+            with mock.patch.dict(os.environ, {"MINIMAX_CLIENT_RUNNING": ""}), \
+                    mock.patch.object(mm.os, "name", "posix"), \
+                    mock.patch.object(mm.subprocess, "run", return_value=Proc(stdout)):
+                self.assertTrue(mm.local_client_running(), stdout)
+
+
 class MiniMaxFrontendTests(unittest.TestCase):
     def test_frontend_minimax_alignment_entries(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

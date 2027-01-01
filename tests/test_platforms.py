@@ -507,7 +507,7 @@ class TraeTests(_support.IsolatedCase):
             })
             did = trae.ensure_checkin_device_id(conn, saved)
             self.assertEqual(len(did), 16)
-            self.assertTrue(did.isdigit() and not did.startswith("0"))
+            self.assertTrue(did.isdigit())
             row = accounts.get_account(conn, saved["id"])
             self.assertEqual(json.loads(row.get("extra") or "{}").get("checkin_device_id"), did)
             self.assertEqual(trae._checkin_device_id(row), did)
@@ -515,18 +515,23 @@ class TraeTests(_support.IsolatedCase):
             conn.close()
         acc = {"id": "a1", "platform": "trae_cn", "access_token": "tok", "uid": "u1"}
         urls = []
+        status_calls = 0
 
         def fake(url, body, headers=None, timeout=20):
+            nonlocal status_calls
             urls.append(url)
             if url == trae.CHECKIN_CLAIM:
                 return 200, {"code": 500, "message": "server busy"}
+            status_calls += 1
+            if status_calls == 1:
+                return 200, {"code": 0, "checked_in": False, "credits": 0, "enable": True}
             return 200, {"code": 0, "checked_in": True, "credits": 30, "enable": True}
 
         with mock.patch.object(trae, "_http_json", side_effect=fake):
             res = trae.claim(acc)
         self.assertEqual(res.get("status"), "already_checked")
         self.assertEqual(res.get("credits"), 30)
-        self.assertEqual(urls, [trae.CHECKIN_CLAIM, trae.CHECKIN_STATUS])
+        self.assertEqual(urls, [trae.CHECKIN_STATUS, trae.CHECKIN_CLAIM, trae.CHECKIN_STATUS])
 
     def test_trae_checkin_config_defaults_and_shared_family(self) -> None:
         from wooldash import accounts, store
@@ -685,10 +690,14 @@ class TraeTests(_support.IsolatedCase):
             self.assertFalse(st.get("checked_in"))
             self.assertEqual(st.get("credits"), 20)
 
+        claimed = {"done": False}
+
         def fake_checkin_json(url, body, headers=None, timeout=20):
             if url == trae.CHECKIN_CLAIM:
+                claimed["done"] = True
                 return 200, {"code": 0, "message": "签到成功"}
-            return 200, {"code": 0, "checked_in": True, "credits": 25, "extra_credits": 5}
+            return 200, {"code": 0, "checked_in": claimed["done"], "credits": 25,
+                         "extra_credits": 5, "enable": True}
 
         with mock.patch.object(trae, "_http_json", side_effect=fake_checkin_json):
             res = trae.claim(acc)
@@ -1674,6 +1683,20 @@ class XiaohuanxiongTests(_support.IsolatedCase):
             self.assertFalse(xiaohuanxiong.claim_api_request("bad-key", "/api/web/points/v2/daily-claim", {})["ok"])
             self.assertFalse(xiaohuanxiong.claim_api_request(
                 key, "/api/web/auth/v1/refresh", {})["ok"])
+
+    def test_claim_config_does_not_expose_account_credentials(self) -> None:
+        tok = _support.fake_jwt({"sub": "x-config", "exp": _future()})
+        acc = {"id": "x-config", "uid": "x-config", "access_token": tok, "source": "local",
+               "expires_at": _future()}
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=dict(acc)), \
+                mock.patch.object(xiaohuanxiong, "_ensure_token", return_value={"ok": True}):
+            key = xiaohuanxiong.create_claim_session("x-config")["key"]
+            cfg = xiaohuanxiong.get_claim_config(key)
+        self.assertTrue(cfg["ok"])
+        self.assertNotIn("headers", cfg)
+        raw = json.dumps(cfg, ensure_ascii=False)
+        self.assertNotIn(tok, raw)
+        self.assertNotIn("Bearer", raw)
 
     def test_claim_api_request_retries_after_auth_failure(self) -> None:
         """官方返回 200003 时先强制续期再重试一次；仍失败则标记 auth_failed 交由页面提示。"""

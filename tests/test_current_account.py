@@ -95,6 +95,50 @@ class CurrentAccountTests(_support.IsolatedCase):
         finally:
             conn.close()
 
+    def test_xhx_current_account_matches_numeric_id_through_jwt_subject(self) -> None:
+        sub = "pu-01a1365b-92d0-7424-9109-e22663e2b7e9"
+        token = _support.fake_jwt({"sub": sub, "exp": 4102444800})
+        local = xiaohuanxiong._account_from_payload(
+            {"access_token": token, "source": "local"}, path="/tmp/xhx-auth.json", source="local")
+        web = xiaohuanxiong._account_from_payload(
+            {"access_token": token, "uid": "7022830", "source": "web"}, source="web")
+        merged = xiaohuanxiong._merge_accounts([local], [web], 0)
+        self.assertEqual(merged[0]["id"], "7022830")
+        self.assertEqual(merged[0]["subject"], sub)
+
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "xiaohuanxiong", {
+                "dedupe_key": "7022830", "account_id": "7022830", "uid": "7022830",
+                "name": "Jumerry", "access_token": token, "refresh_token": "",
+                "expires_at": 4102444800, "extra": {"region": "cn", "source": "web"},
+            })
+            self.assertIn("7022830", xiaohuanxiong.account_ids_for_subject(sub))
+            store.save_accounts(conn, "xiaohuanxiong", [
+                {"id": "7022830", "name": "Jumerry", "plan": "免费版", "tags": []},
+                {"id": "8845800", "name": "Zyc", "plan": "免费版", "tags": []},
+            ], {"7022830": {"status": "available", "remaining": 300, "total": 300},
+                "8845800": {"status": "available", "remaining": 120, "total": 300}})
+        finally:
+            conn.close()
+
+        report.clear_current_accounts_cache()
+        with mock.patch.object(wb_session_sync, "current_account_uid", return_value=""), \
+                mock.patch.object(trae, "current_local_uids", return_value=set()), \
+                mock.patch.object(mm, "current_local_account", return_value=None), \
+                mock.patch.object(xiaohuanxiong, "current_local_account", return_value=dict(local)):
+            cur = report.current_account_uids(force=True)
+            self.assertIn("7022830", cur["xiaohuanxiong"])
+            self.assertTrue(report.account_is_current("xiaohuanxiong", "7022830", "", cur))
+            conn = store.connect()
+            try:
+                ov = report.build_overview(conn)
+            finally:
+                conn.close()
+        by_plat = {g["platform"]: g["accounts"] for g in ov["accounts"]}
+        self.assertEqual([a["id"] for a in by_plat["xiaohuanxiong"] if a.get("current")],
+                         ["7022830"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ import json
 import os
 import time
 import unittest
+from datetime import date, datetime, timedelta
 from unittest import mock
 
 try:
@@ -363,8 +364,9 @@ class TraeAlignmentTests(_support.IsolatedCase):
             })
             calls = []
 
-            def fake_run(_conn, account_id, action="manual"):
+            def fake_run(_conn, account_id, action="manual", force=False):
                 calls.append((account_id, action))
+                self.assertTrue(force)
                 return {
                     "ok": True, "status": "success", "message": "ok",
                     "last_checkin_time": 1700000000, "checkin_streak": 3,
@@ -453,6 +455,236 @@ class TraeAlignmentTests(_support.IsolatedCase):
         self.assertIn(".modal-traec", app_css)
         self.assertIn(".trae-table", app_css)
         self.assertIn(".pf-viewswitch", app_css)
+
+
+class TraeAuditRegressionTests(_support.IsolatedCase):
+    def _acc(self) -> dict:
+        return {"id": "a1", "platform": "trae_cn", "access_token": "tok", "uid": "u1"}
+
+    def test_claim_precheck_reports_checked_in_inactive_and_auth_failure(self) -> None:
+        acc = self._acc()
+        calls: list[str] = []
+
+        def fake_checkin(url, body, headers=None, timeout=20):
+            calls.append(url)
+            return 200, {"code": 0, "checkedIn": True, "credits": 30, "enable": True}
+
+        with mock.patch.object(trae, "_http_json", side_effect=fake_checkin):
+            res = trae.claim(acc)
+        self.assertEqual(res["status"], "already_checked")
+        self.assertEqual(res["credits"], 30)
+        self.assertEqual(calls, [trae.CHECKIN_STATUS])
+
+        calls.clear()
+
+        def fake_inactive(url, body, headers=None, timeout=20):
+            calls.append(url)
+            return 200, {"code": 0, "checked_in": False, "active": False, "enable": False}
+
+        with mock.patch.object(trae, "_http_json", side_effect=fake_inactive):
+            res2 = trae.claim(acc)
+        self.assertEqual(res2["status"], "inactive")
+        self.assertFalse(res2["active"])
+        self.assertEqual(calls, [trae.CHECKIN_STATUS])
+
+        calls.clear()
+
+        def fake_unauthorized(url, body, headers=None, timeout=20):
+            calls.append(url)
+            return 401, {"code": 1001, "message": "会话失效"}
+
+        with mock.patch.object(trae, "_http_json", side_effect=fake_unauthorized):
+            res3 = trae.claim(acc)
+        self.assertEqual(res3["status"], "invalid")
+        self.assertTrue(res3["auth"])
+        self.assertEqual(calls, [trae.CHECKIN_STATUS])
+
+    def test_status_supports_camel_case_checked_in(self) -> None:
+        acc = self._acc()
+        with mock.patch.object(trae, "_http_json", return_value=(
+                200, {"code": 0, "checkedIn": True, "credits": 12, "enable": True})):
+            st = trae.get_status(acc)
+        self.assertTrue(st["ok"])
+        self.assertTrue(st["checked_in"])
+        self.assertTrue(st["active"])
+        self.assertEqual(st["credits"], 12)
+
+    def test_checkin_device_id_accepts_leading_zero(self) -> None:
+        did = "0123456789012345"
+        self.assertTrue(trae._valid_checkin_did(did))
+        acc = {"id": "a1", "platform": "trae_cn", "uid": "u1",
+               "extra": {"checkin_device_id": did}}
+        self.assertEqual(trae._checkin_device_id(acc), did)
+
+    def test_inactive_retry_is_deferred_instead_of_stopped_for_the_day(self) -> None:
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "uid-inactive", "name": "Inactive",
+                "access_token": "tok", "refresh_token": "rt",
+            })
+            cfg, err = accounts.set_checkin_config(
+                conn, {"enabled": True, "window_start": 360, "window_end": 720}, "trae_cn")
+            self.assertIsNone(err)
+            self.assertTrue(cfg["enabled"])
+            conn.execute("UPDATE my_accounts SET schedule_minute=0, schedule_date=? WHERE id=?",
+                         (date.today().isoformat(), saved["id"]))
+            conn.commit()
+            scheduler.reset_state()
+            now = time.time()
+            with mock.patch.object(scheduler.time, "time", return_value=now), \
+                    mock.patch.object(scheduler, "run_checkin", return_value={
+                        "ok": False, "status": "inactive", "message": "活动未开放"}):
+                ran = scheduler._tick_trae_managed(conn, date.today().isoformat(), 600)
+            self.assertTrue(ran)
+            state = scheduler._retry_state.get(saved["id"]) or {}
+            self.assertFalse(state.get("stopped"))
+            self.assertGreater(float(state.get("next") or 0), now)
+        finally:
+            conn.close()
+
+    def test_round_lock_and_inactive_only_aggregates_to_no_accounts(self) -> None:
+        conn = store.connect()
+        try:
+            accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "uid-only-inactive", "name": "Inactive",
+                "access_token": "tok", "refresh_token": "rt",
+            })
+            with scheduler._TRAE_CHECKIN_ROUND_LOCK:
+                blocked = scheduler.run_trae_cn_all(conn, force=True)
+            self.assertEqual(blocked["status"], "already_running")
+            with mock.patch.object(scheduler, "run_checkin", return_value={
+                    "ok": False, "status": "inactive", "message": "活动未开放"}), \
+                    mock.patch.object(scheduler.time, "sleep"):
+                res = scheduler.run_trae_cn_all(conn, force=True)
+            self.assertEqual(res["status"], "no_accounts")
+            self.assertEqual(len(res["results"]), 1)
+            self.assertEqual(res["results"][0]["status"], "inactive")
+        finally:
+            conn.close()
+
+    def test_force_run_bypasses_today_cache_and_forced_empty_run_logs_no_accounts(self) -> None:
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "uid-force", "name": "Force",
+                "access_token": "tok", "refresh_token": "rt",
+            })
+            full = accounts.get_account(conn, saved["id"])
+            accounts.record_checkin(conn, full, "success", "今日已签到", credit=5, action="auto")
+            with mock.patch.object(trae, "claim", return_value={
+                    "ok": True, "status": "success", "message": "ok", "credits": 5}) as claim, \
+                    mock.patch.object(trae, "refresh_account_credits"):
+                res = scheduler.run_checkin(conn, saved["id"], action="auto", force=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "success")
+            claim.assert_called_once()
+
+            conn.execute("DELETE FROM my_accounts")
+            conn.execute("DELETE FROM checkin_logs")
+            conn.commit()
+            empty = scheduler.run_trae_cn_all(conn, force=True)
+            self.assertEqual(empty["status"], "no_accounts")
+            row = conn.execute(
+                "SELECT status, action FROM checkin_logs WHERE platform='trae_cn'"
+                " AND status='no_accounts'").fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["action"], "auto")
+        finally:
+            conn.close()
+
+    def test_same_uid_sibling_gets_checkin_state_and_metadata_before_refresh(self) -> None:
+        conn = store.connect()
+        try:
+            first = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "uid-pair", "name": "CN",
+                "access_token": "tok-a", "refresh_token": "rt-a",
+            })
+            sibling = accounts.upsert_account(conn, {
+                "platform": "trae_solo_cn", "uid": "uid-pair", "name": "SOLO",
+                "access_token": "tok-b", "refresh_token": "rt-b",
+            })
+            reps = scheduler._trae_cn_representatives(accounts.list_accounts(conn))
+            sibling_id = (sibling["id"] if reps.get("uid-pair") == first["id"]
+                          else first["id"])
+            result = {
+                "ok": True, "status": "success", "message": "ok", "credits": 20,
+                "last_checkin_time": 1700000000, "checkin_streak": 6,
+                "checkin_rewards": {"credit": 20},
+            }
+            refreshed: list[str] = []
+            with mock.patch.object(trae, "claim", return_value=result), \
+                    mock.patch.object(trae, "refresh_account_credits",
+                                      side_effect=lambda _c, aid, _a: refreshed.append(aid)), \
+                    mock.patch.object(scheduler.time, "sleep"):
+                out = scheduler.run_trae_cn_all(conn, force=True)
+            self.assertEqual(out["status"], "success")
+            sib = accounts.get_account(conn, sibling_id)
+            self.assertEqual(sib.get("last_checkin_date"), date.today().isoformat())
+            self.assertEqual(sib.get("last_checkin_status"), "already_checked")
+            extra = json.loads(sib.get("extra") or "{}")
+            self.assertEqual(extra.get("checkin_streak"), 6)
+            self.assertEqual(extra.get("checkin_rewards"), {"credit": 20})
+            self.assertIn(sibling_id, refreshed)
+        finally:
+            conn.close()
+
+    def test_saving_window_keeps_in_window_plan_and_rejects_out_of_window(self) -> None:
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "uid-plan", "name": "Plan",
+                "access_token": "tok", "refresh_token": "rt",
+            })
+            today = date.today().isoformat()
+            conn.execute("UPDATE my_accounts SET schedule_minute=500, schedule_date=? WHERE id=?",
+                         (today, saved["id"]))
+            conn.commit()
+            cfg, err = accounts.set_checkin_config(
+                conn, {"enabled": True, "window_start": 360, "window_end": 720}, "trae_cn")
+            self.assertIsNone(err)
+            row = conn.execute("SELECT schedule_minute, schedule_date FROM my_accounts WHERE id=?",
+                               (saved["id"],)).fetchone()
+            self.assertEqual((row["schedule_minute"], row["schedule_date"]), (500, today))
+            with mock.patch.object(accounts, "pick_minute", return_value=430):
+                accounts.set_checkin_config(
+                    conn, {"enabled": True, "window_start": 400, "window_end": 450}, "trae_cn")
+            row2 = conn.execute(
+                "SELECT schedule_minute, schedule_date FROM my_accounts WHERE id=?",
+                (saved["id"],)).fetchone()
+            self.assertEqual((row2["schedule_minute"], row2["schedule_date"]), (430, today))
+        finally:
+            conn.close()
+
+    def test_auto_checkin_log_prune_keeps_manual_and_recent_rows(self) -> None:
+        conn = store.connect()
+        try:
+            now = datetime.now()
+            old = (now.date() - timedelta(days=31)).isoformat()
+            recent = (now.date() - timedelta(days=1)).isoformat()
+            rows = [
+                ("old-auto", old, "auto"),
+                ("recent-auto", recent, "auto"),
+                ("old-manual", old, "manual"),
+            ]
+            for aid, day, action in rows:
+                conn.execute(
+                    "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name,"
+                    " action, status, message, credit, duration_ms)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (f"{day}T09:00:00", day, "trae_cn", aid, aid, action,
+                     "success", "ok", 1, 0),
+                )
+            conn.commit()
+            removed = scheduler._prune_trae_cn_checkin_logs(conn, now=now)
+            self.assertEqual(removed, 1)
+            remaining = {
+                row["account_id"]
+                for row in conn.execute("SELECT account_id FROM checkin_logs").fetchall()
+            }
+            self.assertEqual(remaining, {"recent-auto", "old-manual"})
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

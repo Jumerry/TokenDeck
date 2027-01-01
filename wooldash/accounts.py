@@ -167,29 +167,46 @@ def set_checkin_config(conn: sqlite3.Connection, patch: dict,
     else:
         store.meta_set(conn, CHECKIN_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
     conn.commit()
-    # 本次配置范围内的账号今天按新的时间段重新随机一次
+    # 配置变更只重排不在新时间窗内的当日计划，仍在窗口内的执行分钟保持不变。
     today = date.today().isoformat()
     if scope_platforms:
         placeholders = ",".join("?" for _ in scope_platforms)
         rows = conn.execute(
-            f"SELECT id FROM my_accounts WHERE platform IN ({placeholders})", scope_platforms
+            "SELECT id, schedule_minute, schedule_date FROM my_accounts"
+            f" WHERE platform IN ({placeholders})", scope_platforms
         ).fetchall()
     else:
-        rows = conn.execute("SELECT id FROM my_accounts").fetchall()
+        rows = conn.execute(
+            "SELECT id, schedule_minute, schedule_date FROM my_accounts").fetchall()
     for row in rows:
+        try:
+            current = int(row["schedule_minute"])
+        except (TypeError, ValueError):
+            current = None
+        if (row["schedule_date"] == today and current is not None
+                and int(cfg["window_start"]) <= current <= int(cfg["window_end"])):
+            continue
         minute = pick_minute(cfg["window_start"], cfg["window_end"])
         conn.execute("UPDATE my_accounts SET schedule_minute = ?, schedule_date = ? WHERE id = ?",
                      (minute, today, row["id"]))
     conn.commit()
-    # 非托管账号的当日计划也清空（按平台范围保留其他平台的计划）
+    # 非托管账号同样保留仍在窗口内的当日计划，范围外或窗口外的才清空重排。
     with _RO_SCHED_LOCK:
-        if scope_platforms:
-            current = ro_schedule_map(conn)
-            kept = {k: v for k, v in current.items()
-                    if str(k).partition("::")[0] not in scope_platforms}
-            store.meta_set(conn, RO_SCHEDULE_KEY, json.dumps(kept, ensure_ascii=False))
-        else:
-            store.meta_set(conn, RO_SCHEDULE_KEY, "{}")
+        kept = {}
+        for key, value in ro_schedule_map(conn).items():
+            platform = str(key).partition("::")[0]
+            if scope_platforms and platform not in scope_platforms:
+                kept[key] = value
+                continue
+            if not isinstance(value, dict) or value.get("date") != today:
+                continue
+            try:
+                minute = int(value.get("minute"))
+            except (TypeError, ValueError):
+                continue
+            if int(cfg["window_start"]) <= minute <= int(cfg["window_end"]):
+                kept[key] = value
+        store.meta_set(conn, RO_SCHEDULE_KEY, json.dumps(kept, ensure_ascii=False))
     return cfg, None
 
 

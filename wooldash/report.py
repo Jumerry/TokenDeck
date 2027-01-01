@@ -561,6 +561,12 @@ def current_account_uids(force: bool = False) -> dict[str, set[str]]:
         if isinstance(a, dict):
             _add(xiaohuanxiong.PLATFORM, a.get("uid"))
             _add(xiaohuanxiong.PLATFORM, a.get("id"))
+            sub = xiaohuanxiong.subject_of(a)
+            if sub:
+                # 本机登录态的 uid 是 JWT sub（pu-...），账号卡片经合并后常为官方数值 ID，
+                # 需要把当前 sub 映射到合并后的规范 ID（只读账号库）才能命中「当前使用」。
+                for aid in xiaohuanxiong.account_ids_for_subject(sub):
+                    _add(xiaohuanxiong.PLATFORM, aid)
     except Exception:
         pass
     with _CURRENT_LOCK:

@@ -769,9 +769,12 @@ def switch_account(platform: str, account_id: str, *, app_override: str | None =
     if not _SWITCH_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "正在切换 WorkBuddy Code 账号，请稍后重试"}
     try:
-        return _switch_locked(plat, account_id, app_override=app_override,
-                              launch=launch, stop_client=stop_client,
-                              user_data_dir=user_data_dir, sync_sessions=sync_sessions)
+        with wb_switch._cross_process_switch_lock(plat):
+            return _switch_locked(plat, account_id, app_override=app_override,
+                                  launch=launch, stop_client=stop_client,
+                                  user_data_dir=user_data_dir, sync_sessions=sync_sessions)
+    except wb_switch.SwitchError as exc:
+        return {"ok": False, "error": str(exc)}
     finally:
         _SWITCH_LOCK.release()
 
@@ -795,13 +798,8 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
         wb._ensure_token(platform, account)
     except Exception as exc:
         return {"ok": False, "error": f"刷新目标账号登录凭据失败：{exc}"}
-    failure = account.get("_wb_refresh_failure") or {}
-    quota_error = _text(account.get("quota_error"))
-    status_text = _text(account.get("cockpit_status")).lower()
-    if (failure.get("kind") == "auth"
-            or quota_error in (wb.REAUTH_REQUIRED, "REAUTH_REQUIRED")
-            or status_text in ("reauth", "reauth_required")):
-        reason = _text(failure.get("message")) or quota_error or status_text or "登录已失效"
+    reason = wb_switch._reauth_block_reason(account)
+    if reason:
         return {"ok": False, "error": f"目标账号登录凭据已失效，请先重新登录或重新授权后再切换（{reason}）"}
     if not _text(account.get("access_token")):
         return {"ok": False, "error": "目标账号缺少可用的 access_token，请先重新登录"}
@@ -905,6 +903,43 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
         switch_journal = wb_session_sync.begin_switch_journal(platform, journal_files)
     except Exception as exc:
         return _abort(f"创建切号事务日志失败：{exc}", backup_dir)
+    # 提交前重新读取目标账号：其他进程或后台续期可能已轮换凭据，必须用最新登录态重建。
+    try:
+        latest = wb.find_account(platform, acc_id, force=True)
+    except Exception as exc:
+        switch_journal.rollback()
+        return _abort(f"复核目标账号登录凭据失败：{exc}", backup_dir)
+    if not latest:
+        switch_journal.rollback()
+        return _abort("目标账号在切换期间已被删除，请刷新账号列表后重试", backup_dir)
+    latest_uid = wb_switch._safe_uid(latest.get("uid"))
+    latest_enterprise = _text(latest.get("enterprise_id"))
+    if latest_uid != uid or latest_enterprise != raw_enterprise:
+        switch_journal.rollback()
+        return _abort("目标账号身份在切换期间发生变化，请重新选择账号", backup_dir)
+    reason = wb_switch._reauth_block_reason(latest)
+    if reason:
+        switch_journal.rollback()
+        return _abort(f"目标账号在切换期间登录凭据已失效（{reason}），请重新登录或重新授权后再切换", backup_dir)
+    if (wb_switch._credential_fingerprint(latest)
+            != wb_switch._credential_fingerprint(account)):
+        try:
+            wb._ensure_token(platform, latest)
+        except Exception as exc:
+            switch_journal.rollback()
+            return _abort(f"刷新最新目标账号登录凭据失败：{exc}", backup_dir)
+        reason = wb_switch._reauth_block_reason(latest)
+        if reason or not _text(latest.get("access_token")):
+            switch_journal.rollback()
+            return _abort("目标账号最新登录凭据已失效，请先重新登录后再切换", backup_dir)
+        try:
+            session = _build_session(platform, latest, current)
+            plaintext = json.dumps(session, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            secret_value = _encode_stored_value(plaintext, db_path, platform)
+        except Exception as exc:
+            switch_journal.rollback()
+            return _abort(f"使用最新登录凭据重建 WorkBuddy Code 登录态失败：{exc}", backup_dir)
+        account = latest
 
     try:
         _write_state_db(db_path, platform, secret_value, old_uid, uid)

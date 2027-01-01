@@ -51,6 +51,15 @@ def _region(value: str | None) -> str:
     return "cn" if raw in ("", "cn", "china", "mainland") else "intl"
 
 
+def _norm_identity(value) -> str:
+    return str(value or "").strip().lower()
+
+
+def _norm_email(value) -> str:
+    raw = _norm_identity(value)
+    return raw if "@" in raw else ""
+
+
 def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
@@ -167,10 +176,10 @@ def _identity_once(access_token: str, origin: str, timeout: int = 15) -> dict:
         return ""
 
     uid = pick("realUserID", "real_user_id", "userID", "user_id")
-    if not uid:
-        raise MMPollError("MiniMax 用户信息缺少账号 UID，无法保存授权")
     nickname = pick("subUserName", "sub_user_name", "userName", "user_name", "name")
     email = pick("email", "userMail", "user_email", "userEmail")
+    if not (uid or nickname or email):
+        raise MMPollError("MiniMax 用户信息缺少账号标识（UID/邮箱/昵称），无法保存授权")
     return {
         "uid": uid,
         "user_id": pick("userID", "user_id"),
@@ -441,7 +450,14 @@ def _save_account(session: dict, token_body: dict) -> dict:
         raise MMPollError("MiniMax 未返回 access_token，请重新授权")
     region = _region(session.get("region"))
     identity = _identity(access_token, region)
-    uid = str(identity["uid"])
+    uid = _norm_identity(identity.get("uid"))
+    nickname = str(identity.get("name") or "").strip()
+    email = str(identity.get("email") or "").strip()
+    email_n = _norm_email(email)
+    name_n = _norm_identity(nickname)
+    seed = uid or email_n or name_n
+    if not seed:
+        raise MMPollError("MiniMax 授权未返回可用的账号标识，无法保存")
 
     now_ts = int(time.time())
     try:
@@ -464,28 +480,48 @@ def _save_account(session: dict, token_body: dict) -> dict:
     conn = store.connect()
     try:
         rows = store.imported_accounts(conn, PLATFORM)
+
+        def _row_identity(r: dict) -> tuple[str, str, str]:
+            return (_norm_identity(r.get("uid")),
+                    _norm_email(r.get("email")),
+                    _norm_identity(r.get("name")))
+
+        def _matches_new_identity(r: dict) -> bool:
+            r_uid, r_email, r_name = _row_identity(r)
+            if uid and r_uid:
+                return r_uid == uid
+            if email_n and r_email:
+                return r_email == email_n
+            if not uid and not email_n and name_n and r_name:
+                return r_name == name_n
+            return False
+
+        def _verify_reauth_target(r: dict) -> bool:
+            r_uid, r_email, r_name = _row_identity(r)
+            if r_uid and uid:
+                return r_uid == uid
+            if r_uid or uid:
+                # 一侧缺少 UID 时只能靠双方都有的邮箱确认；UID 冲突时不能按其他字段兜底。
+                return bool(r_email and email_n and r_email == email_n)
+            if r_email or email_n:
+                return bool(r_email and email_n and r_email == email_n)
+            return bool(r_name and name_n and r_name == name_n)
+
         target = None
         if reauth:
-            keys = {str(reauth.get("account_id") or ""), str(reauth.get("dedupe_key") or ""), str(reauth.get("uid") or "")}
+            keys = {str(reauth.get("account_id") or ""),
+                    str(reauth.get("dedupe_key") or ""),
+                    str(reauth.get("uid") or "")} - {""}
             target = next((r for r in rows
-                           if {str(r.get("account_id") or ""), str(r.get("dedupe_key") or ""), str(r.get("uid") or "")} & keys), None)
+                           if keys and {str(r.get("account_id") or ""),
+                                        str(r.get("dedupe_key") or ""),
+                                        str(r.get("uid") or "")} & keys), None)
             if not target:
                 raise MMPollError("要重新授权的账号已不存在，请关闭后重试")
-            target_uid = str(target.get("uid") or "")
-            if target_uid and uid != target_uid:
-                raise MMPollError("授权账号与目标账号不一致，请使用原 MiniMax 账号完成重新授权")
-            if not target_uid:
-                # 旧数据缺 UID 时再按名称/邮箱兜底确认一次，避免串号。
-                t_name = str(target.get("name") or "").strip()
-                t_email = str(target.get("email") or "").strip().lower()
-                i_email = str(identity.get("email") or "").strip().lower()
-                if t_email and i_email and t_email != i_email:
-                    raise MMPollError("授权账号与目标账号不一致，请使用原 MiniMax 账号完成重新授权")
-                if not t_email and t_name and t_name not in (identity.get("name") or "", identity.get("email") or "", uid):
-                    # 原账号没有 UID/邮箱，无法可靠校验时拒绝覆盖
-                    raise MMPollError("原账号缺少 UID 信息，无法校验授权身份，请先删除后重新添加")
+            if not _verify_reauth_target(target):
+                raise MMPollError("无法确认授权账号与目标账号一致，请使用原 MiniMax 账号完成重新授权")
         else:
-            target = next((r for r in rows if str(r.get("uid") or "") == uid), None)
+            target = next((r for r in rows if _matches_new_identity(r)), None)
 
         if target:
             extra = target.get("extra") or {}
@@ -496,17 +532,19 @@ def _save_account(session: dict, token_body: dict) -> dict:
                     extra = {}
             if not isinstance(extra, dict):
                 extra = {}
-            dedupe_key = str(target.get("dedupe_key") or uid)
-            account_id = str(target.get("account_id") or f"minimax_code_{hashlib.md5(uid.encode()).hexdigest()}")
-            name = str(target.get("name") or identity.get("name") or identity.get("email") or uid)
-            email = str(target.get("email") or identity.get("email") or "")
+            # 本次身份缺 UID 时沿用目标账号已有 UID，不能清空既有身份。
+            uid = uid or _norm_identity(target.get("uid"))
+            email = email or str(target.get("email") or "").strip()
+            dedupe_key = str(target.get("dedupe_key") or seed)
+            account_id = str(target.get("account_id") or f"minimax_code_{hashlib.md5(seed.encode()).hexdigest()}")
+            name = nickname or str(target.get("name") or "") or email or uid or seed
+            email = email or str(target.get("email") or "")
             added = False
         else:
             extra = {}
-            dedupe_key = uid
-            account_id = f"minimax_code_{hashlib.md5(uid.encode()).hexdigest()}"
-            name = str(identity.get("name") or identity.get("email") or uid)
-            email = str(identity.get("email") or "")
+            dedupe_key = seed
+            account_id = f"minimax_code_{hashlib.md5(seed.encode()).hexdigest()}"
+            name = nickname or email or uid or seed
             added = True
 
         if target:
@@ -540,6 +578,11 @@ def _save_account(session: dict, token_body: dict) -> dict:
     finally:
         conn.close()
     mm.clear_cache()
+    try:
+        mm.touch_last_used({"account_id": account_id, "dedupe_key": dedupe_key,
+                            "uid": uid})
+    except Exception:
+        pass
     snapshot_warning = ""
     try:
         # 对齐 Cockpit complete_login：保存后立即执行一次账号刷新（资料、额度、
@@ -752,7 +795,10 @@ def refresh_account(acc: dict) -> dict:
         # 本机 MiniMax Code 客户端与账号库可能共享同一份授权：客户端续期会轮换 refresh token，
         # 客户端先续期时先采纳它的新凭据（不论账号来源是本地导入、OAuth 还是切号写入），避免拿
         # 已作废的 refresh token 去刷新导致 invalid_grant。
+        persist_error = ""
+
         def _adopt_local(local_acc: dict | None) -> bool:
+            nonlocal persist_error
             if not local_acc:
                 return False
             la = str(local_acc.get("access_token") or "")
@@ -778,7 +824,7 @@ def refresh_account(acc: dict) -> dict:
             token_type = str(local_acc.get("token_type") or "Bearer")
             conn = store.connect()
             try:
-                store.update_imported_token(
+                saved = store.update_imported_token(
                     conn, PLATFORM,
                     {"access_token": la or cur_access,
                      "refresh_token": lrt or cur_refresh,
@@ -792,6 +838,9 @@ def refresh_account(acc: dict) -> dict:
                 )
             finally:
                 conn.close()
+            if not saved:
+                persist_error = "采纳 MiniMax 客户端新凭据后写入账号库失败，请检查磁盘权限后重试"
+                return False
             acc.update({
                 "access_token": la or cur_access,
                 "refresh_token": lrt or cur_refresh,
@@ -858,6 +907,8 @@ def refresh_account(acc: dict) -> dict:
 
         if _adopt_local(_find_local()):
             return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
+        if persist_error:
+            return {"ok": False, "refreshed": False, "auth": False, "error": persist_error}
         # 客户端正在运行且与本账号共享同一份凭据：续期交给客户端，避免并发轮换 refresh token。
         try:
             from . import mm_switch
@@ -869,6 +920,8 @@ def refresh_account(acc: dict) -> dict:
             # 官方客户端正在续期：短暂等待它落盘的新凭据并采纳，避免双方同时消费同一个 refresh token。
             if _adopt_local(_wait_for_client_refresh()):
                 return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
+            if persist_error:
+                return {"ok": False, "refreshed": False, "auth": False, "error": persist_error}
         if shared_with_client and mm.local_client_running():
             exp = int(acc.get("expires_at") or 0)
             if str(acc.get("access_token") or "") and (not exp or exp > time.time() + 30):
@@ -907,6 +960,8 @@ def refresh_account(acc: dict) -> dict:
         if lock_busy:
             if _adopt_local(_wait_for_client_refresh()):
                 return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
+            if persist_error:
+                return {"ok": False, "refreshed": False, "auth": False, "error": persist_error}
             exp = int(acc.get("expires_at") or 0)
             if str(acc.get("access_token") or "") and (not exp or exp > time.time() + 30):
                 return {"ok": True, "refreshed": False, "auth": False,
@@ -918,6 +973,8 @@ def refresh_account(acc: dict) -> dict:
             # 拿到锁后复核客户端是否刚写入新凭据（例如上一轮官方续期刚提交）。
             if client_lock_dirs and _adopt_local(_find_local()):
                 return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
+            if persist_error:
+                return {"ok": False, "refreshed": False, "auth": False, "error": persist_error}
             status, body = _post_form(f"{origin}/oauth2/token", {
                 "grant_type": "refresh_token",
                 "refresh_token": rt,
@@ -998,6 +1055,15 @@ def refresh_account(acc: dict) -> dict:
                     held_locks=set(locked_paths), align_records=align_records)
             except Exception as exc:
                 client_sync = {"ok": False, "updated": [], "errors": [str(exc)]}
+            if (acc.get("account_id") or acc.get("dedupe_key")) and not saved:
+                # 新令牌已经生效，即使账号库落盘失败也要尽量回写客户端，避免客户端继续
+                # 持有刚被轮换掉的 refresh_token，但仍必须向调用方报告失败。
+                mm.clear_cache()
+                return {
+                    "ok": False, "refreshed": True, "auth": False, "saved": False,
+                    "expires_at": expires_at, "client_sync": client_sync,
+                    "error": "MiniMax 登录凭据已续期，但写入账号库失败，请检查磁盘权限后重试",
+                }
             mm.clear_cache()
             result = {"ok": True, "refreshed": True, "auth": False, "saved": saved,
                       "expires_at": expires_at, "client_sync": client_sync}
@@ -1016,8 +1082,8 @@ def refresh_account(acc: dict) -> dict:
 
 def _local_record_matches_account(account: dict, local: dict) -> bool:
     """本机客户端记录是否属于该账号：UID 相同，或持有相同 access/refresh 令牌（同一份授权）。"""
-    a_uid = str((account or {}).get("uid") or "").strip()
-    l_uid = str((local or {}).get("uid") or "").strip()
+    a_uid = _norm_identity((account or {}).get("uid"))
+    l_uid = _norm_identity((local or {}).get("uid"))
     if a_uid and l_uid and a_uid == l_uid:
         return True
     a_access = str((account or {}).get("access_token") or "")

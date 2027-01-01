@@ -15,8 +15,8 @@ except ImportError:
     import _support
 
 from wooldash import (
-    accounts, cockpit, codebuddy_ext, codebuddy_switch, report, scheduler, store,
-    token_keeper, wb, wb_desktop_crypto,
+    accounts, cockpit, codebuddy_ext, codebuddy_switch, oauth_login, report, scheduler,
+    sessions, store, token_keeper, wb, wb_desktop_crypto, wb_session_sync,
 )
 
 
@@ -518,6 +518,277 @@ class WorkbuddyFinalAlignmentTests(_support.IsolatedCase):
         self.assertIn("planBadgeClass(a.plan, a.plan_style)", js)
         self.assertIn('["24h 临期积分", fmtC(a.expiring_soon ?? 0)', js)
         self.assertIn("wbGroups.map(cmCreditGroupHtml)", js)
+
+
+class WorkbuddyAuditRegressionTests(_support.IsolatedCase):
+    def _profile(self, **extra):
+        profile = {"uid": "u-oauth", "enterpriseId": "ent-1", "type": "personal",
+                   "nickname": "Profile", "email": "p@example.com", "pluginEnabled": True}
+        profile.update(extra)
+        return profile
+
+    def _token(self):
+        future = int(time.time()) + 3600
+        return {"access_token": "tok", "refresh_token": "ref", "token_type": "Bearer",
+                "expires_at": future, "refresh_expires_at": future + 86400,
+                "domain": "www.workbuddy.cn"}
+
+    def test_oauth_auth_raw_uses_platform_specific_session_shapes(self) -> None:
+        profile = self._profile()
+        token = self._token()
+        with mock.patch.object(wb, "fetch_account_profiles") as fetch:
+            domestic = oauth_login._oauth_auth_raw("workbuddy", token, profile)
+        fetch.assert_not_called()
+        self.assertEqual(domestic["account"]["uid"], "u-oauth")
+        self.assertEqual(domestic["auth"]["accessToken"], "tok")
+        self.assertEqual(len(domestic["accounts"]), 1)
+        self.assertEqual(len(domestic["allAccounts"]), 1)
+
+        with mock.patch.object(wb, "fetch_account_profiles") as fetch:
+            intl_code = oauth_login._oauth_auth_raw("codebuddy", token, profile)
+        fetch.assert_not_called()
+        self.assertEqual(intl_code["accessToken"], "tok")
+        self.assertNotIn("auth", intl_code)
+
+        profiles = [
+            {"uid": "u-oauth", "enterpriseId": "ent-1", "type": "personal",
+             "pluginEnabled": True, "nickname": "Enabled One"},
+            {"uid": "u-oauth", "enterpriseId": "ent-1", "type": "personal",
+             "pluginEnabled": True, "nickname": "Enabled Two"},
+            {"uid": "u-oauth", "enterpriseId": "ent-1", "type": "team",
+             "pluginEnabled": True, "nickname": "Enabled Team"},
+            {"uid": "u-oauth", "enterpriseId": "ent-2", "type": "personal",
+             "pluginEnabled": False, "nickname": "Disabled Other"},
+        ]
+        with mock.patch.object(wb, "fetch_account_profiles", return_value=profiles):
+            cn = oauth_login._oauth_auth_raw("codebuddy_cn", token, profile)
+        self.assertNotIn("allAccounts", cn)
+        self.assertEqual([row["nickname"] for row in cn["accounts"]],
+                         ["Enabled One", "Enabled Two", "Enabled Team"])
+        # 同 UID/租户/版次存在多个启用账号时不能借用其中任意一条资料。
+        self.assertEqual(cn["account"]["nickname"], "Profile")
+
+        unique = [profiles[0], profiles[3]]
+        with mock.patch.object(wb, "fetch_account_profiles", return_value=unique):
+            cn_unique = oauth_login._oauth_auth_raw(
+                "codebuddy_cn", token, dict(profile, type="personal"))
+        self.assertEqual(cn_unique["account"]["nickname"], "Enabled One")
+
+        with mock.patch.object(wb, "fetch_account_profiles", return_value=profiles):
+            ai = oauth_login._oauth_auth_raw("workbuddy_ai", token, profile)
+        self.assertEqual([row["nickname"] for row in ai["accounts"]],
+                         ["Enabled One", "Enabled Two", "Enabled Team"])
+        self.assertEqual(len(ai["allAccounts"]), 4)
+        self.assertTrue(any(row.get("pluginEnabled") is False for row in ai["allAccounts"]))
+
+    def test_oauth_identity_matching_uses_email_without_crossing_uid(self) -> None:
+        self.assertTrue(oauth_login._identity_matches("UID-1", "", " uid-1 ", ""))
+        self.assertTrue(oauth_login._identity_matches(
+            "", " same@example.com ", "", "SAME@example.com"))
+        self.assertFalse(oauth_login._identity_matches(
+            "uid-a", "same@example.com", "uid-b", "same@example.com"))
+        self.assertFalse(oauth_login._identity_matches("", "", "", ""))
+
+        res = oauth_login._finish_login(
+            {"platform": "workbuddy",
+             "target": {"id": "acc", "uid": "", "email": "owner@example.com",
+                        "enterprise_id": "ent-1"}},
+            {"uid": "other-uid", "email": "intruder@example.com",
+             "enterpriseId": "ent-1"}, self._token())
+        self.assertEqual(res.get("status"), "error")
+        self.assertIn("不一致", res.get("error") or "")
+
+    def test_ai_oauth_start_timeout_and_untrusted_host_validation(self) -> None:
+        with mock.patch.object(oauth_login, "_request_json_retry",
+                               return_value=(0, {})) as retry:
+            with self.assertRaises(oauth_login.OAuthError):
+                oauth_login.start_login("workbuddy_ai")
+        kwargs = retry.call_args.kwargs
+        self.assertEqual(kwargs.get("timeout"), 8)
+        self.assertEqual(kwargs.get("total_timeout"), 8)
+        self.assertEqual(kwargs.get("attempts"), 2)
+
+        body = {"code": 0, "data": {
+            "state": "state-1", "authUrl": "http://evil.example/login?state=state-1"}}
+        with mock.patch.object(oauth_login, "_request_json_retry",
+                               return_value=(200, body)):
+            with self.assertRaises(oauth_login.OAuthError) as ctx:
+                oauth_login.start_login("workbuddy_ai")
+        self.assertIn("来源不受信任", str(ctx.exception))
+
+    def test_quota_alert_config_is_independent_per_workbuddy_platform(self) -> None:
+        conn = store.connect()
+        try:
+            legacy = wb.quota_alert_config(conn)
+            self.assertFalse(legacy["enabled"])
+            saved, err = wb.set_quota_alert_config(
+                conn, {"enabled": True, "threshold": 40}, platform="workbuddy")
+            self.assertIsNone(err)
+            self.assertTrue(saved["enabled"])
+            self.assertEqual(saved["threshold"], 40)
+            saved_ai, err2 = wb.set_quota_alert_config(
+                conn, {"enabled": True, "threshold": 15}, platform="workbuddy_ai")
+            self.assertIsNone(err2)
+            self.assertEqual(saved_ai["threshold"], 15)
+            self.assertEqual(wb.quota_alert_config(conn, "workbuddy")["threshold"], 40)
+            self.assertEqual(wb.quota_alert_config(conn, "workbuddy_ai")["threshold"], 15)
+            self.assertFalse(wb.quota_alert_config(conn, "codebuddy_cn")["enabled"])
+            wb.set_quota_alert_config(conn, {"enabled": True, "threshold": 25})
+            self.assertTrue(wb.quota_alert_config(conn)["enabled"])
+        finally:
+            conn.close()
+
+    def test_ai_quota_alert_only_current_account_with_recommendation(self) -> None:
+        conn = store.connect()
+        try:
+            wb.set_quota_alert_config(
+                conn, {"enabled": True, "threshold": 20}, platform="workbuddy_ai")
+            store.save_accounts(
+                conn, "workbuddy_ai",
+                [{"id": "a1", "name": "Current"}, {"id": "a2", "name": "Other"},
+                 {"id": "a3", "name": "Healthy"}, {"id": "a4", "name": "Broken"}],
+                {"a1": {"remaining": 5, "total": 100},
+                 "a2": {"remaining": 1, "total": 100},
+                 "a3": {"remaining": 90, "total": 100},
+                 "a4": {"status": "error", "remaining": 0, "total": 0}},
+            )
+            identifiers = {
+                ("workbuddy_ai", "a1"): ("uid1", ""),
+                ("workbuddy_ai", "a2"): ("uid2", ""),
+                ("workbuddy_ai", "a3"): ("uid3", ""),
+                ("workbuddy_ai", "a4"): ("uid4", ""),
+            }
+            meta = [
+                {"id": "a1", "email": "a1@example.com"},
+                {"id": "a2", "email": "a2@example.com"},
+                {"id": "a3", "email": "a3@example.com"},
+                {"id": "a4", "email": "a4@example.com"},
+            ]
+            with mock.patch.object(wb, "identity_map", return_value=identifiers), \
+                    mock.patch.object(report, "current_account_identities",
+                                      return_value={"workbuddy_ai": {("uid1", "")}}), \
+                    mock.patch.object(wb, "read_accounts", return_value=meta):
+                alerts = wb.run_quota_alert_if_needed(conn)
+        finally:
+            conn.close()
+        self.assertEqual(len(alerts), 1)
+        alert = alerts[0]
+        self.assertEqual(alert["account_id"], "a1")
+        self.assertEqual(alert["platform"], "workbuddy_ai")
+        self.assertEqual(alert["recommended_account_id"], "a3")
+        self.assertEqual(alert["recommended_email"], "a3@example.com")
+        self.assertEqual(alert["email"], "a1@example.com")
+
+    def test_ai_summary_only_resource_fallback_builds_plan_base_group(self) -> None:
+        now = datetime.now()
+        summary = {
+            "SubscriptionPackageName": "Ultimate",
+            "SubscriptionPackageCode": cockpit.WB_PRO_PACKAGES["flagship"],
+            "IsPaidUser": True,
+            "Packages": [
+                {"PackageCode": cockpit.WB_PRO_PACKAGES["flagship"],
+                 "PackageName": "Ultimate", "CycleTotalCapacity": 300,
+                 "CycleRemainCapacity": 200, "CycleUsedCapacity": 100,
+                 "CycleResetTime": (now + timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")},
+                {"PackageCode": cockpit.WB_PACKAGES["bonus29"],
+                 "PackageName": "Bonus", "CycleTotalCapacity": 50,
+                 "CycleRemainCapacity": 20},
+            ],
+        }
+        data = cockpit._wb_resource_wrap(
+            "workbuddy_ai", {"id": "a1"}, [], raw_body={
+                "code": 0, "data": {"resourceSummary": summary}})
+        quota = data["quota"]["data"]
+        self.assertEqual(quota["remainingCredits"], 220.0)
+        self.assertEqual(quota["totalCredits"], 350.0)
+        self.assertEqual(quota["plan"], "Ultimate")
+        self.assertEqual(quota["plan_style"], "pro")
+        base = next(group for group in quota["credit_groups"] if group["kind"] == "planBase")
+        self.assertEqual(base["total"], 300.0)
+        self.assertEqual(base["remaining"], 200.0)
+        self.assertEqual(base["packages"][0]["packageCode"],
+                         cockpit.WB_PRO_PACKAGES["flagship"])
+
+    def test_ai_summary_total_aligns_with_synthesized_base_group(self) -> None:
+        now = datetime.now()
+        summary = {
+            "SubscriptionPackageCode": cockpit.WB_PRO_PACKAGES["flagship"],
+            "Packages": [
+                {"PackageCode": cockpit.WB_PRO_PACKAGES["flagship"],
+                 "CycleTotalCapacity": 300, "CycleRemainCapacity": 200,
+                 "CycleResetTime": (now + timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")},
+                {"PackageCode": cockpit.WB_PACKAGES["bonus29"],
+                 "CycleTotalCapacity": 50, "CycleRemainCapacity": 20},
+            ],
+        }
+        end = (now + timedelta(days=20)).strftime("%Y-%m-%d %H:%M:%S")
+        bonus = {"PackageCode": cockpit.WB_PACKAGES["bonus29"], "Status": 0,
+                 "CycleTotalCapacity": 50, "CycleRemainCapacity": 20,
+                 "CycleEndTime": end, "DeductionEndTime": end}
+        quota = cockpit._wb_resource_wrap(
+            "workbuddy_ai", {"id": "a1"}, [bonus], raw_body={
+                "code": 0, "data": {"resourceSummary": summary}})["quota"]["data"]
+        self.assertEqual(quota["remainingCredits"], 220.0)
+        self.assertEqual(quota["totalCredits"], 350.0)
+        base = next(group for group in quota["credit_groups"] if group["kind"] == "planBase")
+        self.assertEqual(base["total"], 300.0)
+
+    def test_raw_post_sends_accept_language_matching_platform(self) -> None:
+        seen: list[str] = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b"{}"
+
+        def fake_urlopen(req, timeout=None, context=None):
+            seen.append(req.get_header("Accept-language") or "")
+            return Response()
+
+        with mock.patch.object(wb.urllib.request, "urlopen", side_effect=fake_urlopen):
+            wb._raw_post({"access_token": "tok"}, "workbuddy_ai", "/v2/plugin/test")
+            wb._raw_post({"access_token": "tok"}, "workbuddy", "/v2/plugin/test")
+        self.assertEqual(seen, ["en", "zh"])
+
+    def test_pin_migration_failure_fails_sync_and_triggers_rollback(self) -> None:
+        meta = {"platforms": {"workbuddy": {"last_uid": "old"}}}
+        with mock.patch.object(wb_session_sync, "_workbuddy_paths",
+                               return_value=(self.home, os.path.join(self.home, "wb.db"), "")), \
+                mock.patch.object(wb_session_sync, "_select_extension_data_roots",
+                                  return_value=[]), \
+                mock.patch.object(wb_session_sync, "_remap_workbuddy_db",
+                                  return_value={"sessions": 0, "spaces": 0}), \
+                mock.patch.object(wb_session_sync, "_workbuddy_legacy_db_candidates",
+                                  return_value=[]), \
+                mock.patch.object(wb_session_sync, "_remap_legacy_db", return_value=0), \
+                mock.patch.object(wb_session_sync, "_active_backup", return_value=None), \
+                mock.patch.object(wb_session_sync, "_transfer_local_pins",
+                                  side_effect=RuntimeError("pins corrupt")):
+            res = wb_session_sync._sync_workbuddy_like_locked(
+                "workbuddy", "new-uid", "manual", True, meta, "old-uid", self.home)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("pins corrupt", res.get("error") or "")
+        self.assertTrue(res.get("rolled_back"))
+
+    def test_client_process_markers_do_not_cross_products(self) -> None:
+        workbuddy = sessions._client_process_markers("workbuddy")
+        ai = sessions._client_process_markers("workbuddy_ai")
+        cn = sessions._client_process_markers("codebuddy_cn")
+        intl = sessions._client_process_markers("codebuddy")
+        self.assertIn("/applications/workbuddy.app/", workbuddy)
+        self.assertNotIn("/applications/workbuddy.app/", ai)
+        self.assertIn("/applications/workbuddy ai.app/", ai)
+        self.assertNotIn("/applications/codebuddy.app/", cn)
+        self.assertIn("/applications/workbuddy code cn.app/", cn)
+        self.assertIn("/applications/codebuddy.app/", intl)
+        self.assertNotIn("/applications/workbuddy code cn.app/", intl)
 
 
 if __name__ == "__main__":

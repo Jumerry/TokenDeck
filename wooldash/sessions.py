@@ -235,10 +235,10 @@ def _configured_app_path(plat: str) -> str:
 
 def _client_process_markers(plat: str) -> tuple[str, ...]:
     names: set[str] = {
-        "workbuddy": ("workbuddy",),
-        "workbuddy_ai": ("workbuddy ai", "workbuddy"),
-        "codebuddy_cn": ("workbuddy code cn", "workbuddy code", "codebuddy cn", "codebuddy"),
-        "codebuddy": ("codebuddy", "workbuddy code"),
+        "workbuddy": {"workbuddy"},
+        "workbuddy_ai": {"workbuddy ai", "workbuddyai"},
+        "codebuddy_cn": {"workbuddy code cn", "codebuddy cn"},
+        "codebuddy": {"codebuddy", "workbuddy code"},
     }.get(plat, ())
     try:
         from . import apps

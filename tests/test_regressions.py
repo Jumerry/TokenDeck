@@ -364,6 +364,14 @@ class XhxClaimAutoOpenTests(_support.IsolatedCase):
     MANUAL_RES = {"ok": True, "status": "inactive", "active": False,
                   "manual_required": True, "credit": None,
                   "message": xiaohuanxiong.MANUAL_CLAIM_MSG}
+    MANUAL_STATUS = {"ok": True, "today_checked_in": False, "today_claimable": True,
+                     "manual_required": True, "active": False,
+                     "message": xiaohuanxiong.MANUAL_CLAIM_MSG}
+
+    def _persist_manual_status(self, conn) -> None:
+        from datetime import date
+        xiaohuanxiong.persist_status(conn, {"7022830": dict(self.MANUAL_STATUS)},
+                                     date.today().isoformat())
 
     def test_checkin_config_xhx_auto_open_default_and_toggle(self) -> None:
         conn = store.connect()
@@ -477,6 +485,175 @@ class XhxClaimAutoOpenTests(_support.IsolatedCase):
             self.assertIn("自动打开本机领取页", state.get("message") or "")
         finally:
             conn.close()
+
+    def test_status_refresh_manual_required_then_checkin_auto_opens(self) -> None:
+        conn = store.connect()
+        try:
+            self._persist_manual_status(conn)
+            state = store.ro_checkin_state(conn).get("xiaohuanxiong::7022830") or {}
+            self.assertEqual(state.get("status"), "inactive")
+            self.assertTrue(state.get("manual_required"))
+            opened = []
+            with mock.patch.object(ro_common, "find_account", return_value=self.ACC), \
+                    mock.patch.object(scheduler, "_ro_checkin_account",
+                                      side_effect=AssertionError("不应重复请求官方签到接口")), \
+                    mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})), \
+                    mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+                res = scheduler.run_ro_checkin(conn, "xiaohuanxiong", "7022830", action="manual")
+                again = scheduler.run_ro_checkin(conn, "xiaohuanxiong", "7022830", action="manual")
+            self.assertTrue(res.get("manual_required"))
+            self.assertTrue(res.get("claim_auto_opened"))
+            self.assertTrue(res.get("claim_key"))
+            self.assertIn(res["claim_key"], opened[0])
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(again.get("manual_required"))
+            self.assertFalse(again.get("claim_auto_opened"))
+            self.assertNotIn("claim_key", again)
+            self.assertEqual(len(opened), 1)
+        finally:
+            conn.close()
+
+    def test_scheduler_tick_auto_opens_after_status_refresh_inactive(self) -> None:
+        conn = store.connect()
+        try:
+            self._persist_manual_status(conn)
+            opened = []
+
+            def fake_accounts(platform, force=False):
+                return [self.ACC] if platform == "xiaohuanxiong" else []
+
+            with mock.patch.object(scheduler, "_ro_accounts", side_effect=fake_accounts), \
+                    mock.patch.object(accounts, "ensure_ro_schedule", return_value=0), \
+                    mock.patch.object(scheduler, "_ro_checkin_account",
+                                      side_effect=AssertionError("不应重复请求官方签到接口")), \
+                    mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})), \
+                    mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+                scheduler._tick(conn)
+                scheduler._tick(conn)
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(opened[0].startswith("http://127.0.0.1:8765/xhx-claim?key="))
+        finally:
+            conn.close()
+
+    def test_account_refresh_manual_required_then_tick_auto_opens(self) -> None:
+        conn = store.connect()
+        try:
+            opened = []
+
+            def fake_accounts(platform, force=False):
+                return [self.ACC] if platform == "xiaohuanxiong" else []
+
+            with mock.patch.object(report, "sync_platform", return_value={"ok": True, "accounts": 1}), \
+                    mock.patch.object(xiaohuanxiong, "read_accounts", return_value=[self.ACC]), \
+                    mock.patch.object(xiaohuanxiong, "_welfare_state",
+                                      return_value=dict(self.MANUAL_STATUS)):
+                platform_refresh._do_account(conn, "xiaohuanxiong")
+            state = store.ro_checkin_state(conn).get("xiaohuanxiong::7022830") or {}
+            self.assertEqual(state.get("status"), "inactive")
+            self.assertTrue(state.get("manual_required"))
+            with mock.patch.object(scheduler, "_ro_accounts", side_effect=fake_accounts), \
+                    mock.patch.object(accounts, "ensure_ro_schedule", return_value=0), \
+                    mock.patch.object(scheduler, "_ro_checkin_account",
+                                      side_effect=AssertionError("不应重复请求官方签到接口")), \
+                    mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})), \
+                    mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+                scheduler._tick(conn)
+            self.assertEqual(len(opened), 1)
+        finally:
+            conn.close()
+
+    def test_run_ro_all_auto_opens_after_status_refresh_inactive(self) -> None:
+        conn = store.connect()
+        try:
+            self._persist_manual_status(conn)
+            opened = []
+
+            def fake_accounts(platform, force=False):
+                return [self.ACC] if platform == "xiaohuanxiong" else []
+
+            with mock.patch.object(scheduler, "_ro_accounts", side_effect=fake_accounts), \
+                    mock.patch.object(scheduler, "_ro_checkin_account",
+                                      side_effect=AssertionError("不应重复请求官方签到接口")), \
+                    mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})), \
+                    mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+                out = scheduler.run_ro_all(conn, "xiaohuanxiong", action="manual")
+            manual = [r for r in out if r.get("manual_required")]
+            self.assertEqual(len(manual), 1)
+            self.assertTrue(manual[0].get("claim_key"))
+            self.assertEqual(len(opened), 1)
+        finally:
+            conn.close()
+
+    def test_claim_session_persisted_across_restart(self) -> None:
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC):
+            created = xiaohuanxiong.create_claim_session("7022830")
+        self.assertTrue(created.get("ok"))
+        key = created["key"]
+        # 模拟进程重启：清空内存缓存，只保留 SQLite 中的持久化会话
+        xiaohuanxiong._CLAIM_SESSIONS.clear()
+        self.assertTrue(xiaohuanxiong.claim_session_valid(key))
+        st = xiaohuanxiong.claim_status(key)
+        self.assertTrue(st.get("ok"))
+        self.assertFalse(st.get("completed"))
+        self.assertEqual(st.get("account_id"), "7022830")
+
+    def test_claim_completion_persisted_across_restart(self) -> None:
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC):
+            key = xiaohuanxiong.create_claim_session("7022830")["key"]
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                mock.patch.object(xiaohuanxiong, "quota", return_value={"quota": {"data": {}}}), \
+                mock.patch.object(cockpit, "summarize_quota", return_value={"status": "ok"}):
+            res = xiaohuanxiong.complete_claim(key, granted_points=300)
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(res.get("status"), "success")
+        xiaohuanxiong._CLAIM_SESSIONS.clear()
+        st = xiaohuanxiong.claim_status(key)
+        self.assertTrue(st.get("completed"))
+        self.assertEqual(st.get("granted_points"), 300)
+        conn = store.connect()
+        try:
+            state = store.ro_checkin_state(conn).get("xiaohuanxiong::7022830") or {}
+        finally:
+            conn.close()
+        self.assertEqual(state.get("status"), "success")
+        self.assertFalse(state.get("manual_required"))
+
+    def test_auto_open_record_persisted_across_restart(self) -> None:
+        calls = []
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                mock.patch.object(apps, "open_url",
+                                  side_effect=lambda url: (calls.append(url) or {"ok": True})), \
+                mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+            first = xiaohuanxiong.auto_open_claim_page("7022830")
+            xiaohuanxiong._CLAIM_SESSIONS.clear()
+            second = xiaohuanxiong.auto_open_claim_page("7022830", retry_interval=300)
+        self.assertTrue(first.get("opened"))
+        self.assertFalse(second.get("opened"))
+        self.assertEqual(second.get("reason"), "already_opened_today")
+        self.assertEqual(len(calls), 1)
+
+    def test_auto_open_failure_retry_cooldown(self) -> None:
+        calls = []
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=self.ACC), \
+                mock.patch.object(apps, "open_url",
+                                  side_effect=lambda url: (calls.append(url) or {"ok": False, "error": "没有浏览器"})), \
+                mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+            failed = xiaohuanxiong.auto_open_claim_page("7022830", retry_interval=300)
+            cooled = xiaohuanxiong.auto_open_claim_page("7022830", retry_interval=300)
+            manual = xiaohuanxiong.auto_open_claim_page("7022830")
+        self.assertFalse(failed.get("ok"))
+        self.assertTrue(cooled.get("skipped"))
+        self.assertEqual(cooled.get("reason"), "retry_cooldown")
+        self.assertFalse(manual.get("ok"))
+        self.assertEqual(len(calls), 2)
 
     def test_claim_page_url_uses_runtime_port(self) -> None:
         old = xiaohuanxiong.runtime_port()

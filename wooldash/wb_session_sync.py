@@ -2162,18 +2162,15 @@ def _sync_workbuddy_like_locked(platform: str, target: str, reason: str, enabled
 
         pins_added = 0
         pin_error = ""
-        try:
-            source_enterprises: dict[str, str] = {}
-            known_source = _valid_uid(prev)
-            known_source_ent = _safe_component(source_enterprise_id)
-            if known_source and known_source_ent:
-                source_enterprises[known_source] = known_source_ent
-            pins_added = _transfer_local_pins(
-                config_dir, db_path, sources, target, backup,
-                source_enterprises=source_enterprises,
-                target_enterprise_id=target_enterprise_id)
-        except Exception as exc:
-            pin_error = str(exc)
+        source_enterprises: dict[str, str] = {}
+        known_source = _valid_uid(prev)
+        known_source_ent = _safe_component(source_enterprise_id)
+        if known_source and known_source_ent:
+            source_enterprises[known_source] = known_source_ent
+        pins_added = _transfer_local_pins(
+            config_dir, db_path, sources, target, backup,
+            source_enterprises=source_enterprises,
+            target_enterprise_id=target_enterprise_id)
 
         snap_merged = 0
         base = config_dir

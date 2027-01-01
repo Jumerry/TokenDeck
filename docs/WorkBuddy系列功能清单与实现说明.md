@@ -1051,6 +1051,19 @@ WorkBuddy 系列页面提供：
 
 结论：**WorkBuddy 系列的核心账号、token、额度、签到、切号、会话迁移、回滚和加密语义已按 Cockpit 对齐；TokenDeck 在存储容器、运维能力和多实例范围上保留独立的实现边界，不能把“语义一致”误述为“代码或文件格式完全相同”。**
 
+## 8.1 2027-01-01 三方审计差异修复
+
+- **OAuth 会话快照按端区分**：`workbuddy` 写桌面端嵌套快照；`codebuddy`（国际版）`auth_raw` 写扁平 token data；`codebuddy_cn` 只保留 `pluginEnabled=true` 的 `accounts`、不写 `allAccounts`，且仅在 UID / 租户 / 版次唯一匹配时补全资料；`workbuddy_ai` 的 `accounts` 过滤启用账号、`allAccounts` 保留完整快照。`profile_raw` 使用补全后的 `account`。
+- **OAuth 身份匹配**：支持 UID 或标准化邮箱匹配；邮箱相同但 UID 冲突时拒绝；无目标账号时按邮箱回退查找并在重授权时严格校验 UID / 邮箱与所属企业租户。
+- **配额预警四端独立**：`quota_alert_configs` 按四平台保存独立开关与阈值，并兼容旧全局 `quota_alert_config`；WorkBuddy AI 仅当前账号触发并附带额度充足账号的 `recommended_account_id / recommended_email`，错误额度快照不参与预警。
+- **AI summary-only 兜底**：`_wb_resource_wrap` 在缺少明细时用 `resourceSummary.Packages` 补算剩余 / 总积分，并为国际版合成缺失的 `planBase` 组。
+- **二次数值口径 / 复核补修**：WorkBuddy AI 明细缺少基础套餐、由摘要合成 `planBase` 组时，`totalCredits` 与 `remainingCredits` 同口径取完整摘要（摘要不全时补加基础包总量），避免出现剩余额度大于总额度；WorkBuddy 桌面端与 WorkBuddy Code 提交前复核除凭据指纹外还检查 `reauth_required` / 刷新失败标记，切号期间账号被标为失效则回滚中止；跨进程锁每次重试及 Windows 解锁前重置文件偏移。
+- **业务请求头**：`wb._raw_post` 默认发送 `Accept-Language`，WorkBuddy AI 为 `en`，其余 WorkBuddy 端为 `zh`；调用方仍可显式覆盖。
+- **置顶迁移失败不再吞错**：`_transfer_local_pins` 异常向上传播，整次会话同步失败并触发回滚，不再返回 `ok=true` 同时只填 `pin_error`。
+- **切号并发与提交前复核**：四端切号增加按平台的跨进程文件锁；WorkBuddy 桌面端与 WorkBuddy Code 在提交登录态前重新读取目标账号，凭据变化时用最新令牌重建会话，目标被删除或身份变化则回滚中止；WorkBuddy AI OAuth 增加 8s start 超时、300s deadline、1s 轮询参数与瞬断重试。
+- **客户端运行检测**：移除 WorkBuddy / WorkBuddy Code 之间的泛化进程标记，改为各产品精确应用名，避免 WorkBuddy 国内版被误判为 AI 客户端运行中。
+- **参考快照缺口**：`vscode_inject`、`buddy_resource_api.rs`、`provider_identity.rs`、`process.rs`、`account_export`、`provider_json_import`、`dispatch_quota_alert` 与 `workbuddy_instance` 启动部分不在裁剪快照内，相关结论为功能语义对照，不是逐行 diff。
+
 ## 9. 测试覆盖与维护要求
 
 当前自动化基线：

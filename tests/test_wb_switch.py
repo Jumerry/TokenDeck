@@ -1247,6 +1247,89 @@ class WorkBuddySwitchTests(_support.IsolatedCase):
         self.assertNotIn("refreshExpiresAt", auth)
         self.assertNotIn("refreshExpiresIn", auth)
 
+    def test_cross_process_lock_blocks_concurrent_switch(self) -> None:
+        with wb_switch._cross_process_switch_lock("workbuddy"):
+            with mock.patch.object(wb_switch, "_SWITCH_FILE_LOCK_TIMEOUT", 0.05):
+                res = wb_switch.switch_account(
+                    "workbuddy", "any-account", launch=False, stop_client=False)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("占用", res.get("error") or "")
+
+    def test_precommit_recheck_rebuilds_with_latest_target_credentials(self) -> None:
+        self._write_auth(self._plain_session("source-uid", "source-access", "source-refresh"))
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="token-v1", refresh_token="ref-v1")
+        first = wb.find_account("workbuddy", "wb-target", force=True)
+        latest = copy.deepcopy(first)
+        latest["access_token"] = "token-v2"
+        latest["refresh_token"] = "ref-v2"
+        latest["expires_at"] = self.future + 100
+        calls = {"find": 0}
+
+        def fake_find(platform, account_id, force=True):
+            calls["find"] += 1
+            return latest if calls["find"] > 1 else first
+
+        ensured: list[dict] = []
+        with mock.patch.object(wb, "find_account", side_effect=fake_find), \
+                mock.patch.object(wb, "_ensure_token",
+                                  side_effect=lambda _p, acc: ensured.append(dict(acc)) or True):
+            res = wb_switch.switch_account(
+                "workbuddy", "wb-target", launch=False, stop_client=False,
+                sync_sessions=False)
+        self.assertTrue(res.get("ok"), res)
+        written = _support.read_json(self.auth_path)
+        self.assertEqual(written["auth"]["accessToken"], "token-v2")
+        self.assertEqual(written["auth"]["refreshToken"], "ref-v2")
+        self.assertTrue(any(acc.get("access_token") == "token-v2" for acc in ensured))
+
+    def test_precommit_recheck_aborts_when_target_identity_changed(self) -> None:
+        self._write_auth(self._plain_session("source-uid", "source-access", "source-refresh"))
+        self._save_imported("wb-target", "target-uid", name="Target")
+        original = wb.find_account("workbuddy", "wb-target", force=True)
+        changed = copy.deepcopy(original)
+        changed["uid"] = "different-uid"
+        changed["dedupe_key"] = "different-uid"
+        calls = {"find": 0}
+
+        def fake_find(platform, account_id, force=True):
+            calls["find"] += 1
+            return changed if calls["find"] > 1 else original
+
+        before = self._read_bytes()
+        with mock.patch.object(wb, "find_account", side_effect=fake_find), \
+                mock.patch.object(wb, "_ensure_token", return_value=True):
+            res = wb_switch.switch_account(
+                "workbuddy", "wb-target", launch=False, stop_client=False,
+                sync_sessions=False)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("身份", res.get("error") or "")
+        self.assertEqual(self._read_bytes(), before)
+
+    def test_precommit_recheck_aborts_when_target_becomes_reauth_required(self) -> None:
+        self._write_auth(self._plain_session("source-uid", "source-access", "source-refresh"))
+        self._save_imported("wb-target", "target-uid", name="Target",
+                            access_token="token-v1", refresh_token="ref-v1")
+        original = wb.find_account("workbuddy", "wb-target", force=True)
+        changed = copy.deepcopy(original)
+        changed["cockpit_status"] = "reauth_required"
+        changed["quota_error"] = wb.REAUTH_REQUIRED
+        calls = {"find": 0}
+
+        def fake_find(platform, account_id, force=True):
+            calls["find"] += 1
+            return changed if calls["find"] > 1 else original
+
+        before = self._read_bytes()
+        with mock.patch.object(wb, "find_account", side_effect=fake_find), \
+                mock.patch.object(wb, "_ensure_token", return_value=True):
+            res = wb_switch.switch_account(
+                "workbuddy", "wb-target", launch=False, stop_client=False,
+                sync_sessions=False)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("失效", res.get("error") or "")
+        self.assertEqual(self._read_bytes(), before)
+
 
 class WorkBuddySwitchApiTests(_support.IsolatedCase):
     def setUp(self) -> None:

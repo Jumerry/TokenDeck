@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import copy
+import contextlib
 import csv
 import hashlib
 import io
@@ -76,6 +77,7 @@ _FOREIGN_PRODUCT_DOMAINS = {
 }
 _MISSING = object()
 _SWITCH_LOCK = threading.Lock()
+_SWITCH_FILE_LOCK_TIMEOUT = 5.0
 
 
 class SwitchError(Exception):
@@ -135,6 +137,30 @@ def _normalize_token(token) -> str:
         if suffix.strip():
             return suffix.strip()
     return text
+
+
+def _credential_fingerprint(obj: dict) -> tuple:
+    """切号提交前复核账号凭据是否被其他进程刷新或替换。"""
+    return (
+        _normalize_token(obj.get("access_token")),
+        _normalize_token(obj.get("refresh_token")),
+        _millis(obj.get("expires_at")),
+        _millis(obj.get("refresh_expires_at")),
+        _text(obj.get("token_type")),
+    )
+
+
+def _reauth_block_reason(acc: dict) -> str:
+    """账号已标记重新授权/授权失效时返回原因；可正常切号时返回空字符串。"""
+    failure = acc.get("_wb_refresh_failure") if isinstance(acc, dict) else None
+    failure = failure if isinstance(failure, dict) else {}
+    quota_error = _text(acc.get("quota_error")) if isinstance(acc, dict) else ""
+    status_text = _text(acc.get("cockpit_status")).lower() if isinstance(acc, dict) else ""
+    if (failure.get("kind") == "auth"
+            or quota_error in (wb.REAUTH_REQUIRED, "REAUTH_REQUIRED")
+            or status_text in ("reauth", "reauth_required")):
+        return _text(failure.get("message")) or quota_error or status_text or "登录已失效"
+    return ""
 
 
 def _same_profile(row, target) -> bool:
@@ -488,6 +514,51 @@ def _compare_replace(path: str, expected: bytes | None, content: bytes) -> None:
         _atomic_write_private(path, content)
     except OSError as exc:
         raise SwitchError(f"写入登录信息失败：{exc}") from exc
+
+
+@contextlib.contextmanager
+def _cross_process_switch_lock(platform: str):
+    """按平台串行化跨进程切号，避免两个 TokenDeck 实例基于旧凭据同时提交。"""
+    lock_path = os.path.abspath(f"{store.DB_PATH}.switch-{platform}.lock")
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    locked = False
+    try:
+        # Windows 的 msvcrt.locking 需要锁定文件内的 1 个字节，空文件先补一个字节。
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+        deadline = time.monotonic() + _SWITCH_FILE_LOCK_TIMEOUT
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise SwitchError("账号库正被其他进程切换占用，请稍后重试")
+                time.sleep(0.05)
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _relaunch_if(stopped: bool, app_path: str | None) -> None:
@@ -1134,9 +1205,12 @@ def switch_account(platform: str, account_id: str, *, app_override: str | None =
     if not _SWITCH_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "正在切换 WorkBuddy 账号，请稍后重试"}
     try:
-        return _switch_locked(plat, account_id, app_override=app_override,
-                              launch=launch, stop_client=stop_client,
-                              config_dir=config_dir, sync_sessions=sync_sessions)
+        with _cross_process_switch_lock(plat):
+            return _switch_locked(plat, account_id, app_override=app_override,
+                                  launch=launch, stop_client=stop_client,
+                                  config_dir=config_dir, sync_sessions=sync_sessions)
+    except SwitchError as exc:
+        return {"ok": False, "error": str(exc)}
     finally:
         _SWITCH_LOCK.release()
 
@@ -1162,13 +1236,8 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
         wb._ensure_token(platform, account)
     except Exception as exc:
         return {"ok": False, "error": f"刷新目标账号登录凭据失败：{exc}"}
-    failure = account.get("_wb_refresh_failure") or {}
-    quota_error = _text(account.get("quota_error"))
-    status_text = _text(account.get("cockpit_status")).lower()
-    if (failure.get("kind") == "auth"
-            or quota_error in (wb.REAUTH_REQUIRED, "REAUTH_REQUIRED")
-            or status_text in ("reauth", "reauth_required")):
-        reason = _text(failure.get("message")) or quota_error or status_text or "登录已失效"
+    reason = _reauth_block_reason(account)
+    if reason:
         return {"ok": False, "error": f"目标账号登录凭据已失效，请先重新登录或重新授权后再切换（{reason}）"}
     if not _text(account.get("access_token")):
         return {"ok": False, "error": "目标账号缺少可用的 access_token，请先重新登录"}
@@ -1264,42 +1333,45 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
         if wb_desktop_crypto.has_encrypted_marker(decoded_existing):
             return _abort("现有登录信息包含无法识别的加密字段，已停止覆盖")
 
-    try:
-        decoded_account = _decode_account_copy(account, platform)
-    except SwitchError as exc:
-        return _abort(str(exc))
-
-    now_ms = int(time.time() * 1000)
-    # WorkBuddy 国际版对齐 Cockpit workbuddy_ai_account::switch：直接用目标账号保存的
-    # 完整会话作为基础布局，不与来源登录文件混合。
-    base_for_build = decoded_existing
-    if platform == "workbuddy_ai":
-        target_raw = decoded_account.get("auth_raw")
-        if isinstance(target_raw, dict) and isinstance(target_raw.get("auth"), dict):
-            base_for_build = None
-    try:
-        session_obj = build_client_auth_session(
-            decoded_account, base_for_build, platform=platform, now_ms=now_ms)
-    except Exception as exc:
-        return _abort(f"构建 WorkBuddy 登录信息失败：{exc}")
-    if encrypt:
+    def _prepare_login_content(target_account: dict):
+        decoded = _decode_account_copy(target_account, platform)
+        now_ms = int(time.time() * 1000)
+        # WorkBuddy 国际版对齐 Cockpit workbuddy_ai_account::switch：直接用目标账号保存的
+        # 完整会话作为基础布局，不与来源登录文件混合。
+        base_for_build = decoded_existing
+        if platform == "workbuddy_ai":
+            target_raw = decoded.get("auth_raw")
+            if isinstance(target_raw, dict) and isinstance(target_raw.get("auth"), dict):
+                base_for_build = None
         try:
-            if platform == "workbuddy_ai":
-                out_obj = wb_desktop_crypto.encode_for_edition(session_obj, True)
-            else:
-                template = existing_json if existing_json is not None else raw_auth_template
-                out_obj = wb_desktop_crypto.encode_session(session_obj, template=template)
+            session = build_client_auth_session(
+                decoded, base_for_build, platform=platform, now_ms=now_ms)
         except Exception as exc:
-            return _abort(f"写入加密登录信息失败：{exc}")
-    else:
-        out_obj = session_obj
+            raise SwitchError(f"构建 WorkBuddy 登录信息失败：{exc}") from exc
+        if encrypt:
+            try:
+                if platform == "workbuddy_ai":
+                    out = wb_desktop_crypto.encode_for_edition(session, True)
+                else:
+                    template = existing_json if existing_json is not None else raw_auth_template
+                    out = wb_desktop_crypto.encode_session(session, template=template)
+            except Exception as exc:
+                raise SwitchError(f"写入加密登录信息失败：{exc}") from exc
+        else:
+            out = session
+        try:
+            _verify_session_object(out, decoded, platform)
+            encoded = json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+        except SwitchError:
+            raise
+        except Exception as exc:
+            raise SwitchError(f"构建 WorkBuddy 登录信息失败：{exc}") from exc
+        return decoded, session, encoded
+
     try:
-        _verify_session_object(out_obj, decoded_account, platform)
-        content = json.dumps(out_obj, ensure_ascii=False, indent=2).encode("utf-8")
+        decoded_account, session_obj, content = _prepare_login_content(account)
     except SwitchError as exc:
         return _abort(str(exc))
-    except Exception as exc:
-        return _abort(f"构建 WorkBuddy 登录信息失败：{exc}")
 
     try:
         source_uid, source_eid, _source_access, _source_refresh = _read_switch_source_identity(
@@ -1325,6 +1397,41 @@ def _switch_locked(platform: str, account_id: str, *, app_override: str | None,
             platform, [auth_path, marker_path])
     except Exception as exc:
         return _abort(f"创建切号事务日志失败：{exc}", backup_dir)
+    # 提交前重新读取目标账号；其他进程/后台刷新可能已经轮换凭据，必须用最新令牌重新准备。
+    try:
+        latest = wb.find_account(platform, acc_id, force=True)
+    except Exception as exc:
+        switch_journal.rollback()
+        return _abort(f"复核目标账号登录凭据失败：{exc}", backup_dir)
+    if not latest:
+        switch_journal.rollback()
+        return _abort("目标账号在切换期间已被删除，请刷新账号列表后重试", backup_dir)
+    latest_uid = _safe_uid(latest.get("uid"))
+    latest_eid = _text(latest.get("enterprise_id"))
+    if latest_uid != uid or latest_eid != raw_enterprise:
+        switch_journal.rollback()
+        return _abort("目标账号身份在切换期间发生变化，请重新选择账号", backup_dir)
+    reason = _reauth_block_reason(latest)
+    if reason:
+        switch_journal.rollback()
+        return _abort(f"目标账号在切换期间登录凭据已失效（{reason}），请重新登录或重新授权后再切换", backup_dir)
+
+    if _credential_fingerprint(latest) != _credential_fingerprint(account):
+        try:
+            wb._ensure_token(platform, latest)
+        except Exception as exc:
+            switch_journal.rollback()
+            return _abort(f"刷新最新目标账号登录凭据失败：{exc}", backup_dir)
+        reason = _reauth_block_reason(latest)
+        if reason or not _text(latest.get("access_token")):
+            switch_journal.rollback()
+            return _abort("目标账号最新登录凭据已失效或缺少 access_token，请先重新登录后再切换", backup_dir)
+        try:
+            decoded_account, session_obj, content = _prepare_login_content(latest)
+        except SwitchError as exc:
+            switch_journal.rollback()
+            return _abort(str(exc), backup_dir)
+        account = latest
     try:
         _compare_replace(auth_path, existing, content)
     except SwitchError as exc:

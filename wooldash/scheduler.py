@@ -4,17 +4,18 @@ from __future__ import annotations
 import json
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from . import accounts, mm, ro_common, store, trae, wb, xiaohuanxiong
 
 ADAPTERS = {plat: trae for plat in trae.PLATFORMS}
 RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, xiaohuanxiong.PLATFORM)
-_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, mm.PLATFORM}
+_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, mm.PLATFORM, *trae.CN_PLATFORMS}
 
 _state_lock = threading.Lock()
 _retry_state: dict[str, dict] = {}  # key -> {"date": iso, "attempts": n, "next": ts}
 _CHECKIN_RUN_LOCK = threading.RLock()
+_TRAE_CHECKIN_ROUND_LOCK = threading.Lock()
 _RO_ACC_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _RO_ACC_TTL = 55.0
 _started = False
@@ -158,7 +159,8 @@ def _ro_checkin_account(platform: str, acc: dict) -> dict:
         return {"ok": False, "status": "failed", "message": f"执行异常：{exc}"}
 
 
-def _maybe_auto_open_xhx_claim(conn, platform: str, account_id: str, res: dict) -> dict | None:
+def _maybe_auto_open_xhx_claim(conn, platform: str, account_id: str, res: dict,
+                               retry_interval: float = 0) -> dict | None:
     """小浣熊检测到需手动完成官方验证时自动打开本机领取页（受签到设置控制，每账号每天一次）。"""
     if platform != xiaohuanxiong.PLATFORM or not isinstance(res, dict):
         return None
@@ -170,7 +172,7 @@ def _maybe_auto_open_xhx_claim(conn, platform: str, account_id: str, res: dict) 
         cfg = {}
     if not cfg.get("xhx_claim_auto_open", True):
         return None
-    opened = xiaohuanxiong.auto_open_claim_page(account_id)
+    opened = xiaohuanxiong.auto_open_claim_page(account_id, retry_interval=retry_interval)
     if opened.get("opened") and opened.get("key"):
         res["claim_auto_opened"] = True
         res["claim_key"] = str(opened.get("key") or "")
@@ -180,6 +182,25 @@ def _maybe_auto_open_xhx_claim(conn, platform: str, account_id: str, res: dict) 
     elif not opened.get("ok") and not opened.get("skipped"):
         res["claim_auto_open_error"] = str(opened.get("error") or "打开领取页失败")
     return opened
+
+
+def _maybe_auto_open_xhx_manual_state(conn, platform: str, account_id: str,
+                                      retry_interval: float = 0) -> dict:
+    """小浣熊当天已落库为「需手动领取」时补触发一次自动打开领取页。
+
+    账号状态刷新会把 manual_required 写为 inactive；调度与手动签到不能因此直接跳过，
+    否则默认一分钟账号刷新下领取页永远不会自动打开。不重复请求官方接口，只读取本地状态。
+    """
+    if platform != xiaohuanxiong.PLATFORM:
+        return {}
+    st = _ro_today_state(conn, platform, account_id)
+    if st.get("status") != "inactive" or not st.get("manual_required"):
+        return {}
+    res = {"ok": True, "skipped": True, "status": "inactive", "active": False,
+           "manual_required": True,
+           "message": str(st.get("message") or xiaohuanxiong.MANUAL_CLAIM_MSG)}
+    _maybe_auto_open_xhx_claim(conn, platform, account_id, res, retry_interval=retry_interval)
+    return res
 
 
 def _refresh_ro_quota(conn, platform: str, account_id: str) -> None:
@@ -193,8 +214,9 @@ def _refresh_ro_quota(conn, platform: str, account_id: str) -> None:
         pass
 
 
-def _refresh_trae_cn_siblings(conn, acc: dict) -> None:
-    """CN 双端同 UID 共用一次签到结果，成功后同步刷新兄弟账号额度。"""
+def _refresh_trae_cn_siblings(conn, acc: dict, result: dict | None = None,
+                              action: str = "manual") -> None:
+    """CN 双端同 UID 共用签到结果，确认后同步兄弟账号状态并刷新额度。"""
     uid = str(acc.get("uid") or "").strip()
     if not uid or str(acc.get("platform") or "") not in trae.CN_PLATFORMS:
         return
@@ -206,21 +228,58 @@ def _refresh_trae_cn_siblings(conn, acc: dict) -> None:
         full = accounts.get_account(conn, row["id"])
         if not full:
             continue
+        if isinstance(result, dict) and result.get("status") in ("success", "already_checked"):
+            if not _checked_today(full):
+                accounts.record_checkin(
+                    conn, full, "already_checked",
+                    "同一账号已在其他 TRAE 国内版平台完成今日签到",
+                    credit=result.get("credits"), action=action, duration_ms=0,
+                )
+            _persist_trae_checkin_info(conn, full, result)
         try:
             trae.refresh_account_credits(conn, row["id"], full)
         except Exception:
             pass
 
 
+def _prune_trae_cn_checkin_logs(conn, now: datetime | None = None) -> int:
+    """自动签到日志只保留最近 30 天，手动签到记录不做删除。"""
+    cutoff = ((now or datetime.now()).date() - timedelta(days=30)).isoformat()
+    placeholders = ",".join("?" for _ in trae.CN_PLATFORMS)
+    cur = conn.execute(
+        f"DELETE FROM checkin_logs WHERE platform IN ({placeholders})"
+        " AND action = 'auto' AND date IS NOT NULL AND date <> '' AND date < ?",
+        (*trae.CN_PLATFORMS, cutoff),
+    )
+    conn.commit()
+    return int(cur.rowcount or 0)
+
+
 def run_trae_cn_all(conn, force: bool = True) -> dict:
     """TRAE 国内双端立即签到；同 UID 仅执行代表账号并按日聚合日志。"""
     started = time.monotonic()
+    if not _TRAE_CHECKIN_ROUND_LOCK.acquire(blocking=False):
+        return {"ok": True, "status": "already_running", "duration_ms": 0, "results": []}
+    try:
+        return _run_trae_cn_all_locked(conn, force=force, started=started)
+    finally:
+        _TRAE_CHECKIN_ROUND_LOCK.release()
+
+
+def _run_trae_cn_all_locked(conn, *, force: bool, started: float) -> dict:
     cfg = accounts.get_checkin_config(conn, "trae_cn")
     if not force and not cfg.get("enabled"):
         return {"ok": True, "status": "disabled", "duration_ms": 0, "results": []}
     rows = [a for a in accounts.list_accounts(conn)
             if a.get("platform") in trae.CN_PLATFORMS and (force or a.get("enabled"))]
     if not rows:
+        if force:
+            try:
+                store.log_checkin(conn, "trae_cn", "", "", "no_accounts",
+                                  "没有可签到的 TRAE 国内版账号", None, action="auto")
+            except Exception:
+                pass
+            _prune_trae_cn_checkin_logs(conn)
         return {"ok": True, "status": "no_accounts",
                 "duration_ms": int((time.monotonic() - started) * 1000),
                 "results": []}
@@ -235,7 +294,7 @@ def run_trae_cn_all(conn, force: bool = True) -> dict:
             seen.add(uid)
         if not force and not accounts.get_checkin_config(conn, acc.get("platform")).get("enabled"):
             continue
-        result = run_checkin(conn, acc["id"], action="auto")
+        result = run_checkin(conn, acc["id"], action="auto", force=force)
         results.append({
             "account_id": acc["id"],
             "email": acc.get("email") or "",
@@ -244,10 +303,12 @@ def run_trae_cn_all(conn, force: bool = True) -> dict:
             **result,
         })
         time.sleep(0.15)
-    failed = sum(1 for item in results
+    _prune_trae_cn_checkin_logs(conn)
+    effective = [item for item in results if item.get("status") != "inactive"]
+    failed = sum(1 for item in effective
                  if item.get("status") not in ("success", "already_checked", "unsupported"))
-    succeeded = any(item.get("status") in ("success", "already_checked") for item in results)
-    overall = ("no_accounts" if not results else
+    succeeded = any(item.get("status") in ("success", "already_checked") for item in effective)
+    overall = ("no_accounts" if not effective else
                "success" if failed == 0 else
                "partial" if succeeded else "failed")
     return {"ok": True, "status": overall,
@@ -286,6 +347,8 @@ def trae_cn_checkin_logs(conn, limit: int = 30) -> dict:
                 0, int(item.get("duration_ms") or 0))
         except (TypeError, ValueError):
             pass
+        if not aid:
+            continue
         if aid in details:
             continue
         status = str(item.get("status") or "failed")
@@ -495,18 +558,22 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
                 )
         except Exception:
             pass
+    state_extra = dict(info)
+    if platform == xiaohuanxiong.PLATFORM:
+        # 需手动领取状态在调度与手动签到时仍要能识别，避免被账号状态刷新落成的 inactive 锁死。
+        state_extra["manual_required"] = bool(res.get("manual_required"))
     # 活动未开放的自动重试不重复写签到历史：同一天已记录过 inactive 就只刷新状态。
     should_log = not (status == "inactive" and prev_status == "inactive")
     if res.get("ok"):
         store.set_ro_checkin_state(conn, platform, account_id, today, status,
-                                   res.get("credit"), res.get("message"), extra=info)
+                                   res.get("credit"), res.get("message"), extra=state_extra)
         if should_log:
             store.log_checkin(conn, platform, account_id, name or account_id,
                               status, res.get("message") or "", res.get("credit"),
                               action=action, duration_ms=duration_ms)
     elif status == "inactive":
         store.set_ro_checkin_state(conn, platform, account_id, today, "inactive", None,
-                                   res.get("message") or "当前不可签到", extra=info)
+                                   res.get("message") or "当前不可签到", extra=state_extra)
         if should_log:
             store.log_checkin(conn, platform, account_id, name or account_id,
                               "inactive", res.get("message") or "", None,
@@ -516,7 +583,7 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
         final_status = "invalid" if bad else "failed"
         credit = res.get("credit") if res.get("partial") else None
         store.set_ro_checkin_state(conn, platform, account_id, today,
-                                   final_status, credit, res.get("message") or "", extra=info)
+                                   final_status, credit, res.get("message") or "", extra=state_extra)
         store.log_checkin(conn, platform, account_id, name or account_id,
                           final_status, res.get("message") or "", credit,
                           action=action, duration_ms=duration_ms)
@@ -526,14 +593,14 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
         _refresh_ro_quota(conn, platform, account_id)
 
 
-def run_checkin(conn, account_id: str, action: str = "manual") -> dict:
+def run_checkin(conn, account_id: str, action: str = "manual", force: bool = False) -> dict:
     acc = accounts.get_account(conn, account_id)
     if not acc:
         return {"ok": False, "error": "账号不存在"}
     if str(acc.get("platform") or "") in trae.PLATFORMS and not trae.is_checkin_platform(acc.get("platform")):
         return {"ok": True, "skipped": True, "status": "unsupported",
                 "message": "该 TRAE 平台暂不支持每日签到"}
-    if _checked_today(acc):
+    if not force and _checked_today(acc):
         return {"ok": True, "skipped": True, "status": "already_checked",
                 "message": "今日已签到，跳过"}
     adapter = _adapter(acc["platform"])
@@ -562,7 +629,7 @@ def run_checkin(conn, account_id: str, action: str = "manual") -> dict:
             refresh(conn, acc["id"], acc)
         except Exception:
             pass
-        _refresh_trae_cn_siblings(conn, acc)
+        _refresh_trae_cn_siblings(conn, acc, result, action)
     return {"ok": ok, **result}
 
 
@@ -589,6 +656,10 @@ def run_ro_checkin(conn, platform: str, account_id: str, action: str = "manual")
                     "message": "今日已签到，跳过", "account_id": account_id, "name": name}
     done = _ro_done_status(conn, platform, account_id)
     if done:
+        if done == "inactive":
+            manual = _maybe_auto_open_xhx_manual_state(conn, platform, account_id)
+            if manual:
+                return {**manual, "account_id": account_id, "name": name}
         norm = "already_checked" if done == "success" else done
         return {"ok": True, "skipped": True, "status": norm,
                 "message": "今日不可签到，跳过" if done == "inactive" else "今日已签到，跳过",
@@ -631,6 +702,11 @@ def run_ro_all(conn, platform: str, action: str = "manual", force: bool = True) 
         if done:
             if uid and done in ("success", "already_checked"):
                 family_done.add(uid)
+            if done == "inactive":
+                manual = _maybe_auto_open_xhx_manual_state(conn, platform, aid)
+                if manual:
+                    out.append({"account_id": aid, "name": name, "platform": platform, **manual})
+                    continue
             norm = "already_checked" if done == "success" else done
             out.append({"account_id": aid, "name": name, "platform": platform,
                         "ok": True, "skipped": True, "status": norm,
@@ -716,6 +792,11 @@ def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[d
             if done:
                 if uid and done in ("success", "already_checked"):
                     family_done.add(uid)
+                if done == "inactive":
+                    manual = _maybe_auto_open_xhx_manual_state(conn, plat, aid)
+                    if manual:
+                        out.append({"account_id": aid, "name": name, "platform": plat, **manual})
+                        continue
                 norm = "already_checked" if done == "success" else done
                 out.append({"account_id": aid, "name": name, "platform": plat,
                             "ok": True, "skipped": True, "status": norm,
@@ -810,12 +891,10 @@ def _due_for_retry(key: str, today: str, max_retries: int, interval: int) -> boo
         return True
 
 
-def _tick(conn):
-    now = datetime.now()
-    today = now.date().isoformat()
-    cur_min = now.hour * 60 + now.minute
-    # 1) 托管账号（TRAE 四端；仅国内版支持签到）
+def _tick_trae_managed(conn, today: str, cur_min: int) -> bool:
+    """执行一轮到点的 TRAE 托管签到；返回本轮是否实际调用了签到接口。"""
     trae_cn_done: set[str] = set()
+    ran = False
     managed_rows = [a for a in accounts.list_accounts(conn) if a.get("enabled")]
     trae_reps = _trae_cn_representatives(managed_rows)
     for acc in managed_rows:
@@ -848,6 +927,7 @@ def _tick(conn):
         if not _due_for_retry(key, today, max_retries, interval):
             continue
         r = run_checkin(conn, acc["id"], action="auto")
+        ran = True
         if r.get("ok"):
             _retry_pop(key)  # 已成功，清掉重试状态
             if plat_m in trae.CN_PLATFORMS and uid_m and r.get("status") in ("success", "already_checked"):
@@ -858,8 +938,32 @@ def _tick(conn):
                     report.sync_platform(conn, acc["platform"])
                 except Exception:
                     pass
-        elif r.get("status") in ("invalid", "inactive", "unsupported"):
-            _retry_stop(key, today, max_retries)  # 登录失效或活动终止失败无需当日继续重试
+        elif r.get("status") in ("invalid", "unsupported"):
+            _retry_stop(key, today, max_retries)
+        elif r.get("status") == "inactive":
+            if plat_m in _RETRY_INACTIVE_PLATFORMS:
+                _retry_defer(key, today, interval)
+            else:
+                _retry_stop(key, today, max_retries)
+    return ran
+
+
+def _tick(conn):
+    now = datetime.now()
+    today = now.date().isoformat()
+    cur_min = now.hour * 60 + now.minute
+    # 1) 托管账号（TRAE 四端；仅国内版支持签到）
+    trae_ran = False
+    if _TRAE_CHECKIN_ROUND_LOCK.acquire(blocking=False):
+        try:
+            trae_ran = _tick_trae_managed(conn, today, cur_min)
+        finally:
+            _TRAE_CHECKIN_ROUND_LOCK.release()
+    if trae_ran:
+        try:
+            _prune_trae_cn_checkin_logs(conn)
+        except Exception:
+            pass
     # 2) WorkBuddy 四端 + MiniMax Code（同一 UID 在多个 WorkBuddy 平台只签到一次）
     roi_uid_map = _ro_uid_map()
     family_done = _ro_family_done_uids(conn, roi_uid_map)
@@ -877,8 +981,15 @@ def _tick(conn):
             if plat in wb.SUPPORTED and uid and uid in family_done:
                 continue
             if _ro_checked_today(conn, plat, aid):
-                if uid and _ro_today_state(conn, plat, aid).get("status") in ("success", "already_checked"):
+                state_today = _ro_today_state(conn, plat, aid)
+                if uid and state_today.get("status") in ("success", "already_checked"):
                     family_done.add(uid)
+                elif plat == xiaohuanxiong.PLATFORM:
+                    minute = accounts.ensure_ro_schedule(conn, plat, aid, cfg)
+                    if minute is not None and cur_min >= minute:
+                        _maybe_auto_open_xhx_manual_state(
+                            conn, plat, aid,
+                            retry_interval=xiaohuanxiong.CLAIM_AUTO_RETRY_SECONDS)
                 continue
             minute = accounts.ensure_ro_schedule(conn, plat, aid, cfg)
             if minute is None or cur_min < minute:

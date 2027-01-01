@@ -1992,7 +1992,7 @@ def _checkin_headers(acc: dict) -> dict:
 
 def _valid_checkin_did(value) -> bool:
     text = str(value or "")
-    return len(text) == 16 and text.isdigit() and not text.startswith("0")
+    return len(text) == 16 and text.isdigit()
 
 
 def _checkin_device_id(acc: dict) -> str:
@@ -2490,21 +2490,42 @@ def get_status(acc: dict) -> dict:
     d = res["data"]
     code = d.get("code", 0)
     if res["http"] >= 300 or code != 0:
-        return {"ok": False, "code": code, "message": _code_message(code, d.get("message", ""))
-                if code else f"HTTP {res['http']} {d}"}
-    result = {"ok": True, "checked_in": bool(d.get("checked_in")),
+        message = (_code_message(code, d.get("message", "")) if code
+                   else f"HTTP {res['http']} {d}")
+        auth_bad = (res["http"] in (401, 403) or _is_auth_code(code)
+                    or is_auth_error_status({"code": code, "message": message}))
+        return {"ok": False, "code": code, "auth": auth_bad,
+                "status": "invalid" if auth_bad else "failed", "message": message}
+    checked_raw = d.get("checked_in") if d.get("checked_in") is not None else d.get("checkedIn", False)
+    active_raw = d.get("active") if d.get("active") is not None else d.get("enable", True)
+    checked_in = _truthy(checked_raw)
+    active = _truthy(active_raw) if active_raw is not None else True
+    result = {"ok": True, "checked_in": checked_in,
               "credits": int(d.get("credits") or 0),
               "extra_credits": int(d.get("extra_credits") or 0),
-              "enable": bool(d.get("enable", True))}
+              "active": active,
+              "enable": _truthy(d.get("enable")) if d.get("enable") is not None else active}
     result.update(_checkin_meta(d))
     return result
 
 
 def claim(acc: dict) -> dict:
-    """返回 {status: success|already_checked|invalid|failed, message, credits}"""
+    """返回 {status: success|already_checked|inactive|invalid|failed, message, credits}"""
     if not is_checkin_platform(acc):
         return {"status": "failed", "message": "该 TRAE 平台暂不支持每日签到（仅国内版支持）",
                 "unsupported": True}
+    initial = get_status(acc)
+    if not initial.get("ok"):
+        return {"status": "invalid" if initial.get("auth") else "failed",
+                "auth": bool(initial.get("auth")),
+                "message": initial.get("message") or "签到状态检查失败"}
+    initial_detail = {key: value for key, value in initial.items() if key not in ("ok", "checked_in")}
+    if initial.get("checked_in"):
+        return {**initial_detail, "status": "already_checked",
+                "message": "今日已签到", "credits": initial.get("credits")}
+    if initial.get("active") is False:
+        return {**initial_detail, "status": "inactive", "active": False,
+                "message": "签到活动不可用", "credits": initial.get("credits")}
     res = _call_checkin(acc, CHECKIN_CLAIM)
     d = res["data"]
     code = d.get("code", 0)
@@ -2537,7 +2558,7 @@ def claim(acc: dict) -> dict:
     st = get_status(acc)
     credits = st.get("credits") if st.get("ok") else None
     msg = f"签到成功 · 共 {credits} 积分" if credits is not None else "签到成功"
-    result = {"status": "success", "message": msg, "credits": credits}
+    result = {"status": "success", "active": True, "message": msg, "credits": credits}
     result.update(_checkin_meta(d))
     if st.get("ok"):
         result.update({key: value for key, value in st.items() if key not in ("ok", "checked_in")})

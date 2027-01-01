@@ -25,6 +25,10 @@ from . import cockpit, report, store, wb
 OAUTH_PLATFORMS = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy")
 _LOGIN_TTL = 600
 _POLL_INTERVAL = 2
+_WB_AI_LOGIN_TTL = 300
+_WB_AI_POLL_INTERVAL = 1
+_WB_AI_START_TIMEOUT = 8
+_WB_AI_REQUEST_TIMEOUT = 15
 
 _FLOWS = {
     "workbuddy": {
@@ -134,20 +138,31 @@ def _request_json(method: str, url: str, headers: dict | None = None,
 
 
 def _request_json_retry(method: str, url: str, headers: dict | None = None,
-                        body: dict | None = None, timeout: int = 25, attempts: int = 3):
+                        body: dict | None = None, timeout: int = 25, attempts: int = 3,
+                        backoff: float = 1.0, total_timeout: float | None = None):
     """瞬时网络错误 / 408 / 429 / 5xx 自动重试（对齐 Cockpit WorkBuddy AI OAuth）。"""
     last_exc: Exception | None = None
     status, data = 0, {}
+    deadline = time.monotonic() + total_timeout if total_timeout else None
     for attempt in range(max(1, attempts)):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        call_timeout = timeout
+        if deadline is not None:
+            call_timeout = max(1.0, min(float(timeout), deadline - time.monotonic()))
         try:
-            status, data = _request_json(method, url, headers, body, timeout=timeout)
+            status, data = _request_json(method, url, headers, body, timeout=call_timeout)
         except OAuthError as exc:
             last_exc = exc
         else:
             if status not in (408, 429, 500, 502, 503, 504) or attempt >= attempts - 1:
                 return status, data
             last_exc = None
-        time.sleep(min(1.0 * (attempt + 1), 2.0))
+        delay = min(backoff * (attempt + 1), 2.0)
+        if deadline is not None:
+            delay = min(delay, max(0.0, deadline - time.monotonic()))
+        if delay > 0:
+            time.sleep(delay)
     if last_exc is not None:
         raise last_exc
     return status, data
@@ -293,7 +308,8 @@ def _profile_request(cfg: dict, state: str, token: dict):
     else:
         url = f"https://{cfg['profile_host']}/v2/plugin/login/account?state={urllib.parse.quote(state)}"
     if flow == "workbuddy_ai":
-        status, body = _request_json_retry("GET", url, headers, timeout=20)
+        status, body = _request_json_retry(
+            "GET", url, headers, timeout=_WB_AI_REQUEST_TIMEOUT, backoff=1.0)
     else:
         status, body = _request_json("GET", url, headers, timeout=20)
     code = _code(body)
@@ -320,6 +336,28 @@ def _identity(profile: dict, target: dict | None) -> tuple[str, str, str]:
     return uid, name, email
 
 
+def _norm_identity(value) -> str:
+    return str(value or "").strip().lower()
+
+
+def _norm_email_identity(value) -> str:
+    lowered = _norm_identity(value)
+    return lowered if "@" in lowered else ""
+
+
+def _identity_matches(existing_uid, existing_email, incoming_uid, incoming_email) -> bool:
+    left_uid, right_uid = _norm_identity(existing_uid), _norm_identity(incoming_uid)
+    left_email = _norm_email_identity(existing_email)
+    right_email = _norm_email_identity(incoming_email)
+    if left_uid and right_uid and left_uid == right_uid:
+        return True
+    if left_email and right_email and left_email == right_email:
+        if left_uid and right_uid and left_uid != right_uid:
+            return False
+        return True
+    return False
+
+
 def _new_account_id(platform: str, uid: str, name: str, enterprise_id: str = "") -> str:
     eid = str(enterprise_id or "").strip()
     base = (uid or name or uuid.uuid4().hex).strip().lower()
@@ -340,6 +378,35 @@ def _profile_enterprise(profile: dict) -> tuple[str, str]:
         if eid or ename:
             return eid, ename
     return "", ""
+
+
+def _snapshot_profile_id(profile: dict) -> str:
+    return str(profile.get("uid") or profile.get("oneidAccountId") or "").strip()
+
+
+def _snapshot_enterprise_id(profile: dict) -> str:
+    return str(profile.get("enterpriseId") or profile.get("enterprise_id") or "").strip()
+
+
+def _same_snapshot_account(account: dict, target: dict) -> bool:
+    uid = _snapshot_profile_id(target)
+    return bool(uid) and (_snapshot_profile_id(account) == uid
+                          and _snapshot_enterprise_id(account) == _snapshot_enterprise_id(target))
+
+
+def _snapshot_plugin_enabled(account: dict) -> bool:
+    return account.get("pluginEnabled") is True
+
+
+def _same_snapshot_type(account: dict, target: dict) -> bool:
+    kind = str(target.get("type") or "").strip().lower()
+    return not kind or str(account.get("type") or "").strip().lower() == kind
+
+
+def _snapshot_profile(auth_raw: dict | None, fallback: dict | None) -> dict | None:
+    if isinstance(auth_raw, dict) and isinstance(auth_raw.get("account"), dict):
+        return copy.deepcopy(auth_raw["account"])
+    return copy.deepcopy(fallback) if isinstance(fallback, dict) and fallback else None
 
 
 def _oauth_auth_raw(platform: str, token: dict, profile: dict | None) -> dict | None:
@@ -369,40 +436,59 @@ def _oauth_auth_raw(platform: str, token: dict, profile: dict | None) -> dict | 
         auth["refreshExpiresIn"] = max(0, (rexp_ms - now_ms) // 1000)
     auth["lastRefreshTime"] = now_ms
     profile_copy = copy.deepcopy(profile)
-    accounts: list[dict] = []
+    if platform == "codebuddy":
+        return auth
+    if platform == "workbuddy":
+        return {
+            "auth": auth,
+            "account": profile_copy,
+            "accounts": [copy.deepcopy(profile_copy)],
+            "allAccounts": [copy.deepcopy(profile_copy)],
+        }
+    profiles: list[dict] = []
     try:
-        profiles = wb.fetch_account_profiles(
+        fetched = wb.fetch_account_profiles(
             platform, str(token.get("access_token") or ""),
             domain=str(token.get("domain") or ""),
             enterprise_id=_profile_enterprise(profile)[0])
-        if isinstance(profiles, list) and profiles:
-            accounts = [copy.deepcopy(p) for p in profiles if isinstance(p, dict)]
+        if isinstance(fetched, list) and fetched:
+            profiles = [copy.deepcopy(item) for item in fetched if isinstance(item, dict)]
     except Exception:
-        accounts = []
-    selected = None
-    if accounts:
-        puid = str(profile_copy.get("uid") or profile_copy.get("oneidAccountId") or "").strip()
-        p_ent, _ = _profile_enterprise(profile_copy)
-        if puid:
-            selected = next((
-                a for a in accounts
-                if str(a.get("uid") or "").strip() == puid
-                and (str(a.get("enterpriseId") or a.get("enterprise_id") or "").strip() == p_ent)
-            ), None)
-        if selected is None:
-            selected = next((a for a in accounts if a.get("lastLogin") is True), None)
-        if selected is None:
-            selected = accounts[0]
-        for key, value in profile_copy.items():
-            selected.setdefault(key, copy.deepcopy(value))
-        profile_copy = copy.deepcopy(selected)
+        profiles = []
+    if platform == "codebuddy_cn":
+        if not any(_same_snapshot_account(row, profile_copy) for row in profiles):
+            return {"auth": auth, "account": profile_copy}
+        matching = [row for row in profiles
+                    if _same_snapshot_account(row, profile_copy)
+                    and _snapshot_plugin_enabled(row)
+                    and _same_snapshot_type(row, profile_copy)]
+        if len(matching) == 1:
+            for key, value in matching[0].items():
+                if key not in ("uid", "type", "enterpriseId", "enterprise_id"):
+                    profile_copy[key] = copy.deepcopy(value)
+        return {
+            "auth": auth,
+            "account": profile_copy,
+            "accounts": [copy.deepcopy(row) for row in profiles
+                         if _snapshot_plugin_enabled(row)],
+        }
+    snapshot = profiles
+    if not snapshot:
+        snapshot = [copy.deepcopy(profile_copy)]
+        available = [copy.deepcopy(profile_copy)]
     else:
-        accounts = [copy.deepcopy(profile_copy)]
+        previous = next((row for row in snapshot if _same_snapshot_account(row, profile_copy)), None)
+        if previous is not None:
+            for key, value in previous.items():
+                profile_copy.setdefault(key, copy.deepcopy(value))
+        else:
+            snapshot.append(copy.deepcopy(profile_copy))
+        available = [copy.deepcopy(row) for row in snapshot if _snapshot_plugin_enabled(row)]
     return {
         "auth": auth,
         "account": profile_copy,
-        "accounts": accounts,
-        "allAccounts": copy.deepcopy(accounts),
+        "accounts": available,
+        "allAccounts": copy.deepcopy(snapshot),
     }
 
 
@@ -509,11 +595,12 @@ def add_with_token(conn, platform: str, access_token: str) -> dict:
         "last_refresh_time": int(time.time()),
     }
     auth_raw = _oauth_auth_raw(platform, token, payload.get("profile_raw"))
+    profile_raw = _snapshot_profile(auth_raw, payload.get("profile_raw"))
     dosage = payload.get("dosage_notify") if isinstance(payload.get("dosage_notify"), dict) else {}
     _save_overlay(conn, platform, uid=uid or account_id, account_id=account_id,
                   name=name or email or uid or account_id, email=email, token=token,
                   enterprise_id=enterprise_id, enterprise_name=enterprise_name,
-                  auth_raw=auth_raw, profile_raw=payload.get("profile_raw"),
+                  auth_raw=auth_raw, profile_raw=profile_raw,
                   payment_type=str(payload.get("payment_type") or ""),
                   extra_fields={
                       "source": "token",
@@ -676,11 +763,12 @@ def _mirror_accounts(conn, base_platform: str, uid: str, token: dict,
 def _finish_login(p: dict, profile: dict, token: dict) -> dict:
     platform = p["platform"]
     target = p.get("target") or None
+    incoming_uid, _incoming_name, incoming_email = _identity(profile, None)
     uid, name, email = _identity(profile, target)
     enterprise_id, enterprise_name = _profile_enterprise(profile)
     if target:
         t_uid = str(target.get("uid") or "").strip()
-        if t_uid and uid and t_uid != uid:
+        if not _identity_matches(t_uid, target.get("email"), incoming_uid, incoming_email):
             auth_label = f"{name}（{uid[-6:]}）" if uid else name
             target_label = f"{target.get('name') or '目标账号'}（{t_uid[-6:]}）"
             return {"status": "error",
@@ -697,9 +785,8 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
         existing = None
         try:
             for a in wb.read_accounts(platform, force=True):
-                same_uid = uid and str(a.get("uid") or "") == uid
-                same_name = not uid and a.get("name") == name
-                if not (same_uid or same_name):
+                if not _identity_matches(a.get("uid"), a.get("email"),
+                                         incoming_uid, incoming_email):
                     continue
                 a_ent = str(a.get("enterprise_id") or "").strip()
                 if a_ent != str(enterprise_id or "").strip():
@@ -713,6 +800,8 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
         if existing and existing.get("name"):
             name = str(existing["name"])
             email = str(existing.get("email") or email)
+        if existing and not uid:
+            uid = str(existing.get("uid") or "")
         if not enterprise_id and existing:
             enterprise_id = str(existing.get("enterprise_id") or "").strip()
             enterprise_name = str(existing.get("enterprise_name") or "").strip()
@@ -722,7 +811,7 @@ def _finish_login(p: dict, profile: dict, token: dict) -> dict:
     conn = store.connect()
     try:
         auth_raw = _oauth_auth_raw(platform, token, profile)
-        profile_raw = copy.deepcopy(profile) if isinstance(profile, dict) and profile else None
+        profile_raw = _snapshot_profile(auth_raw, profile)
         plan_type = ""
         if isinstance(profile, dict):
             plan_type = str(profile.get("editionType") or profile.get("planType") or "").strip()
@@ -773,7 +862,10 @@ def start_login(platform: str, reauth_account_id: str | None = None) -> dict:
     flow = cfg["flow"]
     url = f"{cfg['auth_base']}/v2/plugin/auth/state?platform={cfg['state_platform']}"
     if flow == "workbuddy_ai":
-        status, body = _request_json_retry("POST", url, _no_auth_headers(flow, cfg), {})
+        status, body = _request_json_retry(
+            "POST", url, _no_auth_headers(flow, cfg), {},
+            timeout=_WB_AI_START_TIMEOUT, attempts=2, backoff=1.0,
+            total_timeout=_WB_AI_START_TIMEOUT)
     else:
         status, body = _request_json("POST", url, _no_auth_headers(flow, cfg), {})
     code = _code(body)
@@ -799,8 +891,8 @@ def start_login(platform: str, reauth_account_id: str | None = None) -> dict:
 
     login_id = f"{'wb' if flow == 'workbuddy' else 'cb'}_{uuid.uuid4().hex}"
     # 对齐 Cockpit：WorkBuddy AI OAuth 超时 300s、轮询 1s，其余流 600s、2s
-    ttl = 300 if flow == "workbuddy_ai" else _LOGIN_TTL
-    interval = 1 if flow == "workbuddy_ai" else _POLL_INTERVAL
+    ttl = _WB_AI_LOGIN_TTL if flow == "workbuddy_ai" else _LOGIN_TTL
+    interval = _WB_AI_POLL_INTERVAL if flow == "workbuddy_ai" else _POLL_INTERVAL
     pending = {
         "login_id": login_id,
         "platform": platform,
@@ -866,7 +958,12 @@ def poll_login(login_id: str) -> dict:
         if not token:
             url = f"{cfg['auth_base']}/v2/plugin/auth/token?state={urllib.parse.quote(p['state'])}"
             try:
-                status, body = _request_json("GET", url, _token_headers(cfg), timeout=20)
+                if cfg["flow"] == "workbuddy_ai":
+                    status, body = _request_json_retry(
+                        "GET", url, _token_headers(cfg), timeout=_WB_AI_REQUEST_TIMEOUT,
+                        backoff=1.0)
+                else:
+                    status, body = _request_json("GET", url, _token_headers(cfg), timeout=20)
             except OAuthError:
                 return {"status": "waiting"}
             code = _code(body)

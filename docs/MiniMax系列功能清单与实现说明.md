@@ -133,7 +133,7 @@ TokenDeck 是独立实现，不是 Cockpit 的字节级复制：
 | 账号与配置 | `wooldash/accounts.py`、`wooldash/store.py` | 签到配置、账号元数据、加密读写、旧库迁移 |
 | 加密 | `wooldash/token_vault.py` | AES-256-GCM 与压缩封装 |
 | 总览与后台刷新 | `wooldash/report.py`、`wooldash/platform_refresh.py` | 平台家族汇总、当前账号、额度 / 凭据刷新 |
-| Token Keeper | `wooldash/token_keeper.py` | 跳过只读本机账号与客户端持有会话的保护 |
+| 后台凭据保护 | `wooldash/mm_oauth.py`、`wooldash/mm_switch.py` | MiniMax 不在 `token_keeper.run_cycle` 平台清单内；共享会话保护由续期采纳、`auth.lock` 与客户端回写实现 |
 | 前端 | `web/app.js`、`web/index.html`、`web/app.css` | 登录、额度明细、积分包分页、自动签到、筛选排序、视图切换 |
 
 ## 3. 功能清单总表
@@ -332,6 +332,7 @@ MiniMax 每次续期都会轮换 refresh token。旧实现只更新 TokenDeck �
 - 默认窗口 06:00–12:00（360–720 分钟），默认不限制重试次数（`max_retries=0`），默认重试间隔 5 分钟。
 - 重试退避为 5 → 10 → 20 → 40 → 60 分钟；`inactive`（`active=false` 或状态 1 / 4）在允许窗口内按间隔重试，窗口结束停止且不写当天终态。
 - 明确失效 `invalid` 与终止失败当天不再重试。
+- **与 Cockpit 的有意差异**：Cockpit 对自动签到任意失败都持续指数退避重试；TokenDeck 将 `invalid` 与终止失败视为当天终止，避免对已失效凭据反复请求。`inactive` 与瞬时失败仍按指数退避继续，直到成功、终态或窗口结束。
 - 手动立即签到与后台任务共用全局签到运行锁，同一账号再加账号级锁，防止双击、并发调度或后台线程重复领取。
 - MiniMax 与 TRAE 的配置、日志、立即执行接口分开，不互相覆盖。
 
@@ -407,7 +408,7 @@ MiniMax 每次续期都会轮换 refresh token。旧实现只更新 TokenDeck �
 ### 4.10 后台刷新与 Token Keeper
 
 - `platform_refresh.py` 将 `minimaxcode` 纳入额度 / 凭据刷新平台范围；刷新走 `mm.refresh_account_snapshot` 与 `mm.refresh_account`，不绕开并发保护。
-- `token_keeper.run_cycle` 对 `source=local` 的本机账号只做只读扫描，不强制调用刷新，也不把“本机文件未变化”记作失败或触发 15 分钟退避。
+- `token_keeper.run_cycle` 当前平台清单仅包含 WorkBuddy 四端，**不包含 MiniMax Code**；Cockpit 参考快照也没有 `provider_token_keeper.rs`，因此这里不做逐行一致性声明。
 - 检测到桌面客户端正在运行时，若账号由客户端持有共享会话则跳过后台轮换，避免与客户端争用 refresh token。
 - 后台任务中的 OAuth 刷新会遵守客户端 `auth.lock`、采纳客户端新凭据，并在成功后回写客户端；客户端占用或网络失败的账号按退避策略稍后重试。
 - 自动额度刷新不会在 token 新鲜时强制轮换，额度接口鉴权失败时才触发必要的 token 刷新。
@@ -512,7 +513,7 @@ MiniMax 每次续期都会轮换 refresh token。旧实现只更新 TokenDeck �
 | 有效资源过滤、临期积分 | 已对齐 | 过期 / 无效资源过滤，24 小时口径，加量包 / 赠送包分组 |
 | 分页积分包 | 已对齐 | 当前 / 过期包分页、total_count 判定 hasMore |
 | 每日签到与状态解析 | 已对齐 | 状态 1–4、积分与 bonus、claim_result、panel、额度刷新 |
-| 自动签到配置、重试、日志 | TokenDeck 增强 | 独立 MiniMax 配置与接口，inactive 窗口退避 |
+| 自动签到配置、重试、日志 | TokenDeck 增强（有意差异） | 独立 MiniMax 配置与接口；Cockpit 任意失败持续退避，TokenDeck 对 invalid / 终止失败当日停止，inactive 与瞬时失败继续退避 |
 | 配额预警 | TokenDeck 增强 | 独立开关与阈值，最低包比例、冷却 |
 | 切号 record key、generation、auth-state | 已对齐 | `mm_switch` |
 | 切号备份、回读、回滚、重启 | 已对齐 | 失败恢复原客户端 |
@@ -529,12 +530,23 @@ MiniMax 每次续期都会轮换 refresh token。旧实现只更新 TokenDeck �
 
 结论：**MiniMax Code 的账号读取、OAuth、续期、签到、额度、套餐、积分包、切号、多实例、原始字段与加密语义已按 Cockpit 对齐；TokenDeck 在官方客户端刷新锁、续期回写、陈旧记录修复、自动签到和配额预警方面提供了额外可靠性能力。**
 
+### 8.1 2027-01-01 三方审计差异修复
+
+- **重新授权防串号**：`mm_oauth._save_account` 修复目标 `account_id` 定位包含空字符串时可能命中错误行的问题；身份匹配支持 UID / 邮箱 / 昵称，但 UID 冲突、邮箱不一致或目标缺少任何身份信息时一律拒绝覆盖。
+- **续期落库失败**：`store.update_imported_token` 返回 `False` 时不再报告成功，`refresh_account` 返回 `ok=false, refreshed=true, saved=false`；在返回失败前仍尽量把已轮换的新令牌回写官方客户端，避免客户端继续持有已作废的 refresh token。
+- **当前账号与重复记录**：`_is_current` 校验 `expiresAtMs` 未过期且与账号 `expires_at` 一致；`_same_record` 增加 `tokenType`、`expiresAtMs`、`generation` 校验；账号合并统一 UID / 邮箱 trim + lowercase，并按 UID → 邮箱 → ID 去重。
+- **最近使用记录**：OAuth 新增 / 重新授权、粘贴 token、刷新成功、本机导入、切号（含 `already_current`）与签到成功都会更新 `last_used`。
+- **其他修复**：签到文本“已签 / 已完成”兜底分支补持久化与额度刷新；单条非当前本机记录不再套用默认身份配置；客户端运行检测改为匹配真实 `MiniMax Code.app/Contents/MacOS/...` 可执行文件，避免命令参数误判。
+- **参考快照缺口**：Cockpit 裁剪快照不包含 `provider_token_keeper.rs` 等模块，涉及 Token Keeper 的覆盖范围仅按 TokenDeck 现有产品决策说明，不宣称与 Cockpit 逐行一致。
+- **二次复查补修**：OAuth 重新授权 / 粘贴 token 收到仅邮箱或昵称的身份时保留已有账号 UID 与展示名（不再清空旧 UID）；重授权在目标有 UID 而新身份缺 UID 时允许用双方一致邮箱确认，UID 冲突仍拒绝；`local_client_running` 要求 `ps` 首字段就是官方客户端可执行文件，排除其他命令参数里出现的同名路径；已签早返回补齐签到元数据字段。
+- **回归验证**：新增 10 个 MiniMax 审计回归用例，二次复查再补 4 个，当前全量 **525 个用例（522 通过 + 3 项 Windows 专属跳过）**，`compat_smoke.py` 36/36，`compileall`、`pyflakes`、`node --check web/app.js`、`git diff --check` 全部通过。
+
 ## 9. 测试覆盖与维护要求
 
 当前自动化基线（2027-01-01）：
 
-- 全量测试：**477 个用例（474 通过 + 3 个 Windows 专属 DPAPI / PowerShell 用例跳过）**。
-- MiniMax 专属测试：`tests/test_mm_alignment.py` 45 项、`tests/test_mm_switch.py` 45 项，共 90 项。
+- 全量测试：**525 个用例（522 通过 + 3 个 Windows 专属 DPAPI / PowerShell 用例跳过）**。
+- MiniMax 专属测试：`tests/test_mm_alignment.py` 58 项、`tests/test_mm_switch.py` 46 项，共 104 项。
 - `scripts/compat_smoke.py`：36 / 36。
 - `compileall`、`pyflakes`、`node --check web/app.js`、`git diff --check` 均通过。
 - 当前 MiniMax 测试以隔离目录、mock 协议、mock 官方客户端文件与本地回环 HTTP 端到端为主；真实账号在线接口、真实 Windows / macOS 客户端 token 轮换与 GUI 点测仍需在验收环境单独执行，测试过程不得改写真实用户凭据。

@@ -640,6 +640,16 @@ iCube 信封格式：值为 base64，密文头为 `tc 05 10 00 00`（AES v1）�
 
 结论：**TRAE 四端的账号读取、OAuth、token 续期、额度模型、套餐识别、签到与自动签到、切号、多实例、原始快照与加密语义已按 Cockpit 对齐；TokenDeck 在存储容器（SQLite + token vault）、自动签到界面和异步元数据刷新上保留独立实现边界，列表视图未引入 Cockpit 的复选框多选与分页交互。**
 
+## 8.1 2027-01-01 三方审计差异修复
+
+- **领取前状态检查**：`trae.claim()` 先调用状态接口，`checkedin / checked_in` 为真直接返回 `already_checked`，`active / enable` 为假返回 `inactive`，认证失败返回 `invalid`；领取报错后的状态复查兜底保留。
+- **自动签到重试语义**：`inactive` 纳入可重试平台，按 5 → 10 → 20 → 40 → 60 分钟退避，不再当日终止；`invalid` / `unsupported` 仍当日终止。
+- **整轮互斥与结果聚合**：`run_trae_cn_all` 使用独立整轮锁，并发调用返回 `already_running`；仅 `inactive` 结果不计入有效账号，聚合为 `no_accounts`。
+- **同 UID 兄弟账号**：确认签到成功后先为同 UID 的另一个国内版账号写入 `already_checked` 状态与签到元数据，再刷新兄弟账号额度。
+- **强制立即执行**：`force=True` 透传到 `run_checkin` 绕过本地今日已签缓存；无账号时写入 `no_accounts` 自动签到日志。
+- **其他对齐**：保存签到配置时保留仍在新时间窗内的当日计划分钟；签到设备号放宽为任意 16 位纯数字（允许前导 0）；自动签到日志在调度与立即执行后裁剪 30 天前记录（手动记录保留）。
+- **参考快照缺口**：裁剪快照仅包含 Cockpit `trae_auto_checkin.rs`；TRAE OAuth、续期、额度、切号、多实例等模块没有可比对源码，只能按 TokenDeck 现有实现与公开协议验证，不能宣称逐行一致。
+
 ## 9. 测试覆盖与维护要求
 
 当前自动化基线（2027-01-01）：

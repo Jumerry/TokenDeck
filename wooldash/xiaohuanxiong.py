@@ -977,6 +977,24 @@ def read_accounts(force: bool = False, strict: bool = False) -> list[dict]:
     return out
 
 
+def account_ids_for_subject(subject: str) -> set[str]:
+    """按 JWT sub 返回合并后的规范账号 ID（只读账号库，不触发浏览器 Cookie 扫描）。"""
+    subject = str(subject or "").strip()
+    if not subject:
+        return set()
+    out: set[str] = set()
+    try:
+        imported = _imported()
+    except Exception:
+        imported = []
+    for acc in _merge_accounts([], imported, time.time()):
+        if str(acc.get("subject") or "") == subject:
+            for val in (acc.get("id"), acc.get("uid")):
+                if val:
+                    out.add(str(val))
+    return out
+
+
 def find_account(account_id: str, force: bool = True) -> dict | None:
     target = str(account_id or "")
     for acc in read_accounts(force=force):
@@ -2041,10 +2059,15 @@ CLAIM_CAPTCHA_PREFIX = "hk1r5l"
 CLAIM_CAPTCHA_REGION = "cn"
 # 自动任务可能在早上随机时间打开领取页，用户数小时后才回来操作，会话需覆盖全天
 CLAIM_SESSION_TTL = 24 * 3600
+# 调度触发的自动打开失败重试冷却（秒）；用户手动触发不受此限制
+CLAIM_AUTO_RETRY_SECONDS = 300
+# 并发触发自动打开时的在途保护窗口（秒）
+CLAIM_OPENING_TIMEOUT = 30
+_CLAIM_SESSIONS_KEY = "xhx_claim_sessions"
+_CLAIM_AUTO_OPENED_KEY = "xhx_claim_auto_opened"
 _CLAIM_SESSIONS: dict[str, dict] = {}
 _CLAIM_LOCK = threading.Lock()
 _CLAIM_AUTO_LOCK = threading.Lock()
-_CLAIM_AUTO_OPENED: set[tuple[str, str]] = set()
 _RUNTIME_PORT = 8765
 _RUNTIME_PORT_LOCK = threading.Lock()
 
@@ -2071,37 +2094,94 @@ def claim_page_url(key: str) -> str:
     return f"http://127.0.0.1:{runtime_port()}/xhx-claim?key={urllib.parse.quote(str(key or ''))}"
 
 
+def _claim_meta_load(name: str) -> dict:
+    """读取领取会话 / 自动打开记录的持久化 JSON；数据库不可用时降级为空。"""
+    try:
+        from . import store
+        conn = store.connect()
+        try:
+            raw = store.meta_get(conn, name)
+        finally:
+            conn.close()
+        data = json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _claim_meta_save(name: str, data: dict) -> None:
+    try:
+        from . import store
+        conn = store.connect()
+        try:
+            store.meta_set(conn, name, json.dumps(data, ensure_ascii=False))
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _claim_sessions_load() -> dict[str, dict]:
+    """读取未过期的领取会话并同步内存缓存；调用方需持有 _CLAIM_LOCK。"""
+    now = time.time()
+    raw = _claim_meta_load(_CLAIM_SESSIONS_KEY)
+    out: dict[str, dict] = {}
+    for k, v in raw.items():
+        if isinstance(v, dict) and now - float(v.get("created") or 0) <= CLAIM_SESSION_TTL:
+            out[str(k)] = v
+    if len(out) != len(raw):
+        _claim_meta_save(_CLAIM_SESSIONS_KEY, out)
+    _CLAIM_SESSIONS.clear()
+    _CLAIM_SESSIONS.update(out)
+    return out
+
+
+def _claim_sessions_save(sessions: dict[str, dict]) -> None:
+    """持久化领取会话并同步内存缓存；调用方需持有 _CLAIM_LOCK。"""
+    _claim_meta_save(_CLAIM_SESSIONS_KEY, sessions)
+    _CLAIM_SESSIONS.clear()
+    _CLAIM_SESSIONS.update(sessions)
+
+
+def _claim_drop_session(key: str) -> None:
+    with _CLAIM_LOCK:
+        sessions = _claim_sessions_load()
+        if sessions.pop(key, None) is not None:
+            _claim_sessions_save(sessions)
+
+
+def _claim_auto_load(day: str) -> dict[str, dict]:
+    """读取指定日期的自动打开记录（其他日期视为过期并丢弃）。"""
+    raw = _claim_meta_load(_CLAIM_AUTO_OPENED_KEY)
+    out: dict[str, dict] = {}
+    for k, v in raw.items():
+        if isinstance(v, dict) and str(v.get("date") or "") == day:
+            out[str(k)] = v
+    return out
+
+
 def reset_auto_open_state() -> None:
     with _CLAIM_AUTO_LOCK:
-        _CLAIM_AUTO_OPENED.clear()
-_BROWSER_FORBIDDEN_HEADERS = {
-    "user-agent", "cookie", "host", "content-length", "origin", "referer",
-    "connection", "accept-encoding",
-}
-
-
+        _claim_meta_save(_CLAIM_AUTO_OPENED_KEY, {})
 def _claim_cleanup() -> None:
-    now = time.time()
     with _CLAIM_LOCK:
-        stale = [k for k, v in _CLAIM_SESSIONS.items()
-                 if now - float(v.get("created") or 0) > CLAIM_SESSION_TTL]
-        for k in stale:
-            _CLAIM_SESSIONS.pop(k, None)
+        _claim_sessions_load()
 
 
 def create_claim_session(account_id: str) -> dict:
-    """创建一次性本机领取页会话，返回随机 key；页面只通过 key 取当前账号凭据。"""
+    """创建一次性本机领取页会话，返回随机 key；页面只能经它调用受限领取接口。"""
     account_id = str(account_id or "").strip()
     if not account_id:
         return {"ok": False, "error": "缺少账号 ID"}
     acc = find_account(account_id, force=True)
     if not acc:
         return {"ok": False, "error": "未找到该账号的登录凭据，请打开商汤小浣熊客户端重新登录"}
-    _claim_cleanup()
     key = secrets.token_urlsafe(32)
     with _CLAIM_LOCK:
-        _CLAIM_SESSIONS[key] = {"account_id": account_id, "created": time.time(),
-                                "name": acc.get("name") or account_id}
+        sessions = _claim_sessions_load()
+        sessions[key] = {"account_id": account_id, "created": time.time(),
+                         "name": acc.get("name") or account_id}
+        _claim_sessions_save(sessions)
     return {"ok": True, "key": key, "account_id": account_id,
             "name": acc.get("name") or account_id}
 
@@ -2110,9 +2190,13 @@ def _claim_session(key: str) -> dict | None:
     key = str(key or "").strip()
     if not key:
         return None
-    _claim_cleanup()
+    now = time.time()
     with _CLAIM_LOCK:
         sess = _CLAIM_SESSIONS.get(key)
+        if isinstance(sess, dict) and now - float(sess.get("created") or 0) > CLAIM_SESSION_TTL:
+            sess = None
+        if not isinstance(sess, dict):
+            sess = _claim_sessions_load().get(key)
         return dict(sess) if isinstance(sess, dict) else None
 
 
@@ -2120,24 +2204,34 @@ def claim_session_valid(key: str) -> bool:
     return _claim_session(key) is not None
 
 
-def auto_open_claim_page(account_id: str) -> dict:
-    """需手动领取时自动打开本机官方验证领取页；同一账号每天最多自动打开一次。"""
+def auto_open_claim_page(account_id: str, retry_interval: float = 0) -> dict:
+    """需手动领取时自动打开本机官方验证领取页；同一账号每天最多自动打开一次。
+
+    自动打开记录持久化在 meta 表，进程重启后仍记住当天已打开 / 失败时间；打开失败不锁死
+    当天，调度侧传 retry_interval 做重试冷却，用户手动触发（默认 0）可立即重试。
+    """
     aid = str(account_id or "").strip()
     if not aid:
         return {"ok": False, "opened": False, "error": "缺少账号 ID"}
     day = date.today().isoformat()
-    token = (aid, day)
+    now = time.time()
     with _CLAIM_AUTO_LOCK:
-        stale = [k for k in _CLAIM_AUTO_OPENED if k[1] != day]
-        for k in stale:
-            _CLAIM_AUTO_OPENED.discard(k)
-        if token in _CLAIM_AUTO_OPENED:
+        records = _claim_auto_load(day)
+        rec = records.get(aid) or {}
+        if rec.get("opened"):
             return {"ok": True, "opened": False, "skipped": True, "reason": "already_opened_today"}
-        _CLAIM_AUTO_OPENED.add(token)
+        if rec.get("pending") and now - float(rec.get("at") or 0) < CLAIM_OPENING_TIMEOUT:
+            return {"ok": True, "opened": False, "skipped": True, "reason": "opening_in_progress"}
+        if rec and retry_interval > 0 and now - float(rec.get("at") or 0) < retry_interval:
+            return {"ok": True, "opened": False, "skipped": True, "reason": "retry_cooldown"}
+        records[aid] = {"date": day, "opened": False, "at": now, "pending": True}
+        _claim_meta_save(_CLAIM_AUTO_OPENED_KEY, records)
     created = create_claim_session(aid)
     if not created.get("ok"):
         with _CLAIM_AUTO_LOCK:
-            _CLAIM_AUTO_OPENED.discard(token)
+            records = _claim_auto_load(day)
+            records.pop(aid, None)
+            _claim_meta_save(_CLAIM_AUTO_OPENED_KEY, records)
         return {"ok": False, "opened": False, "error": created.get("error") or "无法创建领取会话"}
     key = str(created.get("key") or "")
     url = claim_page_url(key)
@@ -2148,28 +2242,17 @@ def auto_open_claim_page(account_id: str) -> dict:
         opened = {"ok": False, "error": str(exc)}
     if not opened.get("ok"):
         with _CLAIM_AUTO_LOCK:
-            _CLAIM_AUTO_OPENED.discard(token)
-        with _CLAIM_LOCK:
-            _CLAIM_SESSIONS.pop(key, None)
+            records = _claim_auto_load(day)
+            records[aid] = {"date": day, "opened": False, "at": time.time(), "failed": True}
+            _claim_meta_save(_CLAIM_AUTO_OPENED_KEY, records)
+        _claim_drop_session(key)
         return {"ok": False, "opened": False, "error": opened.get("error") or "打开浏览器失败"}
+    with _CLAIM_AUTO_LOCK:
+        records = _claim_auto_load(day)
+        records[aid] = {"date": day, "opened": True, "at": time.time()}
+        _claim_meta_save(_CLAIM_AUTO_OPENED_KEY, records)
     return {"ok": True, "opened": True, "key": key, "url": url,
             "name": created.get("name") or aid}
-
-
-def _browser_claim_headers(acc: dict) -> dict:
-    out = {}
-    for k, v in _headers(acc).items():
-        if k.lower() in _BROWSER_FORBIDDEN_HEADERS:
-            continue
-        if v in (None, ""):
-            continue
-        out[k] = str(v)
-    if not any(k.lower() == "x-client-name" for k in out):
-        out["X-Client-Name"] = "@raccoon/office-desktop"
-        out["X-Client-Platform"] = f"desktop-{_os_name()}-{_arch_name()}"
-        out["X-Client-Version"] = CLIENT_VERSION
-        out["X-Client-Channel"] = "official"
-    return out
 
 
 def get_claim_config(key: str) -> dict:
@@ -2187,7 +2270,7 @@ def get_claim_config(key: str) -> dict:
                                               if auth else "刷新小浣熊登录态失败，请稍后重试")}
     return {"ok": True, "account_id": str(sess.get("account_id") or ""),
             "name": acc.get("name") or sess.get("name") or str(sess.get("account_id") or ""),
-            "origin": ORIGIN, "headers": _browser_claim_headers(acc),
+            "origin": ORIGIN,
             "scene_id": CLAIM_SCENE_ID, "captcha_prefix": CLAIM_CAPTCHA_PREFIX,
             "captcha_region": CLAIM_CAPTCHA_REGION, "points": FREE_DAILY_POINTS}
 
@@ -2241,7 +2324,8 @@ def complete_claim(key: str, granted_points=None, available_points=None, already
     """领取页在官方接口返回 claimed 后回调：写入今日签到成功状态并刷新额度缓存。"""
     key_s = str(key or "").strip()
     with _CLAIM_LOCK:
-        live = _CLAIM_SESSIONS.get(key_s)
+        sessions = _claim_sessions_load()
+        live = sessions.get(key_s)
         if not isinstance(live, dict):
             return {"ok": False, "error": "领取会话无效或已过期"}
         if live.get("completed"):
@@ -2254,6 +2338,8 @@ def complete_claim(key: str, granted_points=None, available_points=None, already
         if live.get("completing"):
             return {"ok": False, "error": "领取确认处理中，请稍后刷新查看"}
         live["completing"] = True
+        sessions[key_s] = live
+        _claim_sessions_save(sessions)
         sess = dict(live)
     aid = str(sess.get("account_id") or "")
     from . import cockpit, store
@@ -2271,7 +2357,8 @@ def complete_claim(key: str, granted_points=None, available_points=None, already
                     credit = _num(own.get("credit")) if own.get("date") == day else None
                 msg = "今日每日积分已领取"
                 store.set_ro_checkin_state(conn, PLATFORM, aid, day, "already_checked",
-                                           _round_num(credit) if credit is not None else None, msg)
+                                           _round_num(credit) if credit is not None else None, msg,
+                                           extra={"manual_required": False})
             result = {"ok": True, "status": "already_checked",
                       "credit": _round_num(credit) if credit is not None else None,
                       "already": True, "message": "今日每日积分已领取", "account_id": aid}
@@ -2280,7 +2367,8 @@ def complete_claim(key: str, granted_points=None, available_points=None, already
             if credit is None or credit <= 0:
                 credit = FREE_DAILY_POINTS
             msg = f"每日积分领取成功 +{_round_num(credit)} 积分"
-            store.set_ro_checkin_state(conn, PLATFORM, aid, day, "success", _round_num(credit), msg)
+            store.set_ro_checkin_state(conn, PLATFORM, aid, day, "success", _round_num(credit), msg,
+                                       extra={"manual_required": False})
             store.log_checkin(conn, PLATFORM, aid, name, "success", msg, _round_num(credit), action="manual")
             result = {"ok": True, "status": "success", "credit": _round_num(credit),
                       "already": False, "message": msg, "account_id": aid}
@@ -2293,21 +2381,27 @@ def complete_claim(key: str, granted_points=None, available_points=None, already
             except Exception:
                 pass
         with _CLAIM_LOCK:
-            live = _CLAIM_SESSIONS.get(key_s)
+            sessions = _claim_sessions_load()
+            live = sessions.get(key_s)
             if isinstance(live, dict):
                 live["completed"] = True
                 live["already"] = bool(already)
                 live["granted_points"] = None if already else result.get("credit")
                 live["completed_at"] = time.time()
                 live.pop("completing", None)
+                sessions[key_s] = live
+                _claim_sessions_save(sessions)
         completed = True
         return result
     finally:
         if not completed:
             with _CLAIM_LOCK:
-                live = _CLAIM_SESSIONS.get(key_s)
+                sessions = _claim_sessions_load()
+                live = sessions.get(key_s)
                 if isinstance(live, dict):
                     live.pop("completing", None)
+                    sessions[key_s] = live
+                    _claim_sessions_save(sessions)
         conn.close()
 
 

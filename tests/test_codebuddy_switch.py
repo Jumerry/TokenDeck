@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import os
 import sqlite3
 import time
@@ -387,6 +388,60 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
         finally:
             con.close()
         self.assertEqual(fp.split("\x1f")[2], new_uid)
+
+    def test_precommit_recheck_rebuilds_with_latest_credentials(self) -> None:
+        platform = "codebuddy_cn"
+        uid = "recheck-uid"
+        old_uid = "old-recheck"
+        self._write_state_db(platform, self._native_session(old_uid, "old-tok", "old-ref"), old_uid)
+        acc_id = self._save_account(
+            platform, uid, access_token="tok-v1", refresh_token="ref-v1")
+        first = wb.find_account(platform, acc_id, force=True)
+        latest = copy.deepcopy(first)
+        latest["access_token"] = "tok-v2"
+        latest["refresh_token"] = "ref-v2"
+        latest["expires_at"] = self.future + 100
+        calls = {"find": 0}
+
+        def fake_find(plat, aid, force=True):
+            calls["find"] += 1
+            return latest if calls["find"] > 1 else first
+
+        with mock.patch.object(wb, "find_account", side_effect=fake_find), \
+                mock.patch.object(wb, "_ensure_token", return_value=False) as ensure:
+            res = codebuddy_switch.switch_account(
+                platform, acc_id, launch=False, stop_client=False, sync_sessions=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertGreaterEqual(ensure.call_count, 2)
+        written = codebuddy_switch._read_session(self._db_path(platform), platform)
+        self.assertEqual(written["auth"]["accessToken"], "tok-v2")
+        self.assertEqual(written["auth"]["refreshToken"], "ref-v2")
+
+    def test_precommit_recheck_aborts_when_target_becomes_reauth_required(self) -> None:
+        platform = "codebuddy_cn"
+        uid = "recheck-reauth"
+        old_uid = "old-recheck"
+        self._write_state_db(platform, self._native_session(old_uid, "old-tok", "old-ref"), old_uid)
+        acc_id = self._save_account(
+            platform, uid, access_token="tok-v1", refresh_token="ref-v1")
+        first = wb.find_account(platform, acc_id, force=True)
+        latest = copy.deepcopy(first)
+        latest["cockpit_status"] = "reauth_required"
+        latest["quota_error"] = wb.REAUTH_REQUIRED
+        calls = {"find": 0}
+
+        def fake_find(plat, aid, force=True):
+            calls["find"] += 1
+            return latest if calls["find"] > 1 else first
+
+        with mock.patch.object(wb, "find_account", side_effect=fake_find), \
+                mock.patch.object(wb, "_ensure_token", return_value=False):
+            res = codebuddy_switch.switch_account(
+                platform, acc_id, launch=False, stop_client=False, sync_sessions=False)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("失效", res.get("error") or "")
+        current = codebuddy_switch._read_session(self._db_path(platform), platform)
+        self.assertEqual(current["account"]["uid"], old_uid)
 
     def test_switch_corrects_stale_fingerprint_uid_even_same_uid(self) -> None:
         platform = "codebuddy_cn"

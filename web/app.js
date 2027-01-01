@@ -3027,7 +3027,11 @@ async function runTraeCheckinNow() {
   try {
     const result = await api(`${base}/run-now`, { force: true });
     const done = Array.isArray(result.results) ? result.results.length : 0;
-    toast(done ? `${label} 签到已执行，共处理 ${done} 个账号` : `当前没有可执行的 ${label} 账号`);
+    if (result && result.status === "already_running") {
+      toast(`${label} 签到正在执行中，请稍候`);
+    } else {
+      toast(done ? `${label} 签到已执行，共处理 ${done} 个账号` : `当前没有可执行的 ${label} 账号`);
+    }
     [ACC, OV, TASKS] = await Promise.all([
       api("/api/accounts").catch(() => ACC),
       api("/api/overview").catch(() => OV),
@@ -5172,14 +5176,15 @@ async function setSaveKeeper() {
     await loadSettings(true);
   } catch (e) { toast("保存失败：" + (e.message || "未知错误"), 3200); }
 }
-async function setSaveQuotaAlert() {
-  const enabledEl = $("#set-qa-enabled");
-  const thresholdEl = $("#set-qa-threshold");
+async function setSaveQuotaAlert(platform = "workbuddy") {
+  const prefix = platform === "workbuddy" ? "set-qa" : `set-qa-${platform}`;
+  const enabledEl = $(`#${prefix}-enabled`);
+  const thresholdEl = $(`#${prefix}-threshold`);
   if (!enabledEl) return;
   const threshold = Number(thresholdEl?.value ?? 20);
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100) { toast("阈值需为 0–100 的整数", 2800); return; }
   try {
-    const r = await api("/api/quota-alert/config", { enabled: !!enabledEl.checked, threshold: Math.round(threshold) });
+    const r = await api("/api/quota-alert/config", { platform, enabled: !!enabledEl.checked, threshold: Math.round(threshold) });
     if (r.config) toast(`配额预警已保存（阈值 ${r.config.threshold}%）`);
     SETTINGS.loaded = false;
     await loadSettings(true);
@@ -5236,7 +5241,7 @@ async function settingsAction(act, btn) {
     }
     return;
   }
-  if (act === "qa-save") { await setSaveQuotaAlert(); return; }
+  if (act === "qa-save") { await setSaveQuotaAlert(btn?.dataset?.platform || "workbuddy"); return; }
   if (act === "qa-mm-save") { await setSaveMinimaxQuotaAlert(); return; }
   if (act === "qa-run") { await setRunQuotaAlert(); return; }
   if (act === "qa-clear") {
@@ -5444,28 +5449,38 @@ function renderSettings() {
     if (SETTINGS.errQa && !SETTINGS.qa) return errorCard("配额预警", SETTINGS.errQa);
     if (!SETTINGS.qa) return loadingCard("配额预警", SET_ICONS.checkin);
     const cfg = SETTINGS.qa.config || { enabled: false, threshold: 20 };
+    const platforms = SETTINGS.qa.platforms || { workbuddy: cfg };
     const mm = (SETTINGS.qa.minimax && SETTINGS.qa.minimax.config) || { enabled: false, threshold: 20 };
     const alerts = SETTINGS.qa.alerts || [];
     const list = alerts.slice(-8).reverse();
+    const platformNames = {
+      workbuddy: "WorkBuddy 国内版", workbuddy_ai: "WorkBuddy AI",
+      codebuddy_cn: "WorkBuddy Code 国内版", codebuddy: "WorkBuddy Code 国际版",
+    };
+    const rows = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"].map((pid) => {
+      const item = platforms[pid] || { enabled: false, threshold: 20 };
+      const prefix = pid === "workbuddy" ? "set-qa" : `set-qa-${pid}`;
+      return `<div class="set-row set-row-plain">
+        <div class="set-row-txt"><b>${platformNames[pid]}</b><p>${pid === "workbuddy_ai" ? "仅当前账号触发，并推荐额度充足的账号" : "独立开关与阈值；保留剩余比例提醒增强"}</p></div>
+        <div class="row-gap">
+          <label class="switch" title="启用 ${platformNames[pid]} 配额预警"><input type="checkbox" id="${prefix}-enabled" data-qa-platform="${pid}" ${item.enabled ? "checked" : ""}><span></span></label>
+          <div class="ck-unit"><input type="number" id="${prefix}-threshold" min="0" max="100" step="1" value="${esc(item.threshold ?? 20)}"><span>%</span></div>
+          <button class="btn primary small" type="button" data-set-act="qa-save" data-platform="${pid}">保存</button>
+        </div>
+      </div>`;
+    }).join("");
+    const enabledCount = Object.keys(platformNames).filter((pid) => (platforms[pid] || {}).enabled).length;
     return `<div class="set-card">
       <div class="set-card-head">
-        <div class="set-card-title"><span class="set-card-ico tone-amber">${SET_ICONS.checkin}</span><div><b>配额预警</b><p>额度低于阈值时记录提醒（同一账号 10 分钟内不重复）。</p></div></div>
-        <span class="ps-badge ${cfg.enabled ? "ok" : ""}">${cfg.enabled ? "已开启" : "已关闭"}</span>
+        <div class="set-card-title"><span class="set-card-ico tone-amber">${SET_ICONS.checkin}</span><div><b>配额预警</b><p>四个 WorkBuddy 端独立配置（同一账号 10 分钟内不重复）。</p></div></div>
+        <span class="ps-badge ${enabledCount ? "ok" : ""}">${enabledCount ? `已开启 ${enabledCount} 端` : "已关闭"}</span>
       </div>
-      <div class="set-row set-row-plain">
-        <div class="set-row-txt"><b>启用配额预警</b><p>自动刷新额度后检查；也可点「立即检查」。</p></div>
-        <label class="switch" title="启用配额预警"><input type="checkbox" id="set-qa-enabled" ${cfg.enabled ? "checked" : ""}><span></span></label>
-      </div>
-      <div class="set-row set-row-plain">
-        <div class="set-row-txt"><b>剩余比例阈值</b><p>剩余额度低于该百分比时提醒（0–100）。</p></div>
-        <div class="ck-unit"><input type="number" id="set-qa-threshold" min="0" max="100" step="1" value="${esc(cfg.threshold ?? 20)}"><span>%</span></div>
-      </div>
+      ${rows}
       <div class="set-sync-foot">
         <span class="set-sync-meta">${alerts.length ? `最近 ${alerts.length} 条提醒` : "暂无触发记录"}</span>
         <div class="row-gap">
           <button class="btn small" type="button" data-set-act="qa-run">立即检查</button>
           <button class="btn small" type="button" data-set-act="qa-clear">清空提醒</button>
-          <button class="btn primary small" type="button" data-set-act="qa-save">保存</button>
         </div>
       </div>
       ${list.length ? `<div class="qa-list">${list.map((a) => `<div class="qa-row"><span>${esc(a.name || a.account_id || "")} · ${esc(a.message || "")}</span><span>${a.percent != null ? a.percent + "%" : ""}</span></div>`).join("")}</div>` : ""}
@@ -7429,7 +7444,7 @@ document.addEventListener("input", (e) => {
 document.addEventListener("change", (e) => {
   if (e.target && e.target.id === "set-ck-enabled") { setSaveCheckin(); return; }
   if (e.target && e.target.id === "set-tk-enabled") { setSaveKeeper(); return; }
-  if (e.target && e.target.id === "set-qa-enabled") { setSaveQuotaAlert(); return; }
+  if (e.target && e.target.dataset && e.target.dataset.qaPlatform) { setSaveQuotaAlert(e.target.dataset.qaPlatform); return; }
   if (e.target && e.target.id === "set-sync-toggle") { setSaveSync(!!e.target.checked); return; }
   if (e.target.matches && e.target.matches("select[data-inst-bind]")) {
     if (!PS_MODAL) return;

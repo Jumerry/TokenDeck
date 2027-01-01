@@ -356,6 +356,14 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
             code, raw = self._req("GET", f"/xhx-claim?key={key}")
             self.assertEqual(code, 200)
             self.assertIn("每日积分领取", raw.decode("utf-8", "ignore"))
+            with mock.patch.object(xiaohuanxiong, "find_account", return_value=acc), \
+                    mock.patch.object(xiaohuanxiong, "_ensure_token", return_value={"ok": True}):
+                code, raw = self._req("GET", f"/api/xhx/claim/config?key={key}")
+            self.assertEqual(code, 200)
+            cfg = json.loads(raw)
+            self.assertTrue(cfg.get("ok"))
+            self.assertNotIn("headers", cfg)
+            self.assertNotIn("tok", raw.decode("utf-8", "ignore"))
             code, raw = self._req("GET", f"/api/xhx/claim/status?key={key}")
             self.assertEqual(code, 200)
             self.assertFalse(json.loads(raw).get("completed"))

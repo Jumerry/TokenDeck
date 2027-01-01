@@ -257,7 +257,7 @@ def read_accounts(force: bool = False, strict: bool = False) -> list[dict]:
         hit = _CACHE.get(PLATFORM)
         if hit and not force and now - hit[0] < _TTL:
             return hit[1]
-    out = _imported(strict=strict)
+    out = _merge_accounts([], _imported(strict=strict), now)
     with _LOCK:
         _CACHE[PLATFORM] = (now, out)
     return out
@@ -333,13 +333,30 @@ def local_client_running() -> bool:
             ["ps", "-ax", "-o", "command="],
             capture_output=True, text=True, timeout=3,
         )
-        text = (proc.stdout or "").lower()
-        return any(name in text for name in (
-            "/minimax code.app/contents/", "/minimax.app/contents/",
-            "/minimax code/", "/minimax-code ",
-        ))
+        for line in (proc.stdout or "").splitlines():
+            if _ps_command_is_minimax_client(line):
+                return True
+        return False
     except Exception:
         return False
+
+
+def _ps_command_is_minimax_client(command: str) -> bool:
+    """ps 命令行首个可执行文件是否为 MiniMax Code 客户端（忽略参数里出现的同名路径）。"""
+    text = str(command or "").strip()
+    matched = re.match(
+        r'^(?:"(/[^"]+)"|(/.*?\.app/contents/macos/(?:minimax code|minimax)))(?=\s|$)',
+        text, re.IGNORECASE,
+    )
+    if not matched:
+        return False
+    executable = (matched.group(1) or matched.group(2) or "").strip('"').lower()
+    if executable.endswith("/contents/macos/minimax code"):
+        return True
+    if executable.endswith("/contents/macos/minimax"):
+        tail = text[matched.end():].lower()
+        return not tail.startswith(" code")
+    return False
 
 
 def _local_identity(region: str) -> dict:
@@ -467,7 +484,7 @@ def read_local_accounts(force: bool = False,
                     # 客户端身份配置只描述当前登录账号，不能套到同一 auth.json 的全部历史记录上。
                     is_default_file = os.path.abspath(path) in default_paths
                     identity = (_local_identity(region)
-                                if is_default_file and (is_current or len(records) == 1) else {})
+                                if is_default_file and is_current else {})
                     uid = str(matched.get("uid") or matched.get("dedupe_key") or rec.get("userId") or "")
                     if not uid and identity:
                         uid = str(identity.get("realUserID") or identity.get("real_user_id") or "")
@@ -629,11 +646,31 @@ def _acct_score(a: dict, now: float):
     return (1 if (not exp or exp > now) else 0, 1 if a.get("access_token") else 0, exp)
 
 
+def _norm_uid(value) -> str:
+    return str(value or "").strip().lower()
+
+
+def _norm_email(value) -> str:
+    raw = str(value or "").strip().lower()
+    return raw if "@" in raw else ""
+
+
+def _account_identity_key(a: dict) -> str:
+    uid = _norm_uid(a.get("uid"))
+    if uid:
+        return "uid:" + uid
+    email = _norm_email(a.get("email"))
+    if email:
+        return "email:" + email
+    raw = str(a.get("dedupe_key") or a.get("id") or "").strip()
+    return "id:" + raw if raw else ""
+
+
 def _merge_accounts(local: list[dict], imported: list[dict], now: float) -> list[dict]:
     """按 UID 去重；同一账号保留登录态更有效的一条，并沿用本地已有账号 ID。"""
     merged: dict[str, dict] = {}
     for a in local + imported:
-        key = str(a.get("uid") or a.get("id") or "")
+        key = _account_identity_key(a)
         if not key or not (a.get("access_token") or a.get("refresh_token")):
             continue
         cur = merged.get(key)
@@ -741,6 +778,11 @@ def _ensure_token(acc: dict, force: bool = False) -> dict:
     if rt or force or not fresh:
         res = mm_oauth.refresh_account(acc)
         if res.get("ok"):
+            if res.get("refreshed"):
+                try:
+                    touch_last_used(acc)
+                except Exception:
+                    pass
             return res
         still_valid = bool(acc.get("access_token")) and (not exp or exp > now)
         if still_valid and not force:
@@ -1043,10 +1085,11 @@ def checkin_account(platform: str, acc: dict) -> dict:
                 "checkin_rewards": {"credit": st.get("today_credit")},
                 **meta,
             })
+            touch_last_used(acc)
             return {"ok": True, "status": "already_checked", "active": True,
                     "today_checked_in": True, "credit": st.get("today_credit"),
                     "streak_days": int(st.get("streak_days") or 0),
-                    "message": "今日已签到", "terminal": False}
+                    "message": "今日已签到", "terminal": False, **meta}
         if st.get("active") is False:
             return {"ok": True, "status": "inactive", "active": False,
                     "message": st.get("message") or "该账号当前不可签到", "terminal": False}
@@ -1084,6 +1127,7 @@ def checkin_account(platform: str, acc: dict) -> dict:
                 "checkin_rewards": reward,
                 **meta,
             })
+            touch_last_used(acc)
             refreshed = quota(acc)
             warning = ""
             if (refreshed.get("quota") or {}).get("status") in ("error", "invalid"):
@@ -1096,9 +1140,24 @@ def checkin_account(platform: str, acc: dict) -> dict:
                     "terminal": False, **meta}
         msg = _base_msg(body) or "签到失败"
         if "已签" in msg or "已完成" in msg:
+            meta = {key: st[key] for key in (
+                "checkin_dates", "streak_bonus_days", "streak_bonus_credit")
+                if st.get(key) is not None}
+            update_checkin_info(acc, {
+                "last_checkin_time": int(time.time()),
+                "checkin_streak": int(st.get("streak_days") or 0),
+                "checkin_rewards": {"credit": st.get("today_credit")},
+                **meta,
+            })
+            touch_last_used(acc)
+            refreshed = quota(acc)
+            warning = ""
+            if (refreshed.get("quota") or {}).get("status") in ("error", "invalid"):
+                warning = f"签到已完成，积分刷新失败：{(refreshed.get('quota') or {}).get('error') or '未知错误'}"
             return {"ok": True, "status": "already_checked", "active": True,
                     "today_checked_in": True, "credit": st.get("today_credit"),
-                    "message": msg, "terminal": False}
+                    "streak_days": int(st.get("streak_days") or 0),
+                    "message": msg, "terminal": False, "warning": warning, **meta}
         auth = _is_auth_message(msg, code)
         full_msg = "登录已过期，请点击重新授权" if auth else f"签到失败（{code}）：{msg}"
         return {"ok": False, "status": "invalid" if auth else "failed", "auth": auth,
@@ -1674,6 +1733,10 @@ def refresh_account(account_id: str) -> dict:
             refreshed = find_account(aid, force=True) or refreshed
             patch = refresh_account_snapshot(refreshed, with_profile=True)
         warnings = [*refresh_warnings, str(patch.get("error") or "")]
+        try:
+            touch_last_used(refreshed)
+        except Exception:
+            pass
         return {"ok": True, "account_id": aid,
                 "refreshed": exchanged,
                 "warning": "；".join(x for x in warnings if x)}
@@ -1707,20 +1770,34 @@ def add_with_token(access_token: str, region: str | None = None) -> dict:
         identity = mm_oauth._identity(token, reg)
     except Exception as exc:
         return {"ok": False, "status": "error", "error": f"校验 MiniMax token 失败：{exc}"}
-    uid = str(identity.get("uid") or "")
-    if not uid:
-        return {"ok": False, "status": "error", "error": "MiniMax token 未返回有效 UID"}
-    name = str(identity.get("name") or identity.get("email") or uid)
-    email = str(identity.get("email") or "")
-    account_id = f"minimax_code_{hashlib.md5(uid.encode('utf-8')).hexdigest()}"
+    uid = mm_oauth._norm_identity(identity.get("uid"))
+    email = str(identity.get("email") or "").strip()
+    email_n = mm_oauth._norm_email(email)
+    identity_name = str(identity.get("name") or "").strip()
+    seed = uid or email_n or mm_oauth._norm_identity(identity_name)
+    if not seed:
+        return {"ok": False, "status": "error",
+                "error": "MiniMax token 未返回可用的账号标识（UID/邮箱/昵称）"}
+    account_id = f"minimax_code_{hashlib.md5(seed.encode('utf-8')).hexdigest()}"
     from . import store
     conn = store.connect()
     try:
-        existing = next(
-            (r for r in store.imported_accounts(conn, PLATFORM)
-             if str(r.get("uid") or "") == uid or str(r.get("dedupe_key") or "") == uid),
-            None,
-        )
+        def _same_row(r: dict) -> bool:
+            r_uid = mm_oauth._norm_identity(r.get("uid"))
+            if uid and r_uid:
+                return r_uid == uid
+            if email_n and mm_oauth._norm_email(r.get("email")) == email_n:
+                return True
+            return mm_oauth._norm_identity(r.get("dedupe_key")) == seed
+
+        existing = next((r for r in store.imported_accounts(conn, PLATFORM)
+                         if _same_row(r)), None)
+        if existing:
+            # 本次身份只有邮箱/昵称时保留已有 UID 与展示名，避免把账号身份写空。
+            uid = uid or mm_oauth._norm_identity(existing.get("uid"))
+            email = email or str(existing.get("email") or "").strip()
+        name = (identity_name or str((existing or {}).get("name") or "").strip()
+                or email or uid or seed)
         extra = dict(existing.get("extra") or {}) if existing and isinstance(existing.get("extra"), dict) else {}
         extra.update({
             "region": reg,
@@ -1729,7 +1806,7 @@ def add_with_token(access_token: str, region: str | None = None) -> dict:
         })
         acc_id = str((existing or {}).get("account_id") or account_id)
         item = {
-            "dedupe_key": str((existing or {}).get("dedupe_key") or uid),
+            "dedupe_key": str((existing or {}).get("dedupe_key") or seed),
             "account_id": acc_id,
             "uid": uid,
             "name": name,
@@ -1745,6 +1822,11 @@ def add_with_token(access_token: str, region: str | None = None) -> dict:
     finally:
         conn.close()
     clear_cache()
+    try:
+        touch_last_used({"account_id": acc_id, "dedupe_key": uid or email or name,
+                         "uid": uid})
+    except Exception:
+        pass
     acc = find_account(acc_id, force=True) or item
     snapshot = refresh_account_snapshot(acc, with_profile=False)
     return {

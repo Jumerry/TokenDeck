@@ -764,6 +764,91 @@ def _wb_resource_summary(body) -> dict:
     return {}
 
 
+def _wb_summary_credits(summary: dict, key: str) -> float | None:
+    """汇总 resourceSummary.Packages；任一包缺少该字段时返回 None，避免用残缺摘要覆盖明细。"""
+    packages = summary.get("Packages") if isinstance(summary, dict) else None
+    if not isinstance(packages, list) or not packages:
+        return None
+    total = 0.0
+    for item in packages:
+        if not isinstance(item, dict):
+            return None
+        try:
+            value = float(item.get(key))
+        except (TypeError, ValueError):
+            return None
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        total += max(0.0, value)
+    return total
+
+
+def _wb_first_num(obj: dict, *keys: str) -> float | None:
+    if not isinstance(obj, dict):
+        return None
+    for key in keys:
+        value = obj.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _wb_summary_plan_base_group(platform: str, summary: dict, now_ms: int) -> dict | None:
+    """国际版只有摘要、缺少 planBase 明细时按 Cockpit 规则合成基础套餐组。"""
+    if platform != "workbuddy_ai" or not isinstance(summary, dict):
+        return None
+    packages = summary.get("Packages")
+    if not isinstance(packages, list):
+        return None
+    base_codes = _wb_credit_group_codes("planBase", True)
+    subscription_code = str(summary.get("SubscriptionPackageCode") or "").strip()
+    if not subscription_code or subscription_code not in base_codes:
+        return None
+    base = next((item for item in packages if isinstance(item, dict)
+                 and str(item.get("PackageCode") or "").strip() == subscription_code), None)
+    if not isinstance(base, dict):
+        return None
+    total = _wb_first_num(base, "CycleTotalCapacity", "CycleCapacitySize",
+                          "CycleCapacitySizePrecise")
+    left = _wb_first_num(base, "CycleRemainCapacity", "CycleCapacityRemain",
+                         "CycleCapacityRemainPrecise")
+    if total is None or total <= 0 or left is None:
+        return None
+    used = _wb_first_num(base, "CycleUsedCapacity")
+    if used is None:
+        used = max(0.0, total - left)
+    reset_dt = _wb_time_dt(base.get("CycleResetTime"))
+    if reset_dt is not None:
+        refresh_at = int(reset_dt.timestamp() * 1000)
+    else:
+        end_dt = _wb_time_dt(base.get("CycleEndTime"))
+        refresh_at = int(end_dt.timestamp() * 1000) + 1000 if end_dt is not None else None
+    return {
+        "key": "planBase",
+        "kind": "planBase",
+        "label": WB_CREDIT_GROUP_LABELS["planBase"],
+        "total": round(total, 2),
+        "remaining": round(max(0.0, left), 2),
+        "left": round(max(0.0, left), 2),
+        "used": round(max(0.0, used), 2),
+        "used_percent": round(max(0.0, used) / total * 100, 2) if total > 0 else 0,
+        "expiresAtMs": refresh_at,
+        "usesExpiry": False,
+        "expiring": False,
+        "packages": [{
+            "packageCode": subscription_code,
+            "name": str(base.get("PackageName") or ""),
+            "total": round(total, 2),
+            "remaining": round(max(0.0, left), 2),
+            "expiresAtMs": None,
+        }],
+    }
+
+
 def _wb_plan_info(platform: str, recs: list, acc: dict | None = None,
                   summary: dict | None = None) -> tuple[str, str]:
     """返回 (套餐展示名, 样式)，WorkBuddy AI 对齐 getWorkbuddyAiPlan。"""
@@ -1162,11 +1247,31 @@ def _wb_resource_wrap(platform: str, acc: dict, recs: list,
         "totalCredits": round(total_all, 2) if total_all > 0 else None,
     }
     summary = _wb_resource_summary(raw_body)
+    summary_remaining = _wb_summary_credits(summary, "CycleRemainCapacity")
+    if summary_remaining is not None:
+        data["remainingCredits"] = round(summary_remaining, 2)
+    summary_total = _wb_summary_credits(summary, "CycleTotalCapacity")
+    if data.get("totalCredits") is None and summary_total is not None:
+        data["totalCredits"] = round(summary_total, 2)
     plan_label, plan_style = _wb_plan_info(platform, recs, acc=acc, summary=summary)
     data["plan"] = plan_label
     if plan_style:
         data["plan_style"] = plan_style
     credit_meta = _wb_credit_groups_payload(platform, credit_items, now_ms)
+    if (platform == "workbuddy_ai"
+            and not any(group.get("kind") == "planBase" for group in credit_meta["groups"])):
+        base_group = _wb_summary_plan_base_group(platform, summary, now_ms)
+        if base_group is not None:
+            credit_meta["groups"].insert(0, base_group)
+            # 明细缺少基础套餐时，总额度需与剩余额度同口径补上摘要里的基础包，
+            # 否则会出现「剩余额度 > 总额度」。
+            if summary_total is not None:
+                data["totalCredits"] = round(summary_total, 2)
+            else:
+                base_total = float(base_group.get("total") or 0)
+                if base_total > 0:
+                    data["totalCredits"] = round(
+                        float(data.get("totalCredits") or 0) + base_total, 2)
     data["credit_groups"] = credit_meta["groups"]
     data["expiring_soon"] = credit_meta["expiring_soon"]
     data["expiring_packages"] = credit_meta["expiring_packages"]

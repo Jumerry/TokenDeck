@@ -384,8 +384,12 @@ class Handler(BaseHTTPRequestHandler):
             plat = (qs.get("platform") or [""])[0]
             conn = store.connect()
             try:
-                cfg = (wb.minimax_quota_alert_config(conn) if plat == mm.PLATFORM
-                       else wb.quota_alert_config(conn))
+                if plat == mm.PLATFORM:
+                    cfg = wb.minimax_quota_alert_config(conn)
+                elif plat in wb.SUPPORTED:
+                    cfg = wb.quota_alert_config(conn, plat)
+                else:
+                    cfg = wb.quota_alert_config(conn)
                 self._json({"ok": True, "config": cfg})
             finally:
                 conn.close()
@@ -396,6 +400,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self._json({"ok": True, "alerts": wb.quota_alerts(conn),
                             "config": wb.quota_alert_config(conn),
+                            "platforms": {plat: wb.quota_alert_config(conn, plat)
+                                          for plat in wb.SUPPORTED},
                             "minimax": {"config": wb.minimax_quota_alert_config(conn)}})
             finally:
                 conn.close()
@@ -1774,10 +1780,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/quota-alert/config":
+            plat = str(payload.get("platform") or "")
             conn = store.connect()
             try:
-                if str(payload.get("platform") or "") == mm.PLATFORM:
+                if plat == mm.PLATFORM:
                     cfg, err = wb.set_minimax_quota_alert_config(conn, payload)
+                elif plat in wb.SUPPORTED:
+                    cfg, err = wb.set_quota_alert_config(conn, payload, platform=plat)
                 else:
                     cfg, err = wb.set_quota_alert_config(conn, payload)
             finally:

@@ -112,6 +112,48 @@ class MiniMaxSwitchTests(_support.IsolatedCase):
         self.assertEqual(key, _record_key(self.auth_home, "prod", "cn"))
         self.assertTrue(key.startswith("com.minimax.mcode.oauth.prod.cn\0"))
 
+    def test_same_record_and_is_current_check_expiry_generation_and_token_type(self) -> None:
+        expect = {
+            "clientId": "mcode-public", "scopes": ["agent.default"],
+            "audience": "agent-backend", "tokenType": "Bearer",
+            "accessToken": "acc-1", "refreshToken": "ref-1",
+            "expiresAtMs": self.future * 1000, "generation": 4,
+        }
+        rec = dict(expect)
+        self.assertTrue(mm_switch._same_record(rec, expect))
+        for key, value in (("tokenType", "Basic"),
+                           ("expiresAtMs", self.future * 1000 + 1),
+                           ("generation", 3)):
+            mutated = dict(rec)
+            mutated[key] = value
+            self.assertFalse(mm_switch._same_record(mutated, expect), key)
+
+        key = _record_key(self.auth_home, "prod", "cn")
+        account = self._save_account(access_token="acc-1", refresh_token="ref-1",
+                                     expires_at=self.future)
+        _support.write_json(self.auth_file, {"records": {key: {
+            "clientId": "mcode-public", "scopes": ["agent.default"],
+            "audience": "agent-backend", "tokenType": "Bearer",
+            "accessToken": "acc-1", "refreshToken": "ref-1",
+            "expiresAtMs": self.future * 1000, "generation": 4,
+        }}})
+        _support.write_json(self.state_file, {
+            "status": "authenticated", "generation": 4,
+            "clientId": "mcode-public", "scopes": ["agent.default"],
+            "audience": "agent-backend", "storeKind": "file",
+            "buildEnv": "prod", "region": "cn",
+            "expiresAtMs": self.future * 1000,
+        })
+        self.assertTrue(mm_switch._is_current(self.auth_file, self.state_file, account, key))
+        expired = {
+            "clientId": "mcode-public", "scopes": ["agent.default"],
+            "audience": "agent-backend", "tokenType": "Bearer",
+            "accessToken": "acc-1", "refreshToken": "ref-1",
+            "expiresAtMs": (self.now - 60) * 1000, "generation": 4,
+        }
+        _support.write_json(self.auth_file, {"records": {key: expired}})
+        self.assertFalse(mm_switch._is_current(self.auth_file, self.state_file, account, key))
+
     def test_switch_writes_single_record_and_matching_auth_state(self) -> None:
         self._write_initial(generation=3)
         self._save_account()

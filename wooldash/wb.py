@@ -2147,6 +2147,7 @@ def _raw_post(acc: dict, platform: str, path: str, timeout: int = 20, body=None,
     headers = {
         "Authorization": f"Bearer {acc.get('access_token') or ''}",
         "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en" if platform == "workbuddy_ai" else "zh",
         "Content-Type": "application/json",
         "X-Domain": host,
         "Origin": f"https://{host}",
@@ -2997,32 +2998,51 @@ def fetch_recent_credit_usage(acc: dict, platform: str) -> list[dict] | None:
 # ---------------- 配额预警（对齐 Cockpit run_quota_alert_if_needed） ----------------
 
 QUOTA_ALERT_CONFIG_KEY = "quota_alert_config"
+QUOTA_ALERT_CONFIGS_KEY = "quota_alert_configs"
 QUOTA_ALERT_STATE_KEY = "quota_alerts"
 QUOTA_ALERT_COOLDOWN = 600
 MINIMAX_QUOTA_ALERT_CONFIG_KEY = "minimax_quota_alert_config"
 
 
-def quota_alert_config(conn) -> dict:
-    from . import store
-    raw = store.meta_get(conn, QUOTA_ALERT_CONFIG_KEY)
+def _parse_quota_alert_config(saved) -> dict:
     cfg = {"enabled": False, "threshold": 20}
-    if raw:
+    if isinstance(saved, str):
         try:
-            saved = json.loads(raw)
-            if isinstance(saved, dict):
-                if "enabled" in saved:
-                    cfg["enabled"] = _as_bool(saved.get("enabled"), False)
-                if "threshold" in saved:
-                    cfg["threshold"] = int(saved.get("threshold") or 0)
+            saved = json.loads(saved)
         except (TypeError, ValueError):
-            pass
+            saved = {}
+    if isinstance(saved, dict):
+        if "enabled" in saved:
+            cfg["enabled"] = _as_bool(saved.get("enabled"), False)
+        if "threshold" in saved:
+            try:
+                cfg["threshold"] = int(saved.get("threshold") or 0)
+            except (TypeError, ValueError):
+                pass
     cfg["threshold"] = max(0, min(100, int(cfg.get("threshold") or 0)))
     return cfg
 
 
-def set_quota_alert_config(conn, patch: dict) -> tuple[dict | None, str | None]:
+def _quota_alert_config_map(conn) -> dict:
     from . import store
-    cfg = quota_alert_config(conn)
+    raw = store.meta_get(conn, QUOTA_ALERT_CONFIGS_KEY)
+    try:
+        saved = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        saved = {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def quota_alert_config(conn, platform: str | None = None) -> dict:
+    from . import store
+    if platform in SUPPORTED:
+        saved = _quota_alert_config_map(conn).get(platform)
+        if saved is not None:
+            return _parse_quota_alert_config(saved)
+    return _parse_quota_alert_config(store.meta_get(conn, QUOTA_ALERT_CONFIG_KEY))
+
+
+def _apply_quota_alert_patch(cfg: dict, patch: dict) -> tuple[dict, str | None]:
     patch = patch if isinstance(patch, dict) else {}
     if "enabled" in patch and patch["enabled"] is not None:
         cfg["enabled"] = _as_bool(patch["enabled"], cfg["enabled"])
@@ -3031,7 +3051,21 @@ def set_quota_alert_config(conn, patch: dict) -> tuple[dict | None, str | None]:
             cfg["threshold"] = max(0, min(100, int(patch["threshold"])))
         except (TypeError, ValueError):
             return None, "threshold 需为 0–100 的整数"
-    store.meta_set(conn, QUOTA_ALERT_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
+    return cfg, None
+
+
+def set_quota_alert_config(conn, patch: dict, platform: str | None = None) -> tuple[dict | None, str | None]:
+    from . import store
+    cfg = quota_alert_config(conn, platform) if platform in SUPPORTED else quota_alert_config(conn)
+    cfg, err = _apply_quota_alert_patch(cfg, patch)
+    if err:
+        return None, err
+    if platform in SUPPORTED:
+        configs = _quota_alert_config_map(conn)
+        configs[platform] = cfg
+        store.meta_set(conn, QUOTA_ALERT_CONFIGS_KEY, json.dumps(configs, ensure_ascii=False))
+    else:
+        store.meta_set(conn, QUOTA_ALERT_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
     return cfg, None
 
 
@@ -3153,18 +3187,34 @@ def _minimax_quota_percent(quota: dict) -> float | None:
     return remaining / total * 100.0
 
 
-def run_quota_alert_if_needed(conn) -> list[dict]:
-    """额度低于阈值（或 dosage notify 报警）时记录提醒，10 分钟内同一账号不重复。
+def _wb_quota_percent(quota: dict) -> float | None:
+    if not isinstance(quota, dict):
+        return None
+    if quota.get("error") or str(quota.get("status") or "").lower() in ("error", "invalid"):
+        return None
+    try:
+        remaining = float(quota.get("remaining"))
+        total = float(quota.get("total"))
+    except (TypeError, ValueError):
+        return None
+    if total <= 0 or remaining < 0:
+        return None
+    return remaining * 100 / total
 
-    MiniMax Code 使用独立配置与口径（对齐 Cockpit）：取所有积分明细里
-    ``remaining_amount / granted_amount`` 的最低百分比，``<=`` 阈值即触发。
+
+def run_quota_alert_if_needed(conn) -> list[dict]:
+    """按平台独立配置检查额度预警，同一账号 10 分钟内不重复。
+
+    WorkBuddy AI 对齐 Cockpit：只对当前账号触发，并附带额度充足的推荐账号。
+    其余 WorkBuddy 平台保留 TokenDeck 的剩余比例提醒增强，同时兼容 dosage_notify。
+    MiniMax Code 使用独立的最低积分包比例口径。
     """
     from . import store
-    wb_cfg = quota_alert_config(conn)
+    configs = {platform: quota_alert_config(conn, platform) for platform in SUPPORTED}
     mm_cfg = minimax_quota_alert_config(conn)
-    wb_on = bool(wb_cfg.get("enabled")) and int(wb_cfg.get("threshold") or 0) > 0
     mm_on = bool(mm_cfg.get("enabled")) and int(mm_cfg.get("threshold") or 0) > 0
-    if not wb_on and not mm_on:
+    if not any(bool(cfg.get("enabled")) and int(cfg.get("threshold") or 0) > 0
+               for cfg in configs.values()) and not mm_on:
         return []
     now = int(time.time())
     try:
@@ -3182,19 +3232,43 @@ def run_quota_alert_if_needed(conn) -> list[dict]:
     dosage_map = dosage_map if isinstance(dosage_map, dict) else {}
     alerts = []
     rows = store.load_accounts(conn)
+    ai_cfg = configs.get("workbuddy_ai") or {}
+    ai_on = bool(ai_cfg.get("enabled")) and int(ai_cfg.get("threshold") or 0) > 0
+    ai_current_ids: set[str] = set()
+    ai_meta: dict[str, dict] = {}
+    if ai_on:
+        try:
+            from . import report
+            identities = identity_map(force=True)
+            current = report.current_account_identities(force=True).get("workbuddy_ai") or set()
+            for (plat, account_id), identity in identities.items():
+                if plat == "workbuddy_ai" and identity in current:
+                    ai_current_ids.add(account_id)
+        except Exception:
+            ai_current_ids = set()
+        try:
+            ai_meta = {str(item.get("id") or ""): item
+                       for item in read_accounts("workbuddy_ai", force=False)
+                       if item.get("id")}
+        except Exception:
+            ai_meta = {}
     for platform, items in rows.items():
         if platform == "minimaxcode":
             if not mm_on:
                 continue
             threshold = int(mm_cfg["threshold"])
         elif platform in SUPPORTED:
-            if not wb_on:
+            cfg = configs.get(platform) or {}
+            if not cfg.get("enabled") or int(cfg.get("threshold") or 0) <= 0:
                 continue
-            threshold = int(wb_cfg["threshold"])
+            threshold = int(cfg.get("threshold") or 0)
         else:
             continue
         for row in items:
-            key = f"{platform}::{row.get('account_id')}"
+            account_id = str(row.get("account_id") or row.get("id") or "")
+            if platform == "workbuddy_ai" and account_id not in ai_current_ids:
+                continue
+            key = f"{platform}::{account_id}"
             if key in sent:
                 continue
             quota = row.get("quota") if isinstance(row.get("quota"), dict) else {}
@@ -3203,26 +3277,23 @@ def run_quota_alert_if_needed(conn) -> list[dict]:
                 exact = _minimax_quota_percent(quota)
                 percent = int(round(exact)) if exact is not None else None
             else:
-                try:
-                    remaining = float(quota.get("remaining"))
-                    total = float(quota.get("total"))
-                except (TypeError, ValueError):
-                    remaining = total = -1
-                if total > 0 and remaining >= 0:
-                    exact = remaining * 100 / total
-                    percent = int(exact)
-                else:
-                    percent = None
+                exact = _wb_quota_percent(quota)
+                percent = int(exact) if exact is not None else None
             dosage = dosage_map.get(key) if isinstance(dosage_map.get(key), dict) else {}
             code = str(dosage.get("code") or "")
             if platform == "minimaxcode":
                 low = exact is not None and exact <= threshold
+                notified = False
+            elif platform == "workbuddy_ai":
+                low = exact is not None and exact < threshold
+                notified = False
             else:
                 low = percent is not None and percent < threshold
-            notified = bool(code) and code.upper() != "USAGE_NORMAL"
+                notified = bool(code) and code.upper() != "USAGE_NORMAL"
             if not low and not notified:
                 continue
-            message = str(dosage.get("zh") or dosage.get("en") or "").strip()
+            message = ("" if platform == "workbuddy_ai"
+                       else str(dosage.get("zh") or dosage.get("en") or "").strip())
             if not message:
                 if platform == "minimaxcode" and exact is not None:
                     message = f"MiniMax Code 配额即将耗尽（剩余 {exact:.1f}%）"
@@ -3230,16 +3301,34 @@ def run_quota_alert_if_needed(conn) -> list[dict]:
                     message = f"剩余额度 {percent}% 低于阈值 {threshold}%"
                 else:
                     message = "配额即将耗尽"
-            alerts.append({
+            alert = {
                 "platform": platform,
-                "account_id": row.get("account_id"),
-                "name": row.get("name") or row.get("account_id"),
+                "account_id": account_id,
+                "name": row.get("name") or account_id,
                 "percent": percent,
                 "threshold": threshold,
                 "code": code,
                 "message": message,
                 "ts": now,
-            })
+            }
+            if platform == "workbuddy_ai":
+                best = None
+                for other in items:
+                    other_id = str(other.get("account_id") or other.get("id") or "")
+                    if not other_id or other_id == account_id:
+                        continue
+                    other_pct = _wb_quota_percent(other.get("quota"))
+                    if other_pct is None or other_pct < threshold:
+                        continue
+                    if best is None or other_pct > best[0]:
+                        best = (other_pct, other_id)
+                meta = ai_meta.get(account_id) or {}
+                alert["email"] = str(meta.get("email") or "")
+                if best is not None:
+                    recommended_meta = ai_meta.get(best[1]) or {}
+                    alert["recommended_account_id"] = best[1]
+                    alert["recommended_email"] = str(recommended_meta.get("email") or "")
+            alerts.append(alert)
             sent[key] = now
     if alerts:
         store.meta_set(conn, "quota_alert_sent", json.dumps(sent, ensure_ascii=False))

@@ -977,11 +977,20 @@ def _same_record(rec: dict, expect: dict) -> bool:
     """复核写入结果：账号凭据一致且客户端要求的字段齐全。"""
     if not isinstance(rec, dict):
         return False
-    for key in ("clientId", "scopes", "audience"):
+    for key in ("clientId", "scopes", "audience", "tokenType"):
         if rec.get(key) != expect.get(key):
             return False
-    return (rec.get("accessToken") == expect.get("accessToken")
-            and rec.get("refreshToken") == expect.get("refreshToken"))
+    if (rec.get("accessToken") != expect.get("accessToken")
+            or rec.get("refreshToken") != expect.get("refreshToken")):
+        return False
+    try:
+        if int(rec.get("expiresAtMs") or 0) != int(expect.get("expiresAtMs") or 0):
+            return False
+        if int(rec.get("generation") or 0) != int(expect.get("generation") or 0):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _is_current(auth_file: str, state_file: str, account: dict, record_key: str) -> bool:
@@ -1008,6 +1017,15 @@ def _is_current(auth_file: str, state_file: str, account: dict, record_key: str)
     if rec.get("accessToken") != _text(account.get("access_token")):
         return False
     if rec.get("refreshToken") != _text(account.get("refresh_token")):
+        return False
+    try:
+        rec_exp = int(rec.get("expiresAtMs") or 0)
+        acc_exp = int(float(account.get("expires_at") or 0)) * 1000
+    except (TypeError, ValueError):
+        return False
+    if rec_exp and rec_exp <= int(time.time()) * 1000:
+        return False
+    if acc_exp and rec_exp != acc_exp:
         return False
     try:
         generation = int(rec.get("generation") or 0)
