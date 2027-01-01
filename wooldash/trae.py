@@ -2655,12 +2655,15 @@ def _pay_call(acc: dict, kind: str, *, body_v1: dict, body_v2: dict) -> dict:
 
     def _try(url: str, body: dict) -> dict:
         nonlocal refresh_allowed
+        tokens_before = (acc.get("access_token"), acc.get("refresh_token"))
         try:
             res = _v2_pay(acc, url, body, retry=refresh_allowed)
         except Exception as exc:
             res = {"__error__": "network", "__status__": 0,
                    "__message__": f"额度接口请求失败：{str(exc)[:120]}"}
-        if isinstance(res, dict) and res.get("__error__") == "auth":
+        tokens_after = (acc.get("access_token"), acc.get("refresh_token"))
+        if tokens_after != tokens_before or (
+                isinstance(res, dict) and res.get("__error__") == "auth"):
             refresh_allowed = False
         return res
 

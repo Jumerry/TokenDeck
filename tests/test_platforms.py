@@ -264,6 +264,29 @@ class TraeTests(_support.IsolatedCase):
         self.assertEqual(denied.get("__error__"), "auth")
         self.assertEqual(renew.call_count, 1)
 
+        refreshed_acc = dict(acc)
+        responses = []
+
+        def rotate_then_fail(account, force=False):
+            account["access_token"] = "new-access"
+            account["refresh_token"] = "new-refresh"
+            return True
+
+        def fake_http_after_refresh(url, body, headers=None, timeout=20, proxy=""):
+            responses.append(url)
+            if len(responses) == 1:
+                return 401, {"code": 1001}
+            if len(responses) == 2:
+                return 404, {"message": "not found"}
+            return 401, {"code": 1001}
+
+        with mock.patch.object(trae, "_http_json", side_effect=fake_http_after_refresh), \
+                mock.patch.object(trae, "_refresh_token", side_effect=rotate_then_fail) as renew:
+            rotated = trae._pay_call(
+                refreshed_acc, "usage", body_v1={}, body_v2={})
+        self.assertEqual(rotated.get("__error__"), "auth")
+        self.assertEqual(renew.call_count, 1)
+
     def test_platform_variants_device_ids_and_auth_url(self) -> None:
         cn_dev = trae._generate_device_id(True)
         self.assertEqual(len(cn_dev), 15)
