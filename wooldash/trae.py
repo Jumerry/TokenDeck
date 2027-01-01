@@ -554,7 +554,7 @@ def _machine_from_storage(platform_id: str) -> str:
     if not root:
         return ""
     value = _find_storage_field(root, (
-        "machineId", "machine_id", "x_machine_id", "X-Machine-Id"))
+        "telemetry.machineId", "machineId", "machine_id", "x_machine_id", "X-Machine-Id"))
     return _valid_machine_id_for(platform_id, value)
 
 
@@ -755,8 +755,9 @@ def _guidance_host(trace: str, platform_id: str = PLATFORM) -> str:
             ["data", "LoginHost"], ["LoginHost"], ["loginHost"], ["loginUrl"],
         ])
         if host:
-            host = str(host)
-            return host if host.startswith("http") else "https://" + host.lstrip("/")
+            origin = _origin_from_host(str(host))
+            if origin:
+                return origin
     return f"https://{info['auth_domain']}"
 
 
@@ -1223,11 +1224,19 @@ def _auth_code_from_params(params: dict) -> str:
 
 
 def _callback_origin_error(session: dict, params: dict) -> str:
-    # 对齐 Cockpit：trace 不一致只忽略，不阻断；仅拒绝非 TRAE 官方域名的回调。
+    trace_param = str(params.get("loginTraceID") or params.get("loginTraceId")
+                      or params.get("login_trace_id") or params.get("trace") or "").strip()
+    if trace_param and session.get("trace") and trace_param != str(session.get("trace")):
+        return "登录回调 trace 与本次登录不匹配"
     host_param = str(params.get("loginHost") or params.get("login_host")
                      or params.get("LoginHost") or params.get("host") or "").strip()
-    if host_param and not _origin_from_host(host_param):
-        return "登录回调域名不在 TRAE 官方域名范围内"
+    if host_param:
+        origin = _origin_from_host(host_param)
+        if not origin:
+            return "登录回调域名不在 TRAE 官方域名范围内"
+        session_host = _origin_from_host(str(session.get("login_host") or ""))
+        if session_host and origin != session_host:
+            return "登录回调域名与本次登录不匹配"
     return ""
 
 
@@ -1637,6 +1646,35 @@ def _icube_encrypt_text(payload: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
+def _storage_object_value(value):
+    """把 storage.json 中可能以 JSON 字符串保存的对象快照还原为 dict。"""
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, (str, bytes, bytearray)) or not value:
+        return None
+    text = (bytes(value).decode("utf-8", errors="replace")
+            if isinstance(value, (bytes, bytearray)) else str(value)).strip()
+    if not text:
+        return None
+    candidates = [text]
+    plain = _icube_decrypt_text(text)
+    if plain:
+        candidates.append(plain.decode("utf-8", errors="replace"))
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(obj, str):
+            try:
+                obj = json.loads(obj)
+            except Exception:
+                continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
 def _parse_iso_ts(value) -> int:
     if value is None or value == "":
         return 0
@@ -1663,18 +1701,23 @@ def _account_from_icube(obj: dict, path: str) -> dict | None:
     refresh = str(obj.get("refreshToken") or obj.get("refresh_token") or "")
     if not access and not refresh:
         return None
-    uid = str(obj.get("userId") or obj.get("user_id") or "")
+    acct = obj.get("account") if isinstance(obj.get("account"), dict) else {}
+    uid = str(obj.get("userId") or obj.get("user_id") or obj.get("uid")
+              or acct.get("uid") or acct.get("id") or "")
     if not uid and access:
         try:
             parts = access.split(".")
             if len(parts) >= 2:
                 payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
-                uid = str((payload.get("data") or {}).get("id") or "") if isinstance(payload, dict) else ""
+                if isinstance(payload, dict):
+                    data_claims = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+                    uid = str(data_claims.get("id") or data_claims.get("uid")
+                              or payload.get("userId") or payload.get("sub")
+                              or payload.get("uid") or "")
         except Exception:
             uid = ""
     if not uid:
         return None
-    acct = obj.get("account") if isinstance(obj.get("account"), dict) else {}
     email = str(acct.get("email") or obj.get("email") or "")
     if email.lower() in ("unknown", "none", "null"):
         email = ""
@@ -1756,12 +1799,16 @@ def read_local_accounts(force: bool = False, platform_id: str = PLATFORM) -> lis
                     acc = _account_from_icube(obj, path)
                     if acc and isinstance(data, dict):
                         extra = dict(acc.get("extra") or {})
-                        server_raw = data.get("iCubeServerData://icube.cloudide")
-                        if server_raw not in (None, ""):
-                            extra["trae_server_raw"] = server_raw
-                        entitlement_raw = data.get("iCubeEntitlementInfo://icube.cloudide")
-                        if entitlement_raw not in (None, ""):
-                            extra["trae_entitlement_raw"] = entitlement_raw
+                        server_value = data.get("iCubeServerData://icube.cloudide")
+                        if server_value not in (None, ""):
+                            server_raw = _storage_object_value(server_value)
+                            extra["trae_server_raw"] = (
+                                server_raw if server_raw is not None else server_value)
+                        entitlement_value = data.get("iCubeEntitlementInfo://icube.cloudide")
+                        if entitlement_value not in (None, ""):
+                            entitlement_raw = _storage_object_value(entitlement_value)
+                            extra["trae_entitlement_raw"] = (
+                                entitlement_raw if entitlement_raw is not None else entitlement_value)
                         usertag_raw = data.get("iCubeAuthInfo://usertag")
                         if usertag_raw not in (None, ""):
                             extra["trae_usertag_raw"] = usertag_raw
@@ -1886,9 +1933,10 @@ def add_with_token(conn, platform_id: str, access_token: str) -> dict:
         uid = "token-" + hashlib.sha1(token.encode("utf-8")).hexdigest()[:16]
     exp = _jwt_exp(token)
     origin = _routing_origins({"platform": plat})[0]
+    profile_origin = _platform_auth_origins(plat)[0]
     profile: dict = {}
     try:
-        profile = _get_user_info(token, origin, plat)
+        profile = _get_user_info(token, profile_origin, plat)
     except Exception:
         profile = {}
     email = str(_pick(profile, [["Result", "NonPlainTextEmail"], ["Result", "Email"],
@@ -2602,21 +2650,35 @@ def _pay_call(acc: dict, kind: str, *, body_v1: dict, body_v2: dict) -> dict:
         url_v1, url_v2 = _pay_urls(acc, kind)
         bases = [url_v1.split("/trae/api/")[0]]
     last: dict = {"__error__": "http", "__status__": 0, "__message__": "额度接口请求失败"}
+    auth_result: dict | None = None
+    refresh_allowed = True
+
+    def _try(url: str, body: dict) -> dict:
+        nonlocal refresh_allowed
+        try:
+            res = _v2_pay(acc, url, body, retry=refresh_allowed)
+        except Exception as exc:
+            res = {"__error__": "network", "__status__": 0,
+                   "__message__": f"额度接口请求失败：{str(exc)[:120]}"}
+        if isinstance(res, dict) and res.get("__error__") == "auth":
+            refresh_allowed = False
+        return res
+
     for base in bases:
-        res = _v2_pay(acc, f"{base}/trae/api/v1/pay/{name}", body_v1)
+        res = _try(f"{base}/trae/api/v1/pay/{name}", body_v1)
         if not (isinstance(res, dict) and res.get("__error__")):
             return res
         if res.get("__error__") == "auth":
-            return res
+            auth_result = auth_result or res
         last = res
     for base in bases:
-        res = _v2_pay(acc, f"{base}/trae/api/v2/pay/{name}", body_v2)
+        res = _try(f"{base}/trae/api/v2/pay/{name}", body_v2)
         if not (isinstance(res, dict) and res.get("__error__")):
             return res
         if res.get("__error__") == "auth":
-            return res
+            auth_result = auth_result or res
         last = res
-    return last
+    return auth_result or last
 
 
 def _v2_pay(acc: dict, url: str, body: dict, retry: bool = True) -> dict:
@@ -2630,25 +2692,31 @@ def _v2_pay(acc: dict, url: str, body: dict, retry: bool = True) -> dict:
             return {"__error__": "auth", "__message__": "登录已失效，请重新登录"}
         retry = False
     proxy = _account_proxy(acc)
-    if proxy:
-        status, data = _http_json(url, body, _checkin_headers(acc), timeout=25, proxy=proxy)
-    else:
-        status, data = _http_json(url, body, _checkin_headers(acc), timeout=25)
+    try:
+        if proxy:
+            status, data = _http_json(url, body, _checkin_headers(acc), timeout=25, proxy=proxy)
+        else:
+            status, data = _http_json(url, body, _checkin_headers(acc), timeout=25)
+    except Exception as exc:
+        return {"__error__": "network", "__status__": 0,
+                "__message__": f"额度接口请求失败：{str(exc)[:120]}"}
     if not isinstance(data, dict):
         data = {}
     if status < 300 and set(data.keys()) == {"_raw"}:
         return {"__error__": "http", "__status__": status,
                 "__message__": "响应不是有效 JSON"}
     auth_code = _is_auth_code(data.get("code"))
-    if status in (401, 403) or auth_code:
+    auth_status = status == 401 or (status == 403 and auth_code)
+    if auth_status or auth_code:
         if retry and _refresh_token(acc):
             return _v2_pay(acc, url, body, retry=False)
-    if status in (401, 403) or auth_code:
+    if auth_status or auth_code:
         return {"__error__": "auth", "__status__": status,
                 "__message__": str(data.get("message") or "登录已失效，请重新登录")[:200]}
     if status >= 300:
         return {"__error__": "http", "__status__": status,
-                "__message__": str(data.get("message") or f"HTTP {status}")[:200]}
+                "__message__": str(data.get("message") or data.get("_raw")
+                                    or f"HTTP {status}")[:200]}
     return data
 
 
@@ -3366,25 +3434,38 @@ def refresh_account_token(conn, acc_id: str) -> dict:
     if runtime_rec is not None:
         adopted = _apply_runtime_record(acc, acc, runtime_rec)
     refreshed = False
-    if not adopted and runtime_rec is None:
-        cockpit_managed = _is_cockpit_account(acc) and _cockpit_record(acc) is not None
-        try:
-            refreshed = bool(_refresh_token(acc, force=True))
-        except Exception:
-            refreshed = False
-        if not refreshed and not cockpit_managed:
-            return {"ok": False, "platform": plat, "account_id": acc_id,
-                    "error": "刷新登录凭据失败：请确认 refresh token 有效"}
+    if not adopted:
+        account_access = str(acc.get("access_token") or "")
+        account_exp = _jwt_exp(account_access) or int(acc.get("expires_at") or 0)
+        access_usable = bool(account_access and account_exp and account_exp > time.time() + 30)
+        if runtime_rec is None or not access_usable:
+            cockpit_managed = _is_cockpit_account(acc) and _cockpit_record(acc) is not None
+            try:
+                refreshed = bool(_refresh_token(acc, force=runtime_rec is None))
+            except Exception:
+                refreshed = False
+            if not refreshed and not cockpit_managed:
+                return {"ok": False, "platform": plat, "account_id": acc_id,
+                        "error": "刷新登录凭据失败：请确认 refresh token 有效"}
     with _account_metadata_lock(str(acc_id)):
+        login_acc = accounts.get_account(conn, acc_id) or acc
+        tokens_before = (login_acc.get("access_token"), login_acc.get("refresh_token"))
         login_patch: dict = {}
         try:
-            login_patch = _post_refresh_profile(acc)
+            login_patch = _post_refresh_profile(login_acc)
         except Exception:
             pass
         try:
-            detail = refresh_account_credits(conn, acc_id, acc)
+            detail = refresh_account_credits(conn, acc_id, login_acc)
         except Exception as exc:
             return {"ok": False, "platform": plat, "account_id": acc_id, "error": str(exc)[:200]}
+        latest = accounts.get_account(conn, acc_id) or acc
+        if (latest.get("access_token"), latest.get("refresh_token")) != tokens_before:
+            refreshed = True
+            try:
+                login_patch = _post_refresh_profile(latest)
+            except Exception:
+                login_patch = {}
         if login_patch.get("_login_valid") is False:
             reason = str(login_patch.get("status_reason") or "登录状态校验失败，请重新登录")[:300]
             accounts.update_account(conn, acc_id, status="invalid", status_reason=reason,
@@ -3428,7 +3509,6 @@ def refresh_account_credits(conn, acc_id: str, acc: dict | None = None,
         if is_checkin_platform(full) and not _valid_checkin_did(extra.get("checkin_device_id")):
             extra["checkin_device_id"] = _checkin_device_id(full)
             extra_changed = True
-        tokens_before = (full.get("access_token"), full.get("refresh_token"))
         try:
             detail = fetch_credits(full)
         except TraeAuthError as exc:
@@ -3450,8 +3530,10 @@ def refresh_account_credits(conn, acc_id: str, acc: dict | None = None,
                 accounts.update_account(conn, acc_id, extra=json.dumps(extra, ensure_ascii=False))
             raise
         latest = accounts.get_account(conn, acc_id) or full
+        full_tokens = (full.get("access_token"), full.get("refresh_token"))
+        latest_tokens = (latest.get("access_token"), latest.get("refresh_token"))
         latest_extra = dict(_account_extra(latest))
-        if (latest.get("access_token"), latest.get("refresh_token")) != tokens_before:
+        if latest_tokens != full_tokens:
             raise RuntimeError("刷新期间登录凭据已更新，已放弃旧额度结果")
         latest_extra.update({key: value for key, value in extra.items()
                              if key == "checkin_device_id"})

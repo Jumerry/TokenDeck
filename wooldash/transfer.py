@@ -161,9 +161,13 @@ def _parse_trae_storage_root(item: dict, platform: str = "trae_cn") -> dict | No
                     except Exception:
                         pass
         elif key.startswith("iCubeServerData://"):
-            server_raw = val
+            server_raw = trae._storage_object_value(val)
+            if server_raw is None:
+                server_raw = val
         elif key.startswith("iCubeEntitlementInfo://"):
-            ent_raw = val
+            ent_raw = trae._storage_object_value(val)
+            if ent_raw is None:
+                ent_raw = val
         elif key == "iCubeAuthInfo://usertag":
             usertag_raw = val
     if not isinstance(auth_obj, dict):

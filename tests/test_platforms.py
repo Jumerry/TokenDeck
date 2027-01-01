@@ -86,6 +86,10 @@ class TraeTests(_support.IsolatedCase):
         _support.write_json(state, {
             "iCubeAuthInfo://icube.cloudide": TRAE_AUTH_ENC,
             "iCubeAuthInfo://usertag": TRAE_USERTAG_ENC,
+            "iCubeServerData://icube.cloudide": json.dumps({
+                "identityStr": "Pro", "fast_request_per": 5}),
+            "iCubeEntitlementInfo://icube.cloudide": json.dumps({
+                "solo_agent_parallel_limit": 3}),
         })
         with mock.patch.dict(os.environ, {"TRAE_STATE_JSON": state}):
             trae._LOCAL_CACHE.clear()
@@ -94,6 +98,11 @@ class TraeTests(_support.IsolatedCase):
             self.assertEqual(accs[0]["uid"], "1160001")
             self.assertEqual(accs[0]["name"], "Trae CN User")
             self.assertEqual(accs[0]["email"], "trae@example.com")
+            self.assertIsInstance(accs[0]["extra"].get("trae_server_raw"), dict)
+            self.assertEqual(accs[0]["extra"]["trae_server_raw"].get("fast_request_per"), 5)
+            self.assertIsInstance(accs[0]["extra"].get("trae_entitlement_raw"), dict)
+            self.assertEqual(
+                accs[0]["extra"]["trae_entitlement_raw"].get("solo_agent_parallel_limit"), 3)
             # 登录缓存优先，即使 usertag 中还有多个 UID 也只返回当前一个
             self.assertEqual(trae.current_local_uids(), {"1160001"})
 
@@ -110,6 +119,46 @@ class TraeTests(_support.IsolatedCase):
         with mock.patch.dict(os.environ, {"TRAE_STATE_JSON": bad}):
             trae._LOCAL_CACHE.clear()
             self.assertEqual(trae.current_local_uids(), set())
+
+    def test_machine_id_reads_telemetry_storage_field(self) -> None:
+        state = os.path.join(self.root, "trae-telemetry.json")
+        machine_id = "a" * 64
+        _support.write_json(state, {"telemetry.machineId": machine_id})
+        with mock.patch.dict(os.environ, {"TRAE_STATE_JSON": state}):
+            self.assertEqual(trae._machine_from_storage("trae_cn"), machine_id)
+
+    def test_guidance_host_only_returns_official_origin(self) -> None:
+        with mock.patch.object(trae, "_http_json", return_value=(
+                200, {"Result": {"LoginHost": "https://evil.example.com/login"}})):
+            self.assertEqual(trae._guidance_host("trace", "trae_cn"), "https://www.trae.cn")
+        with mock.patch.object(trae, "_http_json", return_value=(
+                200, {"Result": {"LoginHost": "https://api.trae.cn/login"}})):
+            self.assertEqual(trae._guidance_host("trace", "trae_cn"), "https://api.trae.cn")
+
+    def test_icube_account_uid_fallbacks(self) -> None:
+        token = _support.fake_jwt({"sub": "jwt-sub", "exp": _future()})
+        from_claim = trae._account_from_icube({"token": token}, "storage.json")
+        self.assertEqual(from_claim["uid"], "jwt-sub")
+        from_account = trae._account_from_icube({
+            "token": token, "account": {"uid": "account-uid"}}, "storage.json")
+        self.assertEqual(from_account["uid"], "account-uid")
+
+    def test_add_with_token_uses_auth_origin_for_profile(self) -> None:
+        from wooldash import accounts, store
+        uid = "u-add-intl"
+        token = _support.fake_jwt({"data": {"id": uid}, "exp": _future()})
+        conn = store.connect()
+        try:
+            with mock.patch.object(trae, "_get_user_info", return_value={
+                    "Result": {"UserID": uid, "ScreenName": "Intl User"}}) as user_info, \
+                    mock.patch.object(trae, "refresh_account_credits", return_value={}):
+                res = trae.add_with_token(conn, "trae", token)
+            self.assertTrue(res.get("ok"), res)
+            self.assertEqual(user_info.call_args.args[1], "https://api.trae.ai")
+            saved = accounts.get_by_uid(conn, "trae", uid)
+            self.assertEqual(saved["name"], "Intl User")
+        finally:
+            conn.close()
 
     def test_plan_priority_and_earliest_expiry(self) -> None:
         usage = {"user_entitlement_pack_list": [
@@ -182,6 +231,38 @@ class TraeTests(_support.IsolatedCase):
         with mock.patch.object(trae, "_v2_pay", return_value={"__error__": "auth", "__message__": "登录失效"}):
             with self.assertRaises(trae.TraeAuthError):
                 trae.fetch_credits({"id": "a1", "platform": "trae_cn", "access_token": "tok"})
+
+    def test_pay_call_skips_network_failure_and_route_forbidden(self) -> None:
+        acc = {"id": "a-pay", "platform": "trae_cn", "access_token": "tok", "uid": "u-pay"}
+        calls = []
+
+        def fake_http(url, body, headers=None, timeout=20, proxy=""):
+            calls.append(url)
+            if url.startswith("https://api.trae.cn/"):
+                raise OSError("connection reset")
+            if url.startswith("https://api.trae.com.cn/"):
+                return 403, {"_raw": "路由已封禁"}
+            if url.startswith("https://www.trae.cn/"):
+                return 200, {"code": 0, "data": {"ok": True}}
+            return 404, {}
+
+        with mock.patch.object(trae, "_http_json", side_effect=fake_http):
+            res = trae._pay_call(acc, "usage", body_v1={}, body_v2={})
+        self.assertEqual(res.get("code"), 0)
+        self.assertTrue(calls[0].startswith("https://api.trae.cn/"))
+        self.assertTrue(any(url.startswith("https://api.trae.com.cn/") for url in calls))
+        self.assertTrue(any(url.startswith("https://www.trae.cn/") for url in calls))
+
+        with mock.patch.object(trae, "_http_json", return_value=(403, {"_raw": "路由已封禁"})):
+            blocked = trae._pay_call(acc, "usage", body_v1={}, body_v2={})
+        self.assertEqual(blocked.get("__error__"), "http")
+        self.assertIn("路由已封禁", blocked.get("__message__") or "")
+
+        with mock.patch.object(trae, "_http_json", return_value=(401, {"code": 1001})), \
+                mock.patch.object(trae, "_refresh_token", return_value=False) as renew:
+            denied = trae._pay_call(acc, "usage", body_v1={}, body_v2={})
+        self.assertEqual(denied.get("__error__"), "auth")
+        self.assertEqual(renew.call_count, 1)
 
     def test_platform_variants_device_ids_and_auth_url(self) -> None:
         cn_dev = trae._generate_device_id(True)
@@ -273,6 +354,126 @@ class TraeTests(_support.IsolatedCase):
         self.assertTrue(official["DeviceProof"].get("Signature"))
         self.assertTrue(any(p.endswith(trae.REFRESH_EXCHANGE) for p in paths))
 
+    def test_refresh_account_credits_accepts_internal_token_rotation(self) -> None:
+        from wooldash import accounts, store
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "u-internal", "name": "Internal",
+                "access_token": "old-access", "refresh_token": "old-refresh",
+                "extra": {"trae_auth_raw": {"userId": "u-internal"}},
+            })
+            full = accounts.get_account(conn, saved["id"])
+
+            def fake_fetch(acc):
+                accounts.update_account(
+                    conn, saved["id"], access_token="new-access", refresh_token="new-refresh")
+                acc["access_token"] = "new-access"
+                acc["refresh_token"] = "new-refresh"
+                return {"total": 12, "plan": "Pro",
+                        "updated_at": "2027-01-01T00:00:00"}
+
+            with mock.patch.object(trae, "fetch_credits", side_effect=fake_fetch):
+                detail = trae.refresh_account_credits(conn, saved["id"], full)
+            self.assertEqual(detail["total"], 12)
+            latest = accounts.get_account(conn, saved["id"])
+            self.assertEqual(latest["access_token"], "new-access")
+            self.assertEqual(latest["refresh_token"], "new-refresh")
+        finally:
+            conn.close()
+
+    def test_refresh_account_credits_rejects_external_token_change(self) -> None:
+        from wooldash import accounts, store
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "u-external", "name": "External",
+                "access_token": "old-access", "refresh_token": "old-refresh",
+            })
+            full = accounts.get_account(conn, saved["id"])
+
+            def fake_fetch(_acc):
+                accounts.update_account(
+                    conn, saved["id"], access_token="external-access",
+                    refresh_token="external-refresh")
+                return {"total": 1, "plan": "Pro"}
+
+            with mock.patch.object(trae, "fetch_credits", side_effect=fake_fetch):
+                with self.assertRaisesRegex(RuntimeError, "登录凭据已更新"):
+                    trae.refresh_account_credits(conn, saved["id"], full)
+            latest = accounts.get_account(conn, saved["id"])
+            self.assertEqual(latest["access_token"], "external-access")
+        finally:
+            conn.close()
+
+    def test_manual_refresh_reports_internal_rotation(self) -> None:
+        from wooldash import accounts, store
+        uid = "u-manual-internal"
+        token = _support.fake_jwt({"data": {"id": uid}, "exp": _future(2)})
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": uid, "name": "Manual",
+                "access_token": token, "refresh_token": "old-refresh",
+            })
+            runtime = {"uid": uid, "access_token": token, "refresh_token": "old-refresh",
+                       "expires_at": _future(2)}
+
+            def fake_credits(c, aid, account=None, **kwargs):
+                accounts.update_account(
+                    c, aid, access_token="new-access", refresh_token="new-refresh")
+                if isinstance(account, dict):
+                    account["access_token"] = "new-access"
+                    account["refresh_token"] = "new-refresh"
+                return {"total": 5, "plan": "Pro"}
+
+            with mock.patch.object(trae, "_runtime_account_record", return_value=runtime), \
+                    mock.patch.object(trae, "_post_refresh_profile",
+                                      return_value={"_login_valid": True}), \
+                    mock.patch.object(trae, "refresh_account_credits", side_effect=fake_credits):
+                res = trae.refresh_account_token(conn, saved["id"])
+            self.assertTrue(res.get("ok"), res)
+            self.assertTrue(res.get("refreshed"))
+            self.assertEqual(res.get("message"), "登录凭据已刷新")
+        finally:
+            conn.close()
+
+    def test_manual_refresh_rotates_expired_runtime_account_before_profile(self) -> None:
+        from wooldash import accounts, store
+        uid = "u-manual-expired"
+        token = _support.fake_jwt({"data": {"id": uid}, "exp": int(time.time()) - 60})
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": uid, "name": "Expired",
+                "access_token": token, "refresh_token": "old-refresh",
+            })
+            runtime = {"uid": uid, "access_token": token, "refresh_token": "old-refresh",
+                       "expires_at": int(time.time()) - 60}
+            calls = []
+
+            def fake_refresh(account, force=False):
+                calls.append(bool(force))
+                accounts.update_account(
+                    conn, saved["id"], access_token="rotated-access",
+                    refresh_token="rotated-refresh")
+                account["access_token"] = "rotated-access"
+                account["refresh_token"] = "rotated-refresh"
+                return True
+
+            with mock.patch.object(trae, "_runtime_account_record", return_value=runtime), \
+                    mock.patch.object(trae, "_refresh_token", side_effect=fake_refresh), \
+                    mock.patch.object(trae, "_post_refresh_profile",
+                                      return_value={"_login_valid": True}), \
+                    mock.patch.object(trae, "refresh_account_credits",
+                                      return_value={"total": 5, "plan": "Pro"}):
+                res = trae.refresh_account_token(conn, saved["id"])
+            self.assertTrue(res.get("ok"), res)
+            self.assertTrue(res.get("refreshed"))
+            self.assertEqual(calls, [False])
+        finally:
+            conn.close()
+
     def test_checkin_device_id_16_digit_persisted_and_claim_failure_recheck(self) -> None:
         from wooldash import accounts, store
         conn = store.connect()
@@ -329,8 +530,14 @@ class TraeTests(_support.IsolatedCase):
             "deviceKeyPair": {"privateKeyPEM": "-----BEGIN PRIVATE KEY-----\nxx\n-----END PRIVATE KEY-----"},
             "host": "https://api.trae.cn",
         }
-        root = {"iCubeAuthInfo://icube.cloudide": trae._icube_encrypt_text(
-            json.dumps(auth_obj).encode())}
+        root = {
+            "iCubeAuthInfo://icube.cloudide": trae._icube_encrypt_text(
+                json.dumps(auth_obj).encode()),
+            "iCubeServerData://icube.cloudide": json.dumps({
+                "identityStr": "Pro", "fast_request_per": 5}),
+            "iCubeEntitlementInfo://icube.cloudide": json.dumps({
+                "solo_agent_parallel_limit": 3}),
+        }
         conn = store.connect()
         try:
             with mock.patch.object(transfer, "_refresh_after_import", return_value={}):
@@ -340,6 +547,12 @@ class TraeTests(_support.IsolatedCase):
             self.assertIsNotNone(row)
             self.assertEqual(row["email"], "s@example.com")
             self.assertEqual(row["device_id"], "1" * 15)
+            row_extra = json.loads(row.get("extra") or "{}")
+            self.assertIsInstance(row_extra.get("trae_server_raw"), dict)
+            self.assertEqual(row_extra["trae_server_raw"].get("fast_request_per"), 5)
+            self.assertIsInstance(row_extra.get("trae_entitlement_raw"), dict)
+            self.assertEqual(
+                row_extra["trae_entitlement_raw"].get("solo_agent_parallel_limit"), 3)
         finally:
             conn.close()
 
@@ -392,8 +605,15 @@ class TraeTests(_support.IsolatedCase):
         self.assertEqual(res["groups"][0]["key"], "monthly")
         self.assertEqual(res["groups"][0]["total"], 500)
         self.assertTrue(any("/v2/pay/ide_user_pay_status" in u for u, _ in calls))
-        self.assertTrue(trae._callback_origin_error({}, {"loginTraceID": "other", "host": "https://api.trae.cn"}) == "")
-        self.assertTrue(trae._callback_origin_error({}, {"host": "https://evil.example.com"}))
+        session = {"trace": "trace-1", "login_host": "https://api.trae.cn"}
+        self.assertIn("trace", trae._callback_origin_error(
+            session, {"loginTraceID": "other", "host": "https://api.trae.cn"}))
+        self.assertIn("域名", trae._callback_origin_error(
+            session, {"loginTraceID": "trace-1", "host": "https://evil.example.com"}))
+        self.assertIn("不匹配", trae._callback_origin_error(
+            session, {"loginTraceID": "trace-1", "host": "https://api.trae.com.cn"}))
+        self.assertEqual("", trae._callback_origin_error(
+            session, {"loginTraceID": "trace-1", "host": "https://api.trae.cn"}))
 
     def test_masked_export_redacts_nested_trae_tokens(self) -> None:
         doc = {"accounts": [{"extra": {"trae_auth_raw": {

@@ -442,15 +442,18 @@ def _adopt_client_credentials(account: dict, current: dict | None) -> bool:
     account_exp = trae._jwt_exp(account_access) or int(account.get("expires_at") or 0)
     if account_exp and client_exp < account_exp:
         return False
-    fields: dict = {"access_token": client_access}
+    fields: dict = {"access_token": client_access,
+                    "expires_at": int(client_exp)}
     if client_refresh:
         fields["refresh_token"] = client_refresh
-    extra = _extra(account)
+    extra = dict(_extra(account))
+    extra["expires_at"] = int(client_exp)
     extra["trae_auth_raw"] = copy.deepcopy(auth_obj)
     rexp = (trae._parse_iso_ts(auth_obj.get("refreshExpiredAt") or auth_obj.get("refreshExpiresAt"))
             or trae._jwt_exp(client_refresh))
     if rexp:
         extra["refresh_expires_at"] = int(rexp)
+        fields["refresh_expires_at"] = int(rexp)
     fields["extra"] = json.dumps(extra, ensure_ascii=False)
     try:
         conn = store.connect()
