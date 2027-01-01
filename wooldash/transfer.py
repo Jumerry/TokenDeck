@@ -838,6 +838,15 @@ def _direct_cockpit_import(conn: sqlite3.Connection, platform: str, raw: list[di
         })
         if platform == mm_mod.PLATFORM:
             extra["region"] = str(a.get("region") or extra.get("region") or "cn")
+            for key in (
+                "plan_type", "quota_raw", "auth_raw", "profile_raw", "status",
+                "status_reason", "quota_query_last_error", "quota_query_last_error_at",
+                "usage_updated_at", "last_checkin_time", "checkin_streak",
+                "checkin_rewards", "checkin_dates", "streak_bonus_days",
+                "streak_bonus_credit", "last_used", "last_switched_at", "auth_file", "tags",
+            ):
+                if a.get(key) is not None:
+                    extra[key] = a[key]
         else:
             extra["domain"] = str(a.get("domain") or extra.get("domain") or "")
             extra["refresh_expires_at"] = new_rexp
@@ -909,6 +918,9 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
         msg = ("本机官方客户端没有可导入的账号（尚未登录或未同步）"
                if platform in wb_mod.SUPPORTED else "本机没有可导入的账号（尚未登录或未同步）")
         return {"ok": False, "error": msg}
+    if platform == mm_mod.PLATFORM:
+        # 客户端 auth.json 不含真实身份/额度；导入前像 Cockpit 一样补一次用户信息与额度。
+        raw = [mm_mod.enrich_local_account(dict(a)) for a in raw]
     groups: dict[str, list[dict]] = {}
     for a in raw:
         key = str(a.get("uid") or a.get("id") or "")
@@ -1072,6 +1084,18 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
             if src not in ("local", "web", "json", "imported"):
                 src = "local"
             extra.update({"region": a.get("region") or "cn", "source": src})
+            if platform == mm_mod.PLATFORM:
+                incoming_extra = a.get("extra") if isinstance(a.get("extra"), dict) else {}
+                extra.update({k: v for k, v in incoming_extra.items() if v is not None})
+                for key in (
+                    "plan_type", "quota_raw", "auth_raw", "profile_raw", "status",
+                    "status_reason", "quota_query_last_error", "quota_query_last_error_at",
+                    "usage_updated_at", "last_checkin_time", "checkin_streak",
+                    "checkin_rewards", "checkin_dates", "streak_bonus_days",
+                    "streak_bonus_credit", "auth_file",
+                ):
+                    if a.get(key) is not None:
+                        extra[key] = a[key]
             save_name = a.get("name") or (old or {}).get("name") or uid or aid
             if platform == xhx_mod.PLATFORM:
                 subj = xhx_mod.subject_of(a)
@@ -1226,6 +1250,22 @@ def _import_payload_direct(conn: sqlite3.Connection, platform: str, items: list)
             extra = {}
             if platform == mm_mod.PLATFORM:
                 extra["region"] = str(it.get("region") or "cn")
+                for key in (
+                    "plan_type", "quota_raw", "auth_raw", "profile_raw", "status",
+                    "status_reason", "quota_query_last_error", "quota_query_last_error_at",
+                    "usage_updated_at", "last_checkin_time", "checkin_streak",
+                    "checkin_rewards", "checkin_dates", "streak_bonus_days",
+                    "streak_bonus_credit", "last_used", "last_switched_at", "auth_file", "tags",
+                ):
+                    value = it.get(key)
+                    if value is None and isinstance(raw_account, dict):
+                        value = raw_account.get(key)
+                    if value is not None:
+                        extra[key] = value
+                if not isinstance(extra.get("auth_raw"), dict) and auth_raw:
+                    extra["auth_raw"] = auth_raw
+                if not isinstance(extra.get("profile_raw"), dict) and profile_raw:
+                    extra["profile_raw"] = profile_raw
             else:
                 extra["domain"] = domain
                 extra["refresh_expires_at"] = int(refresh_exp or 0)
@@ -1751,6 +1791,16 @@ def export_accounts(conn: sqlite3.Connection, platform: str, ids=None) -> dict:
             }
             if platform == mm_mod.PLATFORM:
                 it["region"] = a.get("region") or "cn"
+                for key in (
+                    "plan_type", "quota_raw", "auth_raw", "profile_raw", "status",
+                    "status_reason", "quota_query_last_error", "quota_query_last_error_at",
+                    "usage_updated_at", "last_checkin_time", "checkin_streak",
+                    "checkin_rewards", "checkin_dates", "streak_bonus_days",
+                    "streak_bonus_credit", "last_used", "last_switched_at", "auth_file", "tags",
+                ):
+                    if a.get(key) is not None:
+                        it[key] = a[key]
+                it["quota"] = q
             else:
                 it["domain"] = a.get("domain") or ""
                 it["enterprise_id"] = str(a.get("enterprise_id") or "")
@@ -1791,7 +1841,10 @@ def export_accounts(conn: sqlite3.Connection, platform: str, ids=None) -> dict:
 
 _REDACT_KEYS = set(SECRET_FIELDS) | {
     "accessToken", "refreshToken", "access_token", "refresh_token", "token",
+    "AccessToken", "RefreshToken", "Token", "Access_Token", "IdToken",
     "idToken", "id_token", "refreshExpiresAt", "refreshExpiresIn",
+    "cookie", "Cookie", "cookies", "Authorization", "authorization",
+    "x-cloudide-token", "privateKeyPEM", "private_key_pem", "deviceKeyPair",
 }
 
 

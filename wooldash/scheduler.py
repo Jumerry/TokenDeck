@@ -10,7 +10,7 @@ from . import accounts, mm, ro_common, store, trae, wb, xiaohuanxiong
 
 ADAPTERS = {plat: trae for plat in trae.PLATFORMS}
 RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, xiaohuanxiong.PLATFORM)
-_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED}
+_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, mm.PLATFORM}
 
 _state_lock = threading.Lock()
 _retry_state: dict[str, dict] = {}  # key -> {"date": iso, "attempts": n, "next": ts}
@@ -151,7 +151,9 @@ def _ro_accounts(platform: str, force: bool = False) -> list[dict]:
 
 def _ro_checkin_account(platform: str, acc: dict) -> dict:
     try:
-        return ro_common.checkin_account(platform, acc)
+        # 手动签到与后台调度共用同一把运行锁，避免同账号并发领取。
+        with _CHECKIN_RUN_LOCK:
+            return ro_common.checkin_account(platform, acc)
     except Exception as exc:
         return {"ok": False, "status": "failed", "message": f"执行异常：{exc}"}
 
@@ -337,6 +339,88 @@ def clear_trae_cn_checkin_logs(conn) -> dict:
     return {"ok": True, "cleared": int(cur.rowcount or 0)}
 
 
+def minimax_checkin_logs(conn, limit: int = 30) -> dict:
+    """按日期聚合并保留最近 N 天 MiniMax 手动/自动签到结果。"""
+    limit = max(1, min(100, int(limit or 30)))
+    days = [str(row["date"] or "") for row in conn.execute(
+        "SELECT DISTINCT date FROM checkin_logs WHERE platform = ?"
+        " AND date IS NOT NULL AND date <> '' ORDER BY date DESC LIMIT ?",
+        (mm.PLATFORM, limit),
+    ).fetchall()]
+    rows = []
+    if days:
+        marks = ",".join("?" for _ in days)
+        rows = conn.execute(
+            f"SELECT * FROM checkin_logs WHERE platform = ? AND date IN ({marks})"
+            " ORDER BY id DESC",
+            (mm.PLATFORM, *days),
+        ).fetchall()
+    by_day: dict[str, dict[str, dict]] = {}
+    by_day_duration: dict[str, int] = {}
+    for row in rows:
+        item = dict(row)
+        day = str(item.get("date") or str(item.get("ts") or "")[:10])
+        if not day:
+            continue
+        aid = str(item.get("account_id") or "")
+        details = by_day.setdefault(day, {})
+        try:
+            by_day_duration[day] = by_day_duration.get(day, 0) + max(
+                0, int(item.get("duration_ms") or 0))
+        except (TypeError, ValueError):
+            pass
+        if not aid:
+            # no_accounts 占位记录：只保留当天的日志条目，不计入账号明细。
+            continue
+        if aid in details:
+            continue
+        status = str(item.get("status") or "failed")
+        if status in ("error", "invalid"):
+            status = "failed"
+        details[aid] = {
+            "account_id": aid,
+            "accountId": aid,
+            "email": item.get("account_name") or aid,
+            "status": status,
+            "time": str(item.get("ts") or "")[11:19],
+            "message": item.get("message") or "",
+            "credit": item.get("credit"),
+        }
+    out = []
+    for day in sorted(by_day, reverse=True)[:limit]:
+        details = list(by_day[day].values())
+        success_count = sum(1 for d in details if d["status"] == "success")
+        already_count = sum(1 for d in details if d["status"] == "already_checked")
+        failed_count = sum(1 for d in details if d["status"] == "failed")
+        inactive_count = sum(1 for d in details if d["status"] == "inactive")
+        total = len(details)
+        overall = ("no_accounts" if total == 0
+                   else "success" if failed_count == 0 and inactive_count == 0
+                   else "partial" if success_count or already_count
+                   else "failed")
+        out.append({
+            "id": day,
+            "timestamp": f"{day} {max((d['time'] for d in details), default='00:00:00')}",
+            "date": day,
+            "duration_ms": by_day_duration.get(day, 0),
+            "total_accounts": total,
+            "success_count": success_count,
+            "already_checked_count": already_count,
+            "failed_count": failed_count,
+            "inactive_count": inactive_count,
+            "status": overall,
+            "details": details,
+        })
+    return {"ok": True, "logs": out, "total": len(out)}
+
+
+def clear_minimax_checkin_logs(conn) -> dict:
+    cur = conn.execute(
+        "DELETE FROM checkin_logs WHERE platform = ?", (mm.PLATFORM,))
+    conn.commit()
+    return {"ok": True, "cleared": int(cur.rowcount or 0)}
+
+
 def _persist_trae_checkin_info(conn, acc: dict, result: dict) -> None:
     status = result.get("status")
     if status not in ("success", "already_checked"):
@@ -369,7 +453,8 @@ def _persist_trae_checkin_info(conn, acc: dict, result: dict) -> None:
 
 
 def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, action: str,
-                refresh_quota: bool = True, acc: dict | None = None) -> None:
+                refresh_quota: bool = True, acc: dict | None = None,
+                duration_ms: int = 0) -> None:
     today = date.today().isoformat()
     status = res.get("status") or ("success" if res.get("ok") else "failed")
     prev = store.ro_checkin_state(conn).get(f"{platform}::{account_id}") or {}
@@ -396,11 +481,18 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
     if info:
         try:
             source = acc if isinstance(acc, dict) else {}
-            wb.update_checkin_info(
-                platform, account_id, info,
-                uid=str(res.get("uid") or source.get("uid") or source.get("id") or ""),
-                enterprise_id=str(res.get("enterprise_id") or source.get("enterprise_id") or ""),
-            )
+            if platform == mm.PLATFORM:
+                mm.update_checkin_info(
+                    {"account_id": account_id, "id": account_id,
+                     "uid": str(source.get("uid") or ""), "extra": source.get("extra") or {}},
+                    info,
+                )
+            else:
+                wb.update_checkin_info(
+                    platform, account_id, info,
+                    uid=str(res.get("uid") or source.get("uid") or source.get("id") or ""),
+                    enterprise_id=str(res.get("enterprise_id") or source.get("enterprise_id") or ""),
+                )
         except Exception:
             pass
     # 活动未开放的自动重试不重复写签到历史：同一天已记录过 inactive 就只刷新状态。
@@ -410,13 +502,15 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
                                    res.get("credit"), res.get("message"), extra=info)
         if should_log:
             store.log_checkin(conn, platform, account_id, name or account_id,
-                              status, res.get("message") or "", res.get("credit"), action=action)
+                              status, res.get("message") or "", res.get("credit"),
+                              action=action, duration_ms=duration_ms)
     elif status == "inactive":
         store.set_ro_checkin_state(conn, platform, account_id, today, "inactive", None,
                                    res.get("message") or "当前不可签到", extra=info)
         if should_log:
             store.log_checkin(conn, platform, account_id, name or account_id,
-                              "inactive", res.get("message") or "", None, action=action)
+                              "inactive", res.get("message") or "", None,
+                              action=action, duration_ms=duration_ms)
     else:
         bad = bool(res.get("auth")) or status == "invalid"
         final_status = "invalid" if bad else "failed"
@@ -424,7 +518,8 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
         store.set_ro_checkin_state(conn, platform, account_id, today,
                                    final_status, credit, res.get("message") or "", extra=info)
         store.log_checkin(conn, platform, account_id, name or account_id,
-                          final_status, res.get("message") or "", credit, action=action)
+                          final_status, res.get("message") or "", credit,
+                          action=action, duration_ms=duration_ms)
     ro_common.persist_status(conn, platform, {account_id: res}, today)
     obtained_credit = res.get("partial") and res.get("credit") is not None
     if refresh_quota and (obtained_credit or (res.get("ok") and status in ("success", "already_checked"))):
@@ -498,9 +593,12 @@ def run_ro_checkin(conn, platform: str, account_id: str, action: str = "manual")
         return {"ok": True, "skipped": True, "status": norm,
                 "message": "今日不可签到，跳过" if done == "inactive" else "今日已签到，跳过",
                 "account_id": account_id, "name": name}
+    started = time.monotonic()
     res = _ro_checkin_account(platform, acc)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
     _maybe_auto_open_xhx_claim(conn, platform, account_id, res)
-    _ro_persist(conn, platform, account_id, name, res, action, acc=acc)
+    _ro_persist(conn, platform, account_id, name, res, action, acc=acc,
+                duration_ms=elapsed_ms)
     return {**res, "account_id": account_id, "name": name}
 
 
@@ -509,7 +607,16 @@ def run_ro_all(conn, platform: str, action: str = "manual", force: bool = True) 
     out = []
     uid_map = _ro_uid_map()
     family_done = _ro_family_done_uids(conn, uid_map)
-    for acc in _ro_accounts(platform, force=force):
+    accounts_list = _ro_accounts(platform, force=force)
+    if platform == mm.PLATFORM and action == "auto" and force and not accounts_list:
+        # 对齐 Cockpit：强制运行且没有账号时仍记录一条 no_accounts 历史。
+        try:
+            store.log_checkin(conn, platform, "", "", "no_accounts",
+                              "没有可签到的 MiniMax Code 账号", None, action="auto")
+        except Exception:
+            pass
+        return []
+    for acc in accounts_list:
         aid = str(acc.get("id") or "")
         if not aid:
             continue
@@ -529,11 +636,14 @@ def run_ro_all(conn, platform: str, action: str = "manual", force: bool = True) 
                         "ok": True, "skipped": True, "status": norm,
                         "message": "今日不可签到，跳过" if done == "inactive" else "今日已签到，跳过"})
             continue
+        started = time.monotonic()
         res = _ro_checkin_account(platform, acc)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
         _maybe_auto_open_xhx_claim(conn, platform, aid, res)
         if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
             family_done.add(uid)
-        _ro_persist(conn, platform, aid, name, res, action, refresh_quota=False, acc=acc)
+        _ro_persist(conn, platform, aid, name, res, action, refresh_quota=False, acc=acc,
+                    duration_ms=elapsed_ms)
         out.append({"account_id": aid, "name": name, "platform": platform, **res})
         time.sleep(0.15)
     if any(r.get("ok") and not r.get("skipped") and r.get("status") in ("success", "already_checked") for r in out):
@@ -550,11 +660,12 @@ def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[d
     now = datetime.now()
     uid_map = _ro_uid_map()
     family_done = _ro_family_done_uids(conn, uid_map)
-    managed_rows = accounts.list_accounts(conn)
+    all_managed = accounts.list_accounts(conn)
+    managed_rows = [acc for acc in all_managed if acc.get("enabled")]
+    if platform:
+        managed_rows = [acc for acc in managed_rows if acc.get("platform") == platform]
     trae_reps = _trae_cn_representatives(managed_rows)
     for acc in managed_rows:
-        if platform and acc.get("platform") != platform:
-            continue
         if not acc.get("enabled"):
             continue
         if _is_trae_cn_duplicate(acc, trae_reps):
@@ -614,12 +725,15 @@ def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[d
                 minute = accounts.ensure_ro_schedule(conn, plat, aid, plat_cfg)
                 if minute is None or now.hour * 60 + now.minute < minute:
                     continue
+            started = time.monotonic()
             res = _ro_checkin_account(plat, acc)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
             _maybe_auto_open_xhx_claim(conn, plat, aid, res)
             if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
                 family_done.add(uid)
             _ro_persist(conn, plat, aid, name, res,
-                        action="auto" if only_due else "manual", refresh_quota=False, acc=acc)
+                        action="auto" if only_due else "manual", refresh_quota=False, acc=acc,
+                        duration_ms=elapsed_ms)
             if res.get("ok") and res.get("status") in ("success", "already_checked"):
                 new_ok = True
             out.append({"account_id": aid, "name": name, "platform": plat, **res})
@@ -702,7 +816,7 @@ def _tick(conn):
     cur_min = now.hour * 60 + now.minute
     # 1) 托管账号（TRAE 四端；仅国内版支持签到）
     trae_cn_done: set[str] = set()
-    managed_rows = accounts.list_accounts(conn)
+    managed_rows = [a for a in accounts.list_accounts(conn) if a.get("enabled")]
     trae_reps = _trae_cn_representatives(managed_rows)
     for acc in managed_rows:
         plat_m = str(acc.get("platform") or "")
@@ -778,11 +892,14 @@ def _tick(conn):
                     continue
             if not _due_for_retry(key, today, max_retries, interval):
                 continue
+            started = time.monotonic()
             res = _ro_checkin_account(plat, acc)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
             _maybe_auto_open_xhx_claim(conn, plat, aid, res)
             if uid and res.get("ok") and res.get("status") in ("success", "already_checked"):
                 family_done.add(uid)
-            _ro_persist(conn, plat, aid, acc.get("name") or aid, res, "auto", acc=acc)
+            _ro_persist(conn, plat, aid, acc.get("name") or aid, res, "auto", acc=acc,
+                        duration_ms=elapsed_ms)
             if res.get("ok") and res.get("status") != "inactive":
                 _retry_pop(key)
             elif res.get("terminal"):

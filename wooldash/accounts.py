@@ -30,6 +30,9 @@ DEFAULT_TRAE_CHECKIN_CONFIG = {"enabled": False, "window_start": DEFAULT_TRAE_WI
                                "window_end": DEFAULT_TRAE_WINDOW[1],
                                "max_retries": 0, "retry_interval": 5,
                                "xhx_claim_auto_open": True}
+DEFAULT_MINIMAX_CHECKIN_CONFIG = {"enabled": False, "window_start": 360,
+                                  "window_end": 720, "max_retries": 0,
+                                  "retry_interval": 5, "xhx_claim_auto_open": True}
 _CHECKIN_FAMILY_PLATFORMS = {
     "workbuddy": ("workbuddy", "codebuddy_cn", "codebuddy"),
     "trae_cn": ("trae_cn", "trae_solo_cn"),
@@ -68,6 +71,8 @@ def _checkin_family_platforms(family: str) -> tuple[str, ...]:
 def _default_checkin_config_for(family: str) -> dict:
     if family == "trae_cn":
         return dict(DEFAULT_TRAE_CHECKIN_CONFIG)
+    if family == "minimaxcode":
+        return dict(DEFAULT_MINIMAX_CHECKIN_CONFIG)
     return dict(DEFAULT_CHECKIN_CONFIG)
 
 
@@ -110,7 +115,7 @@ def get_checkin_config(conn: sqlite3.Connection, platform: str | None = None) ->
         saved = json.loads(raw) if raw else {}
     except (TypeError, ValueError):
         saved = {}
-    if family == "trae_cn":
+    if family in ("trae_cn", "minimaxcode"):
         cfg = _normalize_checkin_config({}, family)
         override = _checkin_configs(conn).get(family)
         if isinstance(override, dict):

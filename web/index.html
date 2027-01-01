@@ -473,15 +473,15 @@
   <div class="modal modal-traec">
     <button class="modal-close" id="traec-close" type="button" aria-label="关闭">×</button>
     <div class="traec-head">
-      <span class="traec-badge">TRAE</span>
+      <span class="traec-badge" id="traec-badge">TRAE</span>
       <div>
         <h3>自动签到</h3>
-        <p>国内版与 SOLO 国内版共用同一套配置，同 UID 只签到一次；每次任务会记录到下方日志。</p>
+        <p id="traec-desc">国内版与 SOLO 国内版共用同一套配置，同 UID 只签到一次；每次任务会记录到下方日志。</p>
       </div>
     </div>
     <div class="traec-config" id="traec-config">
       <div class="traec-enable">
-        <div><b>启用自动签到</b><span id="traec-enabled-state">已关闭</span></div>
+        <div><b id="traec-enabled-title">启用 TRAE 自动签到</b><span id="traec-enabled-state">已关闭</span></div>
         <label class="switch" title="启用 TRAE 自动签到"><input type="checkbox" id="traec-enabled"><span></span></label>
       </div>
       <div class="traec-grid">

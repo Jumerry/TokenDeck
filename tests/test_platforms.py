@@ -358,6 +358,81 @@ class TraeTests(_support.IsolatedCase):
         self.assertTrue(scheduler._is_trae_cn_duplicate(rows[0], reps))
         self.assertFalse(scheduler._is_trae_cn_duplicate(rows[3], reps))
 
+    def test_nested_usage_response_and_pay_fallback(self) -> None:
+        usage = {"code": 0, "data": {
+            "user_entitlement_pack_list": [
+                {"display_desc": "Pro 会员", "group_name": "每月基础体验包", "product_type": 1,
+                 "entitlement_base_info": {"quota": {"credits_limit": 500}, "end_time": 1893456000},
+                 "usage": {"credits_amount": 100}},
+            ],
+            "usage_summary": {"total_amount": 800, "consumed_amount": 150},
+            "total_balance": 650,
+        }}
+        calls = []
+
+        def fake_pay(acc, url, body, retry=True):
+            calls.append((url, body))
+            if "ide_user_ent_usage" in url:
+                return {"code": 0, "data": {
+                    "user_entitlement_pack_list": usage["data"]["user_entitlement_pack_list"],
+                    "usage_summary": usage["data"]["usage_summary"],
+                    "total_balance": 650,
+                    "user_current_entitlement_list": {"user_entitlement_pack_list": []},
+                }}
+            if "ide_user_pay_status" in url and "/v1/" in url:
+                return {"__error__": "http", "__status__": 404, "__message__": "not found"}
+            return {"user_pay_identity_str": "pro"}
+
+        with mock.patch.object(trae, "_v2_pay", side_effect=fake_pay), \
+                mock.patch.object(trae, "get_status", return_value={"ok": True, "checked_in": True}):
+            res = trae.fetch_credits({"id": "a1", "platform": "trae_cn", "access_token": "tok", "uid": "u1"})
+        self.assertEqual(res["total"], 650)
+        self.assertEqual(res["plan"], "Pro 会员")
+        self.assertEqual(len(res["groups"]), 1)
+        self.assertEqual(res["groups"][0]["key"], "monthly")
+        self.assertEqual(res["groups"][0]["total"], 500)
+        self.assertTrue(any("/v2/pay/ide_user_pay_status" in u for u, _ in calls))
+        self.assertTrue(trae._callback_origin_error({}, {"loginTraceID": "other", "host": "https://api.trae.cn"}) == "")
+        self.assertTrue(trae._callback_origin_error({}, {"host": "https://evil.example.com"}))
+
+    def test_masked_export_redacts_nested_trae_tokens(self) -> None:
+        doc = {"accounts": [{"extra": {"trae_auth_raw": {
+            "accessToken": "secret-a", "refreshToken": "secret-r",
+            "cookie": "session=secret-c",
+            "exchangeResponse": {"Result": {"AccessToken": "secret-x"}},
+        }, "trae_server_raw": {"token": "secret-t"}}}]}
+        red = transfer._redact_doc(doc)
+        raw = json.dumps(red)
+        for secret in ("secret-a", "secret-r", "secret-c", "secret-x", "secret-t"):
+            self.assertNotIn(secret, raw)
+
+    def test_run_all_specific_trae_platform_is_not_skipped_by_sibling(self) -> None:
+        from wooldash import accounts, scheduler, store
+        conn = store.connect()
+        try:
+            accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "same-uid", "name": "CN",
+                "access_token": "a", "refresh_token": "r"})
+            accounts.upsert_account(conn, {
+                "platform": "trae_solo_cn", "uid": "same-uid", "name": "Solo CN",
+                "access_token": "a", "refresh_token": "r"})
+            solo = accounts.get_by_uid(conn, "trae_solo_cn", "same-uid")
+            calls = []
+
+            def fake_checkin(c, aid, action="manual"):
+                calls.append(aid)
+                return {"ok": True, "status": "success", "message": "ok"}
+
+            with mock.patch.object(scheduler, "run_checkin", side_effect=fake_checkin), \
+                    mock.patch.object(scheduler, "RO_PLATFORMS", ()), \
+                    mock.patch.object(scheduler.time, "sleep"):
+                res = scheduler.run_all(conn, platform="trae_solo_cn")
+            self.assertEqual(calls, [solo["id"]])
+            self.assertEqual(len(res), 1)
+            self.assertTrue(res[0].get("ok"))
+        finally:
+            conn.close()
+
     def test_checkin_status_and_claim_mocked(self) -> None:
         acc = {"id": "a1", "platform": "trae_cn", "access_token": "tok", "uid": "1160001", "name": "T"}
         with mock.patch.object(trae, "_http_json", return_value=(
@@ -1206,23 +1281,29 @@ class MiniMaxTests(_support.IsolatedCase):
         self.assertEqual(mm._normalize_minimax_tier("ultra"), "Ultra")
         self.assertEqual(mm._normalize_minimax_tier("Weird"), "Weird")
         acc = {"id": "mm1", "uid": "u1", "access_token": "tok", "expires_at": _future()}
-        response = {"mode": "claimable"}
+        response = {"claimed": False}
 
-        def fake_req(a, method, path, body=None, timeout=20):
+        def fake_signed(a, method, path, extra_query=None, body=None, timeout=30):
             if "signin/status" in path:
-                st = 2 if response["mode"] == "claimable" else 3
-                return 200, {"code": 0, "data": {"days": [
-                    {"is_today": True, "status": st, "points": 30, "day_no": 1}]}}
+                st = 3 if response["claimed"] else 2
+                return 200, {"base_resp": {"status_code": 0}, "data": {"days": [
+                    {"is_today": True, "status": st, "points": 30, "bonus_points": 5,
+                     "day_no": 1}]}}
             if "signin/claim" in path:
-                response["mode"] = "claimed"
-                return 200, {"code": 0, "data": {"points": 30, "message": "ok"}}
-            return 200, {"code": 0, "data": {}}
+                response["claimed"] = True
+                return 200, {"base_resp": {"status_code": 0}, "data": {
+                    "claim_result": 1, "points": 30,
+                    "panel": {"days": [
+                        {"is_today": True, "status": 3, "points": 30, "bonus_points": 5,
+                         "day_no": 1}]}}}
+            return 200, {"base_resp": {"status_code": 0}, "data": {}}
 
         with mock.patch.object(mm, "_ensure_token", return_value={"ok": True}), \
-                mock.patch.object(mm, "_req", side_effect=fake_req):
+                mock.patch.object(mm, "_signed_req", side_effect=fake_signed), \
+                mock.patch.object(mm, "quota", return_value={"quota": {"status": "available", "data": {}}}):
             st = mm.status_for(acc)
             self.assertTrue(st["ok"] and st["today_claimable"] and st["active"])
-            self.assertEqual(st["today_credit"], 30)
+            self.assertEqual(st["today_credit"], 35)
             res = mm.checkin_account("minimaxcode", acc)
             self.assertEqual(res["status"], "success")
             self.assertEqual(res["credit"], 30)
@@ -1233,19 +1314,33 @@ class MiniMaxTests(_support.IsolatedCase):
         acc = {"id": "mm1", "uid": "u1", "access_token": "tok", "expires_at": _future()}
         now_ms = int(time.time() * 1000)
         details = [
-            {"remaining_amount": 10, "granted_amount": 50, "expire_at_ms": now_ms + 10 * 86400 * 1000,
-             "credit_type": 1},
-            {"remaining_amount": 2, "granted_amount": 5, "expire_at_ms": now_ms - 1000, "credit_type": 0},
+            {"remaining_amount": 10, "granted_amount": 50, "consumed_amount": 40,
+             "expire_at_ms": now_ms + 10 * 86400 * 1000, "credit_type": 1},
+            {"remaining_amount": 2, "granted_amount": 5, "consumed_amount": 3,
+             "expire_at_ms": now_ms - 1000, "credit_type": 0},
         ]
+        snapshot = {
+            "userResource": {"data": {"details": details}},
+            "membership": {
+                "subscription_type": "monthly", "token_plan_tier": "Plus",
+                "op_credit_summary": {"total_remaining_amount": 10,
+                                      "purchased_remaining_amount": 10,
+                                      "free_remaining_amount": 0},
+            },
+            "workspace": {"workspace_id": 1},
+            "errors": {"workspace": "", "membership": "", "credits": ""},
+        }
         with mock.patch.object(mm, "_ensure_token", return_value={"ok": True}), \
-                mock.patch.object(mm, "_req", return_value=(200, {"code": 0, "details": details})), \
-                mock.patch.object(mm, "_membership_plan", return_value="免费版"):
+                mock.patch.object(mm, "fetch_usage_snapshot", return_value=snapshot):
             q = mm.quota(acc)
         self.assertNotIn("error", q)
         data = (q.get("quota") or {}).get("data") or {}
         self.assertEqual(data.get("remainingCredits"), 10.0)
+        self.assertEqual(data.get("plan"), "Plus")
+        self.assertEqual(data.get("purchasedCredits"), 10.0)
         self.assertEqual(data.get("totalCredits"), 50.0)
         self.assertEqual(len(data.get("packages") or []), 1)
+        self.assertEqual(data["packages"][0]["remaining"], 10.0)
 
 
 class XiaohuanxiongTests(_support.IsolatedCase):

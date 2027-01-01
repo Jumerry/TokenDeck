@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.server
 import json
 import os
+import threading
 import time
 import unittest
 from unittest import mock
@@ -14,7 +16,7 @@ try:
 except ImportError:
     import _support
 
-from wooldash import mm, mm_oauth, mm_switch, store, wb_switch
+from wooldash import instances, mm, mm_oauth, mm_switch, store, wb_switch
 
 
 def _record_key(auth_home: str, build_env: str, region: str) -> str:
@@ -143,6 +145,19 @@ class MiniMaxSwitchTests(_support.IsolatedCase):
         self.assertTrue(second["already_current"])
         writer.assert_not_called()
 
+    def test_switch_repairs_incomplete_auth_state_instead_of_noop(self) -> None:
+        self._write_initial()
+        self._save_account()
+        first = mm_switch.switch_account("mm-acc", launch=False, stop_client=False)
+        self.assertTrue(first["ok"], first)
+        state = self._read_json(self.state_file)
+        state["clientId"] = "wrong-client"
+        _support.write_json(self.state_file, state)
+        repaired = mm_switch.switch_account("mm-acc", launch=False, stop_client=False)
+        self.assertTrue(repaired["ok"], repaired)
+        self.assertFalse(repaired["already_current"])
+        self.assertEqual(self._read_json(self.state_file)["clientId"], "mcode-public")
+
     def test_switch_repairs_wrong_record_key_instead_of_noop(self) -> None:
         self._write_initial()
         self._save_account()
@@ -203,6 +218,26 @@ class MiniMaxSwitchTests(_support.IsolatedCase):
         self.assertEqual(saved["access_token"], "client-access-token-0002")
         self.assertEqual(saved["refresh_token"], "client-refresh-token-0002")
         self.assertEqual(saved["expires_at"], self.future + 500)
+
+    def test_adopt_fresher_record_can_confirm_owner_by_email_without_local_uid(self) -> None:
+        key = self._write_initial(generation=3)
+        auth = self._read_json(self.auth_file)
+        auth["records"][key].update({
+            "accessToken": "client-email-access-0002",
+            "refreshToken": "client-email-refresh-0002",
+            "expiresAtMs": (self.future + 500) * 1000,
+        })
+        _support.write_json(self.auth_file, auth)
+        self._save_account()
+        account = mm.find_account("mm-acc", force=True)
+        account["uid"] = ""
+        with mock.patch.object(mm_oauth, "_identity",
+                               return_value={"uid": "remote-uid", "email": "mm1@example.test"}):
+            adopted = mm_switch._adopt_fresher_record(
+                account, auth["records"][key], "cn")
+        self.assertTrue(adopted)
+        self.assertEqual(account["access_token"], "client-email-access-0002")
+        self.assertEqual(account["refresh_token"], "client-email-refresh-0002")
 
     def test_switch_overwrites_newer_record_of_other_account(self) -> None:
         key = self._write_initial(generation=3)
@@ -339,6 +374,581 @@ class MiniMaxSwitchTests(_support.IsolatedCase):
         self.assertEqual([r["uid"] for r in rows], ["uid-target"])
         self.assertEqual(rows[0]["name"], "Target")
         self.assertEqual(mm.current_local_account(force=True)["uid"], "uid-target")
+
+    def test_prepare_recheck_and_finish_release_credentials_lock(self) -> None:
+        import threading
+
+        key = self._write_initial(generation=3)
+        self._save_account()
+        prepared = mm_switch.prepare_client_switch("mm-acc")
+        self.assertTrue(prepared["ok"], prepared)
+        try:
+            lock = mm._account_lock("mm-acc")
+            probed = []
+
+            def probe() -> None:
+                got = lock.acquire(blocking=False)
+                probed.append(got)
+                if got:
+                    lock.release()
+
+            worker = threading.Thread(target=probe)
+            worker.start()
+            worker.join(5)
+            self.assertEqual(probed, [False])
+
+            # 客户端退出时刷新了同账号记录：recheck 复核并采纳，不释放准备阶段的锁。
+            auth = self._read_json(self.auth_file)
+            auth["records"][key].update({
+                "accessToken": "client-exit-access-0003",
+                "refreshToken": "client-exit-refresh-0003",
+                "expiresAtMs": (self.future + 900) * 1000,
+            })
+            _support.write_json(self.auth_file, auth)
+            with mock.patch.object(mm_oauth, "_identity", return_value={"uid": "uid-mm-1"}):
+                again = mm_switch.recheck_client_switch(prepared)
+            self.assertTrue(again["ok"], again)
+            self.assertTrue(again["adopted"])
+            conn = store.connect()
+            try:
+                rows = store.imported_accounts(conn, "minimaxcode")
+            finally:
+                conn.close()
+            saved = next(r for r in rows if r.get("account_id") == "mm-acc")
+            self.assertEqual(saved["access_token"], "client-exit-access-0003")
+        finally:
+            mm_switch.finish_client_switch(prepared)
+        self.assertTrue(mm._account_lock("mm-acc").acquire(blocking=False))
+        mm._account_lock("mm-acc").release()
+
+    def test_switch_writes_into_instance_data_dir_only(self) -> None:
+        self._write_initial(generation=3)
+        with open(self.auth_file, "rb") as fh:
+            default_before = fh.read()
+        self._save_account()
+        inst_root = os.path.join(self.root, "mm-instance")
+        os.makedirs(os.path.join(inst_root, "auth", "prod", "cn", "mcode-public"), exist_ok=True)
+        saved_env = os.environ.pop("MINIMAX_AUTH_JSON", None)
+        try:
+            res = mm_switch.switch_account("mm-acc", launch=False, stop_client=False,
+                                           user_data_dir=inst_root)
+        finally:
+            if saved_env is not None:
+                os.environ["MINIMAX_AUTH_JSON"] = saved_env
+        self.assertTrue(res["ok"], res)
+        inst_file = os.path.join(inst_root, "auth", "prod", "cn", "mcode-public", "auth.json")
+        self.assertTrue(os.path.isfile(inst_file))
+        self.assertEqual(res.get("auth_file"), inst_file)
+        written = self._read_json(inst_file)
+        rec = next(iter(written["records"].values()))
+        self.assertEqual(rec["accessToken"], "new-access-token-0001")
+        with open(self.auth_file, "rb") as fh:
+            self.assertEqual(fh.read(), default_before)
+
+    # —— 续期后回写客户端（解决官方客户端因 refresh token 轮换而每天掉线） ——
+
+    def _push(self, **overrides) -> dict:
+        kwargs = {
+            "old_access": "old-access", "old_refresh": "old-refresh",
+            "new_access": "pushed-access", "new_refresh": "pushed-refresh",
+            "expires_at": self.future + 200, "token_type": "Bearer",
+        }
+        kwargs.update(overrides)
+        return mm_switch.push_refreshed_credentials(
+            {"access_token": kwargs["old_access"], "refresh_token": kwargs["old_refresh"],
+             "region": "cn"}, **kwargs)
+
+    def test_push_refreshed_credentials_updates_record_and_state(self) -> None:
+        key = self._write_initial(generation=3)
+        auth = self._read_json(self.auth_file)
+        auth["records"]["other-account"] = {
+            "clientId": "mcode-public", "accessToken": "other-access",
+            "refreshToken": "other-refresh", "expiresAtMs": (self.future - 100) * 1000,
+            "generation": 2,
+        }
+        auth["records"]["newer-overlap"] = {
+            "clientId": "mcode-public", "accessToken": "old-access",
+            "refreshToken": "old-refresh", "expiresAtMs": (self.future + 900) * 1000,
+            "generation": 5,
+        }
+        _support.write_json(self.auth_file, auth)
+        res = self._push()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["updated"], [self.auth_file])
+        self.assertEqual(res["errors"], [])
+        written = self._read_json(self.auth_file)
+        rec = written["records"][key]
+        self.assertEqual(rec["accessToken"], "pushed-access")
+        self.assertEqual(rec["refreshToken"], "pushed-refresh")
+        self.assertEqual(rec["generation"], 4)
+        self.assertEqual(rec["expiresAtMs"], (self.future + 200) * 1000)
+        self.assertEqual(written["records"]["other-account"]["accessToken"], "other-access")
+        self.assertEqual(written["records"]["newer-overlap"]["accessToken"], "old-access")
+        self.assertEqual(written["records"]["newer-overlap"]["generation"], 5)
+        state = self._read_json(self.state_file)
+        self.assertEqual(state["status"], "authenticated")
+        self.assertEqual(state["generation"], 4)
+        self.assertEqual(state["expiresAtMs"], (self.future + 200) * 1000)
+        self.assertFalse(os.path.exists(mm_switch._client_lock_dir(self.auth_file)))
+
+    def test_push_replaces_refresh_transaction_state_with_clean_authenticated_state(self) -> None:
+        self._write_initial(generation=3)
+        state = self._read_json(self.state_file)
+        state["status"] = "expired"
+        state["rotationConflictGeneration"] = 3
+        state["refresh"] = {"id": "tx-1", "owner": {"pid": os.getpid(), "startedAtMs": 1}}
+        state["authorization"] = {"leaseId": "lease-1", "leaseExpiresAtMs": 1}
+        _support.write_json(self.state_file, state)
+        res = self._push()
+        self.assertTrue(res["ok"], res)
+        written = self._read_json(self.state_file)
+        self.assertEqual(written["status"], "authenticated")
+        self.assertEqual(written["generation"], 4)
+        self.assertNotIn("rotationConflictGeneration", written)
+        self.assertNotIn("refresh", written)
+        self.assertNotIn("authorization", written)
+
+    def test_push_skips_while_client_refresh_transaction_is_alive(self) -> None:
+        self._write_initial(generation=3)
+        state = self._read_json(self.state_file)
+        state["status"] = "refreshing"
+        state["generation"] = 4
+        state["refresh"] = {"id": "tx-live", "owner": {"pid": os.getpid(), "startedAtMs": 1}}
+        _support.write_json(self.state_file, state)
+        self.assertTrue(mm_switch.client_refresh_in_progress(
+            {"access_token": "old-access", "refresh_token": "old-refresh", "region": "cn"}))
+        res = self._push()
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["errors"])
+        self.assertEqual(res["updated"], [])
+        # 事务进程已退出（客户端崩溃遗留）时允许恢复为干净状态。
+        state["refresh"]["owner"]["pid"] = 999999
+        _support.write_json(self.state_file, state)
+        self.assertFalse(mm_switch.client_refresh_in_progress(
+            {"access_token": "old-access", "refresh_token": "old-refresh", "region": "cn"}))
+        res = self._push()
+        self.assertTrue(res["ok"], res)
+        written = self._read_json(self.state_file)
+        self.assertEqual(written["status"], "authenticated")
+        self.assertEqual(written["generation"], 4)
+
+    def test_push_respects_client_auth_lock(self) -> None:
+        self._write_initial(generation=3)
+        lock_dir = mm_switch._client_lock_dir(self.auth_file)
+        os.mkdir(lock_dir)
+        try:
+            with mock.patch.object(mm_switch, "_AUTH_LOCK_TIMEOUT_SECONDS", 0.05):
+                busy = self._push()
+            self.assertFalse(busy["ok"])
+            self.assertEqual(busy["updated"], [])
+            self.assertEqual(self._read_json(self.auth_file)["records"][
+                _record_key(self.auth_home, "prod", "cn")]["accessToken"], "old-access")
+            self.assertTrue(mm_switch.client_refresh_in_progress(
+                {"access_token": "old-access", "refresh_token": "old-refresh", "region": "cn"}))
+        finally:
+            os.rmdir(lock_dir)
+        res = self._push()
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(os.path.exists(lock_dir))
+
+    def test_push_recovers_refreshing_state_without_owner_pid(self) -> None:
+        self._write_initial(generation=3)
+        state = self._read_json(self.state_file)
+        state["status"] = "refreshing"
+        state["generation"] = 4
+        state["refresh"] = {"id": "legacy-tx"}
+        _support.write_json(self.state_file, state)
+        self.assertFalse(mm_switch.client_refresh_in_progress(
+            {"access_token": "old-access", "refresh_token": "old-refresh", "region": "cn"}))
+        res = self._push()
+        self.assertTrue(res["ok"], res)
+        written = self._read_json(self.state_file)
+        self.assertEqual(written["status"], "authenticated")
+        self.assertEqual(written["generation"], 4)
+
+    def test_push_covers_instance_auth_file(self) -> None:
+        self._write_initial(generation=3)
+        inst_dir = os.path.join(self.root, "mm-inst", "auth", "prod", "cn", "mcode-public")
+        os.makedirs(inst_dir, exist_ok=True)
+        inst_file = os.path.join(inst_dir, "auth.json")
+        inst_key = _record_key(os.path.join(self.root, "mm-inst", "auth"), "prod", "cn")
+        _support.write_json(inst_file, {"schemaVersion": 1, "records": {
+            inst_key: {"clientId": "mcode-public", "accessToken": "old-access",
+                       "refreshToken": "old-refresh", "expiresAtMs": self.future * 1000,
+                       "generation": 1},
+        }})
+        res = mm_switch.push_refreshed_credentials(
+            {"access_token": "old-access", "refresh_token": "old-refresh", "region": "cn",
+             "auth_file": inst_file},
+            old_access="old-access", old_refresh="old-refresh",
+            new_access="pushed-access", new_refresh="pushed-refresh",
+            expires_at=self.future + 200, token_type="Bearer")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(sorted(res["updated"]), sorted([self.auth_file, inst_file]))
+        self.assertEqual(self._read_json(inst_file)["records"][inst_key]["accessToken"],
+                         "pushed-access")
+
+    def test_push_without_new_expiry_keeps_record_expiry(self) -> None:
+        self._write_initial(generation=3)
+        res = self._push(expires_at=0)
+        self.assertTrue(res["ok"], res)
+        rec = self._read_json(self.auth_file)["records"][_record_key(self.auth_home, "prod", "cn")]
+        self.assertEqual(rec["accessToken"], "pushed-access")
+        self.assertEqual(rec["expiresAtMs"], self.future * 1000)
+        self.assertEqual(self._read_json(self.state_file)["expiresAtMs"], self.future * 1000)
+
+    def test_push_backfills_missing_auth_state_only_for_single_record(self) -> None:
+        key = _record_key(self.auth_home, "prod", "cn")
+        _support.write_json(self.auth_file, {"schemaVersion": 1, "records": {
+            key: {"schemaVersion": 1, "tokenType": "Bearer", "clientId": "mcode-public",
+                  "scopes": ["agent.default"], "audience": "agent-backend",
+                  "accessToken": "old-access", "refreshToken": "old-refresh",
+                  "expiresAtMs": self.future * 1000, "generation": 3},
+        }})
+        self.assertFalse(os.path.exists(self.state_file))
+        res = self._push()
+        self.assertTrue(res["ok"], res)
+        state = self._read_json(self.state_file)
+        self.assertEqual(state["status"], "authenticated")
+        self.assertEqual(state["generation"], 4)
+        self.assertEqual(state["expiresAtMs"], (self.future + 200) * 1000)
+        # 多记录且没有 auth-state.json：无法确定当前账号，不擅自补建状态。
+        auth = self._read_json(self.auth_file)
+        auth["records"]["other-account"] = {
+            "clientId": "mcode-public", "accessToken": "other-access",
+            "refreshToken": "other-refresh", "expiresAtMs": self.future * 1000, "generation": 1,
+        }
+        _support.write_json(self.auth_file, auth)
+        os.remove(self.state_file)
+        res2 = self._push(old_access="pushed-access", old_refresh="pushed-refresh",
+                          new_access="pushed2-access", new_refresh="pushed2-refresh")
+        self.assertTrue(res2["ok"], res2)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def _client_refreshing_state(self) -> None:
+        state = self._read_json(self.state_file)
+        state["status"] = "refreshing"
+        state["generation"] = 4
+        state["refresh"] = {"id": "tx-live", "owner": {"pid": os.getpid(), "startedAtMs": 1}}
+        _support.write_json(self.state_file, state)
+
+    def _refresh_ok_result(self) -> tuple[int, dict]:
+        return 200, {"access_token": "rotated-access", "refresh_token": "rotated-refresh",
+                     "expires_in": 3600, "token_type": "Bearer"}
+
+    def test_refresh_account_pushes_rotated_tokens_back_to_client(self) -> None:
+        self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future + 100)
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm_oauth, "_post_form",
+                               return_value=self._refresh_ok_result()) as post, \
+                mock.patch.object(mm, "local_client_running", return_value=False):
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["refreshed"])
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_args[0][1]["refresh_token"], "old-refresh")
+        self.assertTrue(res["client_sync"]["ok"], res["client_sync"])
+        self.assertEqual(res["client_sync"]["updated"], [self.auth_file])
+        key = _record_key(self.auth_home, "prod", "cn")
+        rec = self._read_json(self.auth_file)["records"][key]
+        self.assertEqual(rec["accessToken"], "rotated-access")
+        self.assertEqual(rec["refreshToken"], "rotated-refresh")
+        self.assertEqual(rec["generation"], 4)
+        self.assertEqual(rec["expiresAtMs"], res["expires_at"] * 1000)
+        state = self._read_json(self.state_file)
+        self.assertEqual(state["status"], "authenticated")
+        self.assertEqual(state["generation"], 4)
+        self.assertEqual(state["expiresAtMs"], res["expires_at"] * 1000)
+        saved = mm.find_account("mm-acc", force=True)
+        self.assertEqual(saved["access_token"], "rotated-access")
+        self.assertEqual(saved["refresh_token"], "rotated-refresh")
+
+    def test_refresh_account_adopts_fresher_client_credentials_without_posting(self) -> None:
+        key = self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.now + 300)
+        auth = self._read_json(self.auth_file)
+        auth["records"][key].update({
+            "accessToken": "client-new-access", "refreshToken": "client-new-refresh",
+            "expiresAtMs": (self.future + 600) * 1000, "generation": 4, "userId": "uid-mm-1",
+        })
+        _support.write_json(self.auth_file, auth)
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm_oauth, "_post_form") as post:
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("from_local"), res)
+        post.assert_not_called()
+        saved = mm.find_account("mm-acc", force=True)
+        self.assertEqual(saved["access_token"], "client-new-access")
+        self.assertEqual(saved["refresh_token"], "client-new-refresh")
+        self.assertEqual(saved["expires_at"], self.future + 600)
+
+    def test_refresh_account_adopts_rotated_credentials_from_bound_instance(self) -> None:
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.now + 100)
+        inst_root = os.path.join(self.root, "mm-bind")
+        os.makedirs(inst_root, exist_ok=True)
+        created = instances.create_instance({
+            "name": "mm-bind", "userDataDir": inst_root,
+            "initMode": "existing", "bindAccountId": "mm-acc",
+        }, "minimaxcode")
+        self.assertEqual(created["instance"]["bindAccountId"], "mm-acc")
+        inst_ns = os.path.join(inst_root, "auth", "prod", "cn", "mcode-public")
+        os.makedirs(inst_ns, exist_ok=True)
+        inst_file = os.path.join(inst_ns, "auth.json")
+        inst_key = _record_key(os.path.join(inst_root, "auth"), "prod", "cn")
+        _support.write_json(inst_file, {"schemaVersion": 1, "records": {
+            inst_key: {
+                "schemaVersion": 1, "tokenType": "Bearer", "clientId": "mcode-public",
+                "scopes": ["agent.default"], "audience": "agent-backend",
+                "accessToken": "inst-rotated-access", "refreshToken": "inst-rotated-refresh",
+                "expiresAtMs": (self.future + 900) * 1000, "generation": 2,
+            },
+        }})
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm_oauth, "_identity",
+                               return_value={"uid": "uid-mm-1"}) as ident, \
+                mock.patch.object(mm_oauth, "_post_form") as post:
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("from_local"), res)
+        post.assert_not_called()
+        self.assertTrue(ident.called)
+        saved = mm.find_account("mm-acc", force=True)
+        self.assertEqual(saved["access_token"], "inst-rotated-access")
+        self.assertEqual(saved["refresh_token"], "inst-rotated-refresh")
+
+    def test_refresh_account_reuses_running_client_shared_session(self) -> None:
+        self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future)
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm_oauth, "_post_form") as post, \
+                mock.patch.object(mm, "local_client_running", return_value=True):
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["refreshed"])
+        self.assertIn("正在运行", res.get("warning") or "")
+        post.assert_not_called()
+
+    def test_refresh_account_waits_for_client_rotation_and_adopts(self) -> None:
+        key = self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.now + 10)
+        self._client_refreshing_state()
+        original_read = mm.read_local_accounts
+        state = {"calls": 0}
+
+        def fake_read(force: bool = False):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                return []
+            if state["calls"] == 2:
+                auth = self._read_json(self.auth_file)
+                auth["records"][key].update({
+                    "accessToken": "client-rotated-access",
+                    "refreshToken": "client-rotated-refresh",
+                    "expiresAtMs": (self.future + 1200) * 1000,
+                    "generation": 4,
+                    "userId": "uid-mm-1",
+                })
+                _support.write_json(self.auth_file, auth)
+            return original_read(force=True)
+
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm, "read_local_accounts", side_effect=fake_read), \
+                mock.patch.object(mm, "local_client_running", return_value=True), \
+                mock.patch.object(mm_oauth, "_CLIENT_REFRESH_WAIT_SECONDS", 1.0), \
+                mock.patch.object(mm_oauth, "_post_form") as post:
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("from_local"), res)
+        post.assert_not_called()
+        saved = mm.find_account("mm-acc", force=True)
+        self.assertEqual(saved["access_token"], "client-rotated-access")
+        self.assertEqual(saved["refresh_token"], "client-rotated-refresh")
+
+    def test_refresh_account_still_succeeds_when_client_push_fails(self) -> None:
+        self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future + 100)
+        acc = mm.find_account("mm-acc", force=True)
+        failure = {"ok": False, "updated": [], "errors": ["写入失败"]}
+        with mock.patch.object(mm_oauth, "_post_form",
+                               return_value=self._refresh_ok_result()), \
+                mock.patch.object(mm, "local_client_running", return_value=False), \
+                mock.patch.object(mm_switch, "push_refreshed_credentials", return_value=failure):
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["refreshed"])
+        self.assertEqual(res["client_sync"]["errors"], ["写入失败"])
+        saved = mm.find_account("mm-acc", force=True)
+        self.assertEqual(saved["access_token"], "rotated-access")
+
+    def test_refresh_account_holds_client_lock_across_rotation_and_writeback(self) -> None:
+        self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future + 100)
+        acc = mm.find_account("mm-acc", force=True)
+        seen = {}
+
+        def fake_post(url, values, timeout=20):
+            seen["lock_held"] = os.path.isdir(mm_switch._client_lock_dir(self.auth_file))
+            seen["busy"] = mm_switch.client_refresh_in_progress(
+                {"access_token": "old-access", "refresh_token": "old-refresh", "region": "cn"})
+            return self._refresh_ok_result()
+
+        with mock.patch.object(mm_oauth, "_post_form", side_effect=fake_post), \
+                mock.patch.object(mm, "local_client_running", return_value=False):
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(seen.get("lock_held"))
+        self.assertTrue(seen.get("busy"))
+        self.assertFalse(os.path.exists(mm_switch._client_lock_dir(self.auth_file)))
+        self.assertEqual(self._read_json(self.auth_file)["records"][
+            _record_key(self.auth_home, "prod", "cn")]["accessToken"], "rotated-access")
+
+    def test_refresh_account_releases_client_lock_when_post_fails(self) -> None:
+        self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future + 100)
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm_oauth, "_post_form",
+                               return_value=(0, {"error": "network_error"})), \
+                mock.patch.object(mm, "local_client_running", return_value=False):
+            res = mm_oauth.refresh_account(acc)
+        self.assertFalse(res["ok"])
+        self.assertFalse(os.path.exists(mm_switch._client_lock_dir(self.auth_file)))
+        self.assertEqual(self._read_json(self.auth_file)["records"][
+            _record_key(self.auth_home, "prod", "cn")]["accessToken"], "old-access")
+
+    def test_refresh_account_reuses_when_client_holds_lock_and_token_valid(self) -> None:
+        self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future)
+        lock_dir = mm_switch._client_lock_dir(self.auth_file)
+        os.mkdir(lock_dir)
+        try:
+            acc = mm.find_account("mm-acc", force=True)
+            with mock.patch.object(mm_oauth, "_post_form") as post, \
+                    mock.patch.object(mm_oauth, "_CLIENT_REFRESH_WAIT_SECONDS", 0.0), \
+                    mock.patch.object(mm, "local_client_running", return_value=False):
+                res = mm_oauth.refresh_account(acc)
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(res["refreshed"])
+            self.assertIn("正在续期", res.get("warning") or "")
+            post.assert_not_called()
+            self.assertTrue(os.path.isdir(lock_dir))
+        finally:
+            os.rmdir(lock_dir)
+
+    def test_refresh_account_realigns_stale_client_record_after_failed_writeback(self) -> None:
+        key = self._write_initial(generation=5)
+        auth = self._read_json(self.auth_file)
+        auth["records"][key].update({
+            "accessToken": "stale-client-access", "refreshToken": "stale-client-refresh",
+            "expiresAtMs": (self.now + 600) * 1000, "generation": 5, "userId": "uid-mm-1",
+        })
+        _support.write_json(self.auth_file, auth)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future + 300)
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm_oauth, "_post_form",
+                               return_value=self._refresh_ok_result()) as post, \
+                mock.patch.object(mm, "local_client_running", return_value=False):
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(post.call_count, 1)
+        self.assertTrue(res["client_sync"]["ok"], res["client_sync"])
+        self.assertEqual(res["client_sync"]["updated"], [self.auth_file])
+        rec = self._read_json(self.auth_file)["records"][key]
+        self.assertEqual(rec["accessToken"], "rotated-access")
+        self.assertEqual(rec["refreshToken"], "rotated-refresh")
+        self.assertEqual(rec["generation"], 6)
+        state = self._read_json(self.state_file)
+        self.assertEqual(state["status"], "authenticated")
+        self.assertEqual(state["generation"], 6)
+
+    def test_refresh_account_does_not_align_other_account_client_record(self) -> None:
+        key = self._write_initial(generation=5)
+        auth = self._read_json(self.auth_file)
+        auth["records"][key].update({
+            "accessToken": "other-client-access", "refreshToken": "other-client-refresh",
+            "expiresAtMs": (self.now + 600) * 1000, "userId": "uid-other",
+        })
+        _support.write_json(self.auth_file, auth)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future + 300)
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm_oauth, "_post_form", return_value=self._refresh_ok_result()), \
+                mock.patch.object(mm, "local_client_running", return_value=False):
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        rec = self._read_json(self.auth_file)["records"][key]
+        self.assertEqual(rec["accessToken"], "other-client-access")
+        self.assertEqual(rec["refreshToken"], "other-client-refresh")
+        self.assertEqual(rec["generation"], 5)
+
+    def test_client_file_label_distinguishes_instances(self) -> None:
+        self._write_initial(generation=3)
+        self.assertTrue(mm_switch._client_file_label(self.auth_file).endswith("/cn"))
+        inst_file = os.path.join(self.root, "mm-inst", "auth", "prod", "cn",
+                                 "mcode-public", "auth.json")
+        label = mm_switch._client_file_label(inst_file)
+        self.assertIn("mm-inst", label)
+        self.assertTrue(label.endswith("/cn"))
+
+    def test_refresh_account_end_to_end_over_local_http(self) -> None:
+        self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="old-refresh",
+                           expires_at=self.future + 100)
+        captured: dict = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                captured["body"] = self.rfile.read(length).decode("utf-8")
+                captured["path"] = self.path
+                payload = json.dumps({
+                    "access_token": "live-access-0001", "refresh_token": "live-refresh-0001",
+                    "expires_in": 3600, "token_type": "Bearer",
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            acc = mm.find_account("mm-acc", force=True)
+            with mock.patch.dict(mm_oauth.ACCOUNT_ORIGINS, {"cn": base, "intl": base}), \
+                    mock.patch.object(mm, "local_client_running", return_value=False):
+                res = mm_oauth.refresh_account(acc)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["refreshed"])
+        self.assertEqual(captured.get("path"), "/oauth2/token")
+        self.assertIn("grant_type=refresh_token", captured.get("body") or "")
+        self.assertIn("refresh_token=old-refresh", captured.get("body") or "")
+        self.assertEqual(res["client_sync"]["updated"], [self.auth_file])
+        self.assertFalse(os.path.exists(mm_switch._client_lock_dir(self.auth_file)))
+        rec = self._read_json(self.auth_file)["records"][_record_key(self.auth_home, "prod", "cn")]
+        self.assertEqual(rec["accessToken"], "live-access-0001")
+        self.assertEqual(rec["refreshToken"], "live-refresh-0001")
+        self.assertEqual(self._read_json(self.state_file)["generation"], 4)
 
 
 class MiniMaxSwitchApiTests(unittest.TestCase):

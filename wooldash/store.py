@@ -755,6 +755,51 @@ def update_imported_extra(conn: sqlite3.Connection, platform: str, extra_patch: 
     return True
 
 
+def update_imported_profile(conn: sqlite3.Connection, platform: str, profile: dict,
+                            dedupe_key: str | None = None, account_id: str | None = None) -> bool:
+    """更新已导入账号的身份展示字段；空值不覆盖已有资料。"""
+    if not isinstance(profile, dict) or not profile:
+        return False
+    key = dedupe_key or account_id
+    if not key:
+        return False
+    row = conn.execute(
+        "SELECT * FROM imported_accounts WHERE platform = ? AND dedupe_key = ?",
+        (platform, key),
+    ).fetchone()
+    if row is None and account_id:
+        row = conn.execute(
+            "SELECT * FROM imported_accounts WHERE platform = ? AND account_id = ?",
+            (platform, account_id),
+        ).fetchone()
+    if row is None and dedupe_key == account_id:
+        return False
+    if row is None:
+        hits = conn.execute(
+            "SELECT * FROM imported_accounts WHERE platform = ? AND uid = ?",
+            (platform, key),
+        ).fetchall()
+        row = hits[0] if len(hits) == 1 else None
+    if row is None:
+        return False
+    fields: dict[str, str] = {}
+    for column in ("uid", "name", "email"):
+        value = profile.get(column)
+        if isinstance(value, str) and value.strip():
+            fields[column] = value.strip()
+    if not fields:
+        return False
+    assignments = ", ".join(f"{column} = ?" for column in fields)
+    conn.execute(
+        f"UPDATE imported_accounts SET {assignments}, updated_at = ?"
+        " WHERE platform = ? AND dedupe_key = ?",
+        (*fields.values(), datetime.now().isoformat(timespec="seconds"),
+         platform, row["dedupe_key"]),
+    )
+    conn.commit()
+    return True
+
+
 def update_imported_token(conn: sqlite3.Connection, platform: str, token: dict,
                           dedupe_key: str | None = None, account_id: str | None = None) -> bool:
     """只更新已导入账号的登录凭据（自动刷新 / 互转同步来源后回写），保留显示名等其它字段。"""
@@ -923,25 +968,30 @@ def set_wb_account_context(conn: sqlite3.Connection, platform: str,
 
 
 def log_checkin(conn: sqlite3.Connection, platform: str, account_id: str, account_name: str,
-                status: str, message: str = "", credit=None, action: str = "manual"):
+                status: str, message: str = "", credit=None, action: str = "manual",
+                duration_ms: int = 0):
     """为只读账号（Cockpit 托管）记录一次签到结果，供签到历史使用；同一天成功记录去重。"""
     now = datetime.now()
     today = now.date().isoformat()
+    try:
+        duration = max(0, int(duration_ms or 0))
+    except (TypeError, ValueError):
+        duration = 0
     vals = (now.isoformat(timespec="seconds"), today, platform, account_id,
-            account_name or account_id, action, status, (message or "")[:300], credit)
+            account_name or account_id, action, status, (message or "")[:300], credit, duration)
     if status in ("success", "already_checked"):
         # 单条 INSERT ... WHERE NOT EXISTS 在写锁内原子判重，避免并发请求重复写成功记录。
         conn.execute(
-            "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action, status, message, credit)"
-            " SELECT ?,?,?,?,?,?,?,?,?"
+            "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action, status, message, credit, duration_ms)"
+            " SELECT ?,?,?,?,?,?,?,?,?,?"
             " WHERE NOT EXISTS (SELECT 1 FROM checkin_logs WHERE platform=? AND account_id=? AND date=?"
             " AND status IN ('success','already_checked') LIMIT 1)",
             (*vals, platform, account_id, today),
         )
     else:
         conn.execute(
-            "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action, status, message, credit)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action, status, message, credit, duration_ms)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
             vals,
         )
     conn.commit()

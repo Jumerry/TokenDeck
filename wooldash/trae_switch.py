@@ -311,9 +311,9 @@ def _merge_usertag(raw, uid: str, tag: str = "cn") -> str:
     return trae._icube_encrypt_text(payload)
 
 
-def _server_and_entitlement_values(account: dict) -> list[tuple[str, object]]:
+def _server_and_entitlement_values(account: dict, provider: str = "icube.cloudide") -> list[tuple[str, object]]:
     extra = _extra(account)
-    provider = "icube.cloudide"
+    provider = _text(provider) or "icube.cloudide"
     out: list[tuple[str, object]] = []
     server_raw = extra.get("trae_server_raw") or extra.get("server_raw")
     if isinstance(server_raw, (dict, list)) or (isinstance(server_raw, str) and server_raw.strip()):
@@ -330,6 +330,7 @@ def _compose_storage(root: dict, account: dict, platform_id: str, now: int) -> d
     extra = _extra(account)
     new_root = copy.deepcopy(root) if isinstance(root, dict) else {}
     auth_key = _auth_storage_key(new_root)
+    provider = auth_key.split("://", 1)[1] if "://" in auth_key else "icube.cloudide"
     auth = _build_auth(account, _decode_auth(new_root), now, plat)
     new_root[auth_key] = trae._icube_encrypt_text(
         json.dumps(auth, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -341,7 +342,7 @@ def _compose_storage(root: dict, account: dict, platform_id: str, now: int) -> d
     usertag = _merge_usertag(new_root.get(_USERTAG_KEY), _text(account.get("uid")), tag)
     if usertag:
         new_root[_USERTAG_KEY] = usertag
-    for key, value in _server_and_entitlement_values(account):
+    for key, value in _server_and_entitlement_values(account, provider):
         if isinstance(value, (dict, list)):
             new_root[key] = value
         elif isinstance(value, str) and value.strip():
@@ -450,7 +451,7 @@ def _adopt_client_credentials(account: dict, current: dict | None) -> bool:
             or trae._jwt_exp(client_refresh))
     if rexp:
         extra["refresh_expires_at"] = int(rexp)
-        fields["extra"] = json.dumps(extra, ensure_ascii=False)
+    fields["extra"] = json.dumps(extra, ensure_ascii=False)
     try:
         conn = store.connect()
         try:
@@ -678,6 +679,16 @@ def _switch_locked(account_id: str, *, app_override: str | None,
         else:
             warnings.append(f"未检测到本机 {label} 客户端，已写入登录态但未自动启动客户端")
     if launched:
+        try:
+            from . import instances
+            for _ in range(4):
+                pids = _running_pids(app_path, plat)
+                if pids:
+                    instances.record_default_pid(pids[0], platform=plat)
+                    break
+                time.sleep(0.15)
+        except Exception:
+            pass
         try:
             trae.schedule_metadata_refresh(acc_id, storage_path)
         except Exception:

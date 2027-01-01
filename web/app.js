@@ -19,7 +19,7 @@ let EXPORT_STATE = null; // { platform, res, doc }
 let LOGIN = { id: null, url: null, timer: null, closeTimer: null, gen: 0, mode: "add", oauth: false, reauth: null };
 const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 const TRAE_PLATFORMS = ["trae_cn", "trae_solo_cn", "trae", "trae_solo"];
-const TOKEN_PLATFORMS = [...OAUTH_PLATFORMS, ...TRAE_PLATFORMS];
+const TOKEN_PLATFORMS = [...OAUTH_PLATFORMS, ...TRAE_PLATFORMS, "minimaxcode"];
 const TRAE_CN_PLATFORMS = ["trae_cn", "trae_solo_cn"];
 const isTraePlatform = (pid) => TRAE_PLATFORMS.includes(pid);
 const isTraeCnPlatform = (pid) => TRAE_CN_PLATFORMS.includes(pid);
@@ -28,7 +28,7 @@ const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", "codebuddy
 // WorkBuddy 系列（含 WorkBuddy Code 国内 / 国际版）切号时迁移本地会话
 const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 const WB_PROBE_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
-const INSTANCE_PLATFORMS = ["workbuddy", "codebuddy_cn", "codebuddy", ...TRAE_PLATFORMS];
+const INSTANCE_PLATFORMS = ["workbuddy", "codebuddy_cn", "codebuddy", ...TRAE_PLATFORMS, "minimaxcode"];
 // 可直接读取官方客户端本地登录文件的平台；其它平台的“本机账号导入”走 Cockpit 备份数据。
 const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, ...TRAE_PLATFORMS, "minimaxcode", "xiaohuanxiong"];
 const COCKPIT_IMPORT_PLATFORMS = [...TRAE_PLATFORMS, "minimaxcode", ...OAUTH_PLATFORMS];
@@ -1219,7 +1219,7 @@ function renderAccounts() {
     const abnormal = (a) => ["invalid", "error", "failed"].includes(a.status)
       || ["invalid", "error"].includes(a.quota_status);
     const passTrae = (a, plan) => {
-      if (!isTraePlatform(pid)) return true;
+      if (!isTraePlatform(pid) && pid !== "minimaxcode") return true;
       if (planFilter && cleanPlanText(plan || "") !== planFilter) return false;
       if (validFilter) {
         const invalid = abnormal(a);
@@ -1493,7 +1493,8 @@ function renderAccounts() {
     const renderSortedItem = (it) => it.kind === "m"
       ? managedCardHtml(it.a) : readOnlyCardHtml(it.a, cg, meta, pid);
     const isTrae = isTraePlatform(pid);
-    const viewMode = isTrae && PF_VIEW[pid] === "table" ? "table" : "card";
+    const tblView = isTrae || pid === "minimaxcode";
+    const viewMode = tblView && PF_VIEW[pid] === "table" ? "table" : "card";
     const grouped = (() => {
       if (PF_GROUP[pid] !== "tag") return null;
       const groups = new Map();
@@ -1613,7 +1614,7 @@ function renderAccounts() {
         <tbody>${tbody}</tbody>
       </table></div>`;
     } else if (cards) gridInner = cards;
-    else if ((kw || (flt && flt !== "all") || (isTrae && (PF_TRAE_PLAN[pid] || PF_TRAE_VALID[pid]))) && totalCount > 0) gridInner = `<div class="acc-empty small">${kw ? `没有匹配「${esc(PF_SEARCH[pid] || "")}」的账号` : "当前筛选下没有账号"}</div>`;
+    else if ((kw || (flt && flt !== "all") || (tblView && (PF_TRAE_PLAN[pid] || PF_TRAE_VALID[pid]))) && totalCount > 0) gridInner = `<div class="acc-empty small">${kw ? `没有匹配「${esc(PF_SEARCH[pid] || "")}」的账号` : "当前筛选下没有账号"}</div>`;
     else if (isTrae && ACTIVE_PLATFORM !== "all") gridInner = `<div class="add-card" id="add-card-inline"><span class="add-plus">+</span><span class="add-t">添加新账号</span><span class="add-s">打开登录弹窗，支持官方授权 / 本机导入 / JSON 导入</span></div>`;
     else if (!isTrae && totalCount === 0) gridInner = `<div class="acc-empty small">还没有「${esc(platformLabel)}」账号，点下方工具栏「+」打开客户端登录后，再点刷新即可同步过来。</div>`;
     else gridInner = "";
@@ -1637,7 +1638,7 @@ function renderAccounts() {
       <button class="pf-act primary" type="button" data-act="pf-add" data-pf="${esc(pid)}" title="添加账号：登录、本机 / Cockpit 导入或 JSON 导入">${PLUS_SVG}</button>
       <button class="pf-act ${(allDone || wbDone || mmDone) ? "done" : ""}" type="button" data-act="pf-checkin" data-pf="${esc(pid)}" title="${esc(ckTitle)}">${CAL_SVG}</button>
       <button class="pf-act" type="button" data-act="pf-refresh" data-pf="${esc(pid)}" title="${isTrae ? "刷新积分与额度" : "刷新额度与签到状态"}">${REFRESH_SVG}</button>
-      ${isTraeCnPlatform(pid) ? `<button class="pf-act" type="button" data-act="trae-auto-checkin" data-pf="${esc(pid)}" title="TRAE 自动签到配置与运行记录">${RESET_CLOCK_SVG}</button>` : ""}
+      ${(isTraeCnPlatform(pid) || pid === "minimaxcode") ? `<button class="pf-act" type="button" data-act="trae-auto-checkin" data-pf="${esc(pid)}" title="${pid === "minimaxcode" ? "MiniMax 自动签到配置与运行记录" : "TRAE 自动签到配置与运行记录"}">${RESET_CLOCK_SVG}</button>` : ""}
       <button class="pf-act" type="button" data-act="pf-settings" data-pf="${esc(pid)}" title="平台设置（应用路径检测等）">${GEAR_SVG}</button>
       ${(family && ["workbuddy", "codebuddy_cn"].includes(family.active)) ? `<span class="pf-sep"></span><button class="pf-act" type="button" data-act="pf-account-sync" data-pf="${esc(family.active)}" title="账号互转：同步到 ${family.active === "workbuddy" ? "WorkBuddy Code 国内版" : "WorkBuddy 国内版"}">${SYNC_SVG}</button>` : `<span class="pf-sep"></span>`}
       <button class="pf-act" type="button" data-act="pf-export" data-pf="${esc(pid)}" ${totalCount ? "" : "disabled"} title="导出该平台账号 JSON">${EXPORT_SVG}</button>
@@ -1653,13 +1654,13 @@ function renderAccounts() {
         <button class="pf-chip ${curFlt === "todo" ? "on" : ""}" type="button" data-pf-filter="todo" data-pf="${esc(pid)}">未签到 <b>${todoCount}</b></button>
       </div>` : "";
     const statsRow = totalCount > 0 ? `<span class="q-sum">剩余合计 <b>${fmtNum(cap)}</b></span><span class="q-sum q-sum-exp ${expireToday > 0 ? "hot" : ""}" title="当日过期：今天到期且当前仍可用的积分合计"><span class="q-sum-lb">当日过期</span><b>${fmtC(expireToday)}</b></span>` : "";
-    const traePlans = [...new Set(mAll.map((a) => cleanPlanText(
+    const traePlans = [...new Set(mAll.concat(cAll).map((a) => cleanPlanText(
       a.credit_detail?.plan || a.plan || ""
     )).filter(Boolean))].sort((left, right) =>
       left.localeCompare(right, "zh-Hans-CN", { numeric: true, sensitivity: "base" }));
     const curPlan = PF_TRAE_PLAN[pid] || "";
     const curValid = PF_TRAE_VALID[pid] || "";
-    const traeFilters = isTrae ? `
+    const traeFilters = tblView ? `
       ${traePlans.length ? `<label class="pf-select" title="按套餐筛选"><select data-pf-plan="${esc(pid)}" aria-label="按套餐筛选">
         <option value="">全部套餐</option>
         ${traePlans.map((plan) => `<option value="${esc(plan)}" ${curPlan === plan ? "selected" : ""}>${esc(plan)}</option>`).join("")}
@@ -1679,7 +1680,7 @@ function renderAccounts() {
           <svg viewBox="0 0 24 24"><path d="M7 4v16M7 20l-3-3M7 20l3-3M13 6h7M13 12h5M13 18h3"/></svg>
           <select data-pf-sort="${esc(pid)}" aria-label="排序方式">${PF_SORT_OPTS.map(([v, lb]) => `<option value="${v}" ${sortKey === v ? "selected" : ""}>${lb}</option>`).join("")}</select>
         </label>` : "";
-    const viewSwitch = isTrae ? `<div class="pf-viewswitch" role="group" aria-label="视图切换">
+    const viewSwitch = tblView ? `<div class="pf-viewswitch" role="group" aria-label="视图切换">
         <button class="pf-viewbtn ${viewMode === "card" ? "on" : ""}" type="button" data-pf-view="card" data-pf="${esc(pid)}" title="卡片视图" aria-label="卡片视图" aria-pressed="${viewMode === "card"}"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></button>
         <button class="pf-viewbtn ${viewMode === "table" ? "on" : ""}" type="button" data-pf-view="table" data-pf="${esc(pid)}" title="列表视图" aria-label="列表视图" aria-pressed="${viewMode === "table"}"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
       </div>` : "";
@@ -1715,7 +1716,10 @@ function renderAccounts() {
 }
 
 /* ---------------- 导入 / 导出账号 ---------------- */
-const IO_SECRET_KEYS = ["access_token", "refresh_token", "device_key", "access_key", "secret_key", "security_token", "login_context"];
+const IO_SECRET_KEYS = ["access_token", "refresh_token", "device_key", "access_key", "secret_key", "security_token", "login_context",
+  "accessToken", "refreshToken", "token", "AccessToken", "RefreshToken", "Token", "idToken", "id_token",
+  "cookie", "Cookie", "cookies", "Authorization", "authorization", "x-cloudide-token",
+  "privateKeyPEM", "private_key_pem", "deviceKeyPair"];
 
 function fmtSecDate(sec) {
   if (!sec) return "—";
@@ -2440,9 +2444,11 @@ function renderCreditModal() {
     ["剩余额度", hasNum ? fmtNum(a.remaining) : "—", "ok"],
     ["总额度", total != null ? fmtNum(total) : "—", ""],
     ["已使用", used != null ? fmtNum(used) : "—", ""],
-    WB_PROBE_PLATFORMS.includes(CREDIT_MODAL.platform)
-      ? ["24h 临期积分", fmtC(a.expiring_soon ?? 0), (a.expiring_soon || 0) > 0 ? "warn" : ""]
-      : ["最近到期", !invalid && a.next_expiry ? esc(String(a.next_expiry).slice(5, 16)) : "—", ""],
+    CREDIT_MODAL.platform === "minimaxcode"
+      ? ["临期积分", fmtC(a.expiring_soon ?? 0), (a.expiring_soon || 0) > 0 ? "warn" : ""]
+      : WB_PROBE_PLATFORMS.includes(CREDIT_MODAL.platform)
+        ? ["24h 临期积分", fmtC(a.expiring_soon ?? 0), (a.expiring_soon || 0) > 0 ? "warn" : ""]
+        : ["最近到期", !invalid && a.next_expiry ? esc(String(a.next_expiry).slice(5, 16)) : "—", ""],
   ]);
   const pkgHtml = pkgs.length
     ? `<div class="cm-pkg-list">${pkgs.map(cmPkgItemHtml).join("")}</div>`
@@ -2450,7 +2456,14 @@ function renderCreditModal() {
   const totalPkgs = pkgsAll.length;
   const groupedHtml = wbGroups.length ? wbGroups.map(cmCreditGroupHtml).join("") : "";
   const planNoteHtml = !invalid && a.plan_note ? `<div class="cm-plan-note">${esc(a.plan_note)}</div>` : "";
-  $("#cm-body").innerHTML = planNoteHtml + stats
+  const mmBits = [];
+  if (CREDIT_MODAL.platform === "minimaxcode" && !invalid) {
+    if (a.unsubscribed) mmBits.push("未订阅套餐");
+    if (a.purchased_credits != null) mmBits.push(`加量包 ${fmtC(a.purchased_credits)}`);
+    if (a.gifted_credits != null) mmBits.push(`赠送 ${fmtC(a.gifted_credits)}`);
+  }
+  const mmExtraHtml = mmBits.length ? `<div class="cm-plan-note">${esc(mmBits.join(" · "))}</div>` : "";
+  $("#cm-body").innerHTML = planNoteHtml + mmExtraHtml + stats
     + (wbGroups.length ? `<div class="cm-sec-title">积分明细<span>${totalPkgs} 个积分包 · ${wbGroups.length} 个分组</span></div>${groupedHtml}`
       : cmMonthlyHtml(monthly, monthlyPkgs)
         + (pkgs.length || !monthly ? `<div class="cm-sec-title">额度明细<span>${totalPkgs} 个额度包</span></div>${pkgHtml}` : ""));
@@ -2494,7 +2507,8 @@ function fmtPkgTime(ms) {
 }
 function renderCreditExtra(platform, accId) {
   const el = $("#cm-extra"); if (!el) return;
-  if (!WB_PROBE_PLATFORMS.includes(platform)) { el.innerHTML = ""; return; }
+  const isMm = platform === "minimaxcode";
+  if (!WB_PROBE_PLATFORMS.includes(platform) && !isMm) { el.innerHTML = ""; return; }
   const key = `${platform}::${accId}`;
   const st = CM_USAGE && CM_USAGE.key === key ? CM_USAGE : null;
   let body = "";
@@ -2516,13 +2530,14 @@ function renderCreditExtra(platform, accId) {
     body = `<div class="cm-extra-box"><h4>${title}</h4>${list}${st.hasMore
       ? `<div style="margin-top:8px"><button class="btn small" type="button" data-act="cm-pkgs-more" data-pf="${esc(platform)}" data-acc="${esc(accId)}">加载更多</button></div>` : ""}</div>`;
   }
-  el.innerHTML = `<div class="cm-extra-bar">
-      <button class="btn small" type="button" data-act="cm-recent" data-pf="${esc(platform)}" data-acc="${esc(accId)}">最近积分消耗</button>
+  const mmButtons = `<button class="btn small" type="button" data-act="cm-pkgs-valid" data-pf="${esc(platform)}" data-acc="${esc(accId)}">当前积分包</button>
+      <button class="btn small" type="button" data-act="cm-pkgs-expired" data-pf="${esc(platform)}" data-acc="${esc(accId)}">过期积分包</button>`;
+  const wbButtons = `<button class="btn small" type="button" data-act="cm-recent" data-pf="${esc(platform)}" data-acc="${esc(accId)}">最近积分消耗</button>
       <button class="btn small" type="button" data-act="cm-pkgs-valid" data-pf="${esc(platform)}" data-acc="${esc(accId)}">当前积分包</button>
       <button class="btn small" type="button" data-act="cm-pkgs-expired" data-pf="${esc(platform)}" data-acc="${esc(accId)}">过期积分包</button>
       <button class="btn small" type="button" data-act="cm-enterprise" data-pf="${esc(platform)}" data-acc="${esc(accId)}">企业用量</button>
-      <button class="btn small" type="button" data-act="cm-probe" data-pf="${esc(platform)}" data-acc="${esc(accId)}">模型探测</button>
-    </div>${body}`;
+      <button class="btn small" type="button" data-act="cm-probe" data-pf="${esc(platform)}" data-acc="${esc(accId)}">模型探测</button>`;
+  el.innerHTML = `<div class="cm-extra-bar">${isMm ? mmButtons : wbButtons}</div>${body}`;
 }
 
 async function cmLoadUsage(platform, accId, kind) {
@@ -2541,7 +2556,7 @@ async function cmLoadUsage(platform, accId, kind) {
 }
 
 async function cmLoadPackages(platform, accId, expired, page = 1) {
-  if (!WB_PROBE_PLATFORMS.includes(platform)) return;
+  if (!WB_PROBE_PLATFORMS.includes(platform) && platform !== "minimaxcode") return;
   const key = `${platform}::${accId}`;
   const prev = CM_USAGE && CM_USAGE.key === key ? CM_USAGE : null;
   const rows = page === 1 ? [] : (prev && prev.kind === "packages" ? prev.data || [] : []);
@@ -2787,6 +2802,7 @@ async function saveCheckinSettings() {
       window_start: ws, window_end: we,
       max_retries: Number($("#sch-retries").value || 0),
       retry_interval: Number($("#sch-interval").value || 5),
+      platform: (CK_MODAL && CK_MODAL.pid) || "",
     };
     if (xhxOpen) payload.xhx_claim_auto_open = !!xhxOpen.checked;
     const r = await api("/api/checkin/config", payload);
@@ -2861,6 +2877,15 @@ function traecDuration(ms) {
 function renderTraeCheckinModal() {
   const state = TRAE_CK_MODAL;
   if (!state || !$("#modal-trae-checkin") || $("#modal-trae-checkin").hidden) return;
+  const mm = state.pid === "minimaxcode";
+  const label = platformMetaOf(state.pid).label;
+  if ($("#traec-badge")) $("#traec-badge").textContent = mm ? "MINIMAX" : "TRAE";
+  if ($("#traec-desc")) {
+    $("#traec-desc").textContent = mm
+      ? "MiniMax Code 每个账号每天只签到一次；每次任务会记录到下方日志。"
+      : "国内版与 SOLO 国内版共用同一套配置，同 UID 只签到一次；每次任务会记录到下方日志。";
+  }
+  if ($("#traec-enabled-title")) $("#traec-enabled-title").textContent = `启用 ${mm ? "MiniMax" : "TRAE"} 自动签到`;
   const err = $("#traec-err");
   if (err) {
     err.hidden = !state.error;
@@ -2917,28 +2942,30 @@ function renderTraeCheckinModal() {
 async function loadTraeCheckinModal(quiet = false) {
   const state = TRAE_CK_MODAL;
   if (!state) return;
+  const base = state.pid === "minimaxcode" ? "/api/minimax/auto-checkin" : "/api/trae/auto-checkin";
   if (!quiet) state.loading = true;
   state.error = "";
   renderTraeCheckinModal();
   try {
     const [configRes, logsRes] = await Promise.all([
-      api("/api/trae/auto-checkin/config"),
-      api("/api/trae/auto-checkin/logs?limit=30"),
+      api(`${base}/config`),
+      api(`${base}/logs?limit=30`),
     ]);
     if (TRAE_CK_MODAL !== state) return;
     state.config = configRes.config || null;
     state.logs = Array.isArray(logsRes.logs) ? logsRes.logs : [];
   } catch (e) {
     if (TRAE_CK_MODAL !== state) return;
-    state.error = e.message || "读取 TRAE 自动签到信息失败";
+    state.error = e.message || `读取 ${platformMetaOf(state.pid).label} 自动签到信息失败`;
   }
   state.loading = false;
   renderTraeCheckinModal();
 }
 
 function openTraeCheckinModal(pid = "trae_cn") {
+  const target = pid === "minimaxcode" ? pid : (isTraeCnPlatform(pid) ? pid : "trae_cn");
   TRAE_CK_MODAL = {
-    pid: isTraeCnPlatform(pid) ? pid : "trae_cn",
+    pid: target,
     config: null, logs: [], loading: true, busy: false, error: "",
   };
   const modal = $("#modal-trae-checkin");
@@ -2958,6 +2985,8 @@ function closeTraeCheckinModal() {
 async function saveTraeCheckinSettings() {
   const state = TRAE_CK_MODAL;
   if (!state) return;
+  const base = state.pid === "minimaxcode" ? "/api/minimax/auto-checkin" : "/api/trae/auto-checkin";
+  const label = platformMetaOf(state.pid).label;
   const start = traecGetTime("traec-start");
   const end = traecGetTime("traec-end");
   if (start >= end) {
@@ -2969,7 +2998,7 @@ async function saveTraeCheckinSettings() {
   state.error = "";
   renderTraeCheckinModal();
   try {
-    const result = await api("/api/trae/auto-checkin/config", {
+    const result = await api(`${base}/config`, {
       enabled: $("#traec-enabled").checked,
       window_start: start,
       window_end: end,
@@ -2978,7 +3007,7 @@ async function saveTraeCheckinSettings() {
     });
     if (TRAE_CK_MODAL !== state) return;
     state.config = result.config || state.config;
-    toast("TRAE 自动签到设置已保存");
+    toast(`${label} 自动签到设置已保存`);
     loadTraeCheckinModal(true);
   } catch (e) {
     state.error = e.message || "保存失败";
@@ -2990,13 +3019,15 @@ async function saveTraeCheckinSettings() {
 async function runTraeCheckinNow() {
   const state = TRAE_CK_MODAL;
   if (!state || state.busy) return;
+  const base = state.pid === "minimaxcode" ? "/api/minimax/auto-checkin" : "/api/trae/auto-checkin";
+  const label = platformMetaOf(state.pid).label;
   state.busy = true;
   state.error = "";
   renderTraeCheckinModal();
   try {
-    const result = await api("/api/trae/auto-checkin/run-now", { force: true });
+    const result = await api(`${base}/run-now`, { force: true });
     const done = Array.isArray(result.results) ? result.results.length : 0;
-    toast(done ? `TRAE 签到已执行，共处理 ${done} 个账号` : "当前没有可执行的 TRAE 账号");
+    toast(done ? `${label} 签到已执行，共处理 ${done} 个账号` : `当前没有可执行的 ${label} 账号`);
     [ACC, OV, TASKS] = await Promise.all([
       api("/api/accounts").catch(() => ACC),
       api("/api/overview").catch(() => OV),
@@ -3015,14 +3046,16 @@ async function runTraeCheckinNow() {
 async function clearTraeCheckinLogs() {
   const state = TRAE_CK_MODAL;
   if (!state || state.busy) return;
+  const base = state.pid === "minimaxcode" ? "/api/minimax/auto-checkin" : "/api/trae/auto-checkin";
+  const label = platformMetaOf(state.pid).label;
   state.busy = true;
   state.error = "";
   renderTraeCheckinModal();
   try {
-    await api("/api/trae/auto-checkin/logs/clear", {});
+    await api(`${base}/logs/clear`, {});
     if (TRAE_CK_MODAL !== state) return;
     state.logs = [];
-    toast("TRAE 运行记录已清空");
+    toast(`${label} 运行记录已清空`);
   } catch (e) {
     state.error = e.message || "清空失败";
   }
@@ -3200,7 +3233,7 @@ function renderCheckinModal() {
   const todoN = Math.max(0, rows.length - okN - badN - grayN);
 
   const canAuto = mode !== "none";
-  const cfg = TASKS?.config || CK_DEFAULT_CFG;
+  const cfg = (TASKS?.configs && TASKS.configs[pid]) || TASKS?.config || CK_DEFAULT_CFG;
   $("#ck-head-logo").innerHTML = logoHtml(pid, meta.mono, meta.color, "ck-head-ico");
   $("#ck-title").textContent = `每日签到 · ${label}`;
   $("#ck-sub").textContent = `${today} · 共 ${rows.length} 个账号`;
@@ -4180,7 +4213,7 @@ function renderPlatformSettings() {
         <button class="btn" type="button" data-ps-act="open" ${busy ? "disabled" : ""}><svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>${info?.app ? "打开应用" : "打开官网"}</button>
         ${info?.url ? `<button class="btn" type="button" data-ps-act="site" ${busy ? "disabled" : ""}>官网</button>` : ""}
         ${ckModeOf(pid) !== "none" ? `<button class="btn" type="button" data-ps-act="open-checkin">每日签到</button>` : ""}
-        ${(WB_CHECKIN_PLATFORMS.includes(pid) || isTraePlatform(pid)) ? `<button class="btn" type="button" data-ps-act="refresh-tokens" ${busy ? "disabled" : ""} title="手动刷新该平台全部账号的登录凭据">刷新全部凭据</button>` : ""}
+        ${(WB_CHECKIN_PLATFORMS.includes(pid) || isTraePlatform(pid) || pid === "minimaxcode") ? `<button class="btn" type="button" data-ps-act="refresh-tokens" ${busy ? "disabled" : ""} title="手动刷新该平台全部账号的登录凭据">刷新全部凭据</button>` : ""}
       </div>
     </div>
     ${hiddenCard}
@@ -5141,6 +5174,19 @@ async function setRunQuotaAlert() {
     await loadSettings(true);
   } catch (e) { toast("检查失败：" + (e.message || "未知错误"), 3200); }
 }
+async function setSaveMinimaxQuotaAlert() {
+  const enabledEl = $("#set-qa-mm-enabled");
+  const thresholdEl = $("#set-qa-mm-threshold");
+  if (!enabledEl) return;
+  const threshold = Number(thresholdEl?.value ?? 20);
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100) { toast("阈值需为 0–100 的整数", 2800); return; }
+  try {
+    const r = await api("/api/quota-alert/config", { platform: "minimaxcode", enabled: !!enabledEl.checked, threshold: Math.round(threshold) });
+    if (r.config) toast(`MiniMax 配额预警已保存（阈值 ${r.config.threshold}%）`);
+    SETTINGS.loaded = false;
+    await loadSettings(true);
+  } catch (e) { toast("保存失败：" + (e.message || "未知错误"), 3200); }
+}
 async function settingsAction(act, btn) {
   if (act === "theme") { setTheme(btn?.dataset?.theme); return; }
   if (act === "platforms") { openPlatformConfig(); return; }
@@ -5172,6 +5218,7 @@ async function settingsAction(act, btn) {
     return;
   }
   if (act === "qa-save") { await setSaveQuotaAlert(); return; }
+  if (act === "qa-mm-save") { await setSaveMinimaxQuotaAlert(); return; }
   if (act === "qa-run") { await setRunQuotaAlert(); return; }
   if (act === "qa-clear") {
     try {
@@ -5378,6 +5425,7 @@ function renderSettings() {
     if (SETTINGS.errQa && !SETTINGS.qa) return errorCard("配额预警", SETTINGS.errQa);
     if (!SETTINGS.qa) return loadingCard("配额预警", SET_ICONS.checkin);
     const cfg = SETTINGS.qa.config || { enabled: false, threshold: 20 };
+    const mm = (SETTINGS.qa.minimax && SETTINGS.qa.minimax.config) || { enabled: false, threshold: 20 };
     const alerts = SETTINGS.qa.alerts || [];
     const list = alerts.slice(-8).reverse();
     return `<div class="set-card">
@@ -5402,6 +5450,22 @@ function renderSettings() {
         </div>
       </div>
       ${list.length ? `<div class="qa-list">${list.map((a) => `<div class="qa-row"><span>${esc(a.name || a.account_id || "")} · ${esc(a.message || "")}</span><span>${a.percent != null ? a.percent + "%" : ""}</span></div>`).join("")}</div>` : ""}
+      <div class="set-card-head" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+        <div class="set-card-title"><div><b>MiniMax Code 配额预警</b><p>独立开关与阈值：取所有积分包剩余比例的最低值，≤ 阈值即提醒。</p></div></div>
+        <span class="ps-badge ${mm.enabled ? "ok" : ""}">${mm.enabled ? "已开启" : "已关闭"}</span>
+      </div>
+      <div class="set-row set-row-plain">
+        <div class="set-row-txt"><b>启用 MiniMax 配额预警</b><p>与 WorkBuddy 预警互不影响。</p></div>
+        <label class="switch" title="启用 MiniMax Code 配额预警"><input type="checkbox" id="set-qa-mm-enabled" ${mm.enabled ? "checked" : ""}><span></span></label>
+      </div>
+      <div class="set-row set-row-plain">
+        <div class="set-row-txt"><b>MiniMax 剩余比例阈值</b><p>0–100，低于或等于该百分比时提醒。</p></div>
+        <div class="ck-unit"><input type="number" id="set-qa-mm-threshold" min="0" max="100" step="1" value="${esc(mm.threshold ?? 20)}"><span>%</span></div>
+      </div>
+      <div class="set-sync-foot">
+        <span class="set-sync-meta">MiniMax Code 独立配置</span>
+        <button class="btn primary small" type="button" data-set-act="qa-mm-save">保存 MiniMax 设置</button>
+      </div>
     </div>`;
   })();
 
@@ -6418,7 +6482,9 @@ async function submitAddToken() {
   if (btn) btn.disabled = true;
   if (err) err.hidden = true;
   try {
-    const r = await api("/api/accounts/token", { platform: pid, access_token: token });
+    const payload = { platform: pid, access_token: token };
+    if (pid === "minimaxcode") payload.region = (($("#mm-region")?.value || "cn") === "intl") ? "intl" : "cn";
+    const r = await api("/api/accounts/token", payload);
     if (!r.ok) throw new Error(r.error || "添加失败");
     toast(`已添加账号${r.name ? "：" + r.name : ""}`);
     $("#add-methods").hidden = true;

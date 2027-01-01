@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 
 from . import sslctx
 
@@ -29,18 +30,13 @@ ACCOUNT_ORIGINS = {
     "cn": "https://account.minimax.cn",
     "intl": "https://account.minimax.io",
 }
-# 官方 MiniMax Code 客户端主进程通过该域名获取 /v1/api/user/info
-IDENTITY_ORIGINS = {
-    "cn": "https://code.minimax.cn",
-    "intl": "https://code.minimax.io",
-}
 AGENT_ORIGINS = {
     "cn": "https://agent.minimax.cn",
     "intl": "https://agent.minimax.io",
 }
 _UA = "MiniMaxCode"
-_SIGN_SALT = "I*7Cf%WZ#S&%1RlZJ&C2"
 _LOCK = threading.Lock()
+_CLIENT_REFRESH_WAIT_SECONDS = 3.0
 _SESSIONS: dict[str, dict] = {}
 _SESSION_KEEP = 180.0  # 完成后保留结果，供前端重复轮询
 _ssl_ctx = sslctx.default_context
@@ -57,10 +53,6 @@ def _region(value: str | None) -> str:
 
 def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _md5(text: str) -> str:
-    return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
 def _parse_json(raw: bytes) -> dict:
@@ -111,37 +103,26 @@ def _jwt_exp(token: str) -> int:
 
 
 def _identity_once(access_token: str, origin: str, timeout: int = 15) -> dict:
-    request_time = int(time.time() * 1000)
+    """查询账号身份；请求形状与 Cockpit ``fetch_user_info`` 保持一致。"""
+    request_time = int(time.time())
+    offset = datetime.now().astimezone().utcoffset()
+    timezone_offset = -int(offset.total_seconds() / 60) if offset is not None else -480
     query = urllib.parse.urlencode({
         "device_platform": "mcode",
         "biz_id": "3",
         "app_id": "3001",
         "version_code": "22201",
         "unix": str(request_time),
-        "timezone_offset": "28800",
-        "sys_language": "zh",
-        "lang": "zh",
-        "device_id": "0",
-        "os_name": "darwin",
-        "browser_name": "mcode",
-        "user_id": "0",
-        "client": "mcode",
+        "timezone_offset": str(timezone_offset),
     })
-    path_and_query = f"/v1/api/user/info?{query}"
-    url = f"{origin}{path_and_query}"
-    second = request_time // 1000
-    yy = _md5(f"{urllib.parse.quote(path_and_query, safe='')}_{{}}{_md5(str(request_time))}ooui")
+    url = f"{origin}/v1/api/user/info?{query}"
     req = urllib.request.Request(
         url, method="GET",
         headers={
             "Accept": "application/json",
-            "Content-Type": "application/json",
+            "Accept-Language": "zh-CN,zh;q=0.9",
             "User-Agent": _UA,
             "Authorization": f"Bearer {access_token}",
-            "token": access_token,
-            "x-timestamp": str(second),
-            "x-signature": _md5(f"{second}{_SIGN_SALT}"),
-            "yy": yy,
         },
     )
     try:
@@ -154,14 +135,24 @@ def _identity_once(access_token: str, origin: str, timeout: int = 15) -> dict:
     except Exception as exc:
         raise MMPollError(f"获取 MiniMax 账号信息失败：{exc}") from exc
 
-    status = body.get("statusInfo") if isinstance(body.get("statusInfo"), dict) else {}
-    if status.get("code") == 1000048:
+    status_info = body.get("statusInfo") if isinstance(body.get("statusInfo"), dict) else {}
+    status_code = status_info.get("code")
+    if status_code == 1000048:
         raise MMPollError("授权成功但凭据未通过 MiniMax 校验，请重新授权")
-    if status.get("code") not in (None, 0, "0"):
-        raise MMPollError(f"获取 MiniMax 账号信息被拒绝（{status.get('code')}）")
+    if status_code not in (None, 0, "0"):
+        detail = (status_info.get("message") or status_info.get("status_msg")
+                  or body.get("message") or "")
+        raise MMPollError(f"获取 MiniMax 账号信息被拒绝（{status_code}）：{detail}")
     base_resp = body.get("base_resp") if isinstance(body.get("base_resp"), dict) else {}
-    if base_resp.get("status_code") not in (None, 0, "0"):
-        raise MMPollError(f"获取 MiniMax 账号信息被拒绝（{base_resp.get('status_code')}）")
+    base_code = base_resp.get("status_code")
+    if base_code not in (None, 0, "0"):
+        detail = base_resp.get("status_msg") or body.get("message") or ""
+        raise MMPollError(f"获取 MiniMax 账号信息被拒绝（{base_code}）：{detail}")
+    error = body.get("error")
+    if isinstance(error, dict):
+        error = error.get("message") or error.get("code")
+    if isinstance(error, str) and error.strip():
+        raise MMPollError(f"获取 MiniMax 账号信息失败：{error.strip()}")
 
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
     user = data.get("userInfo") or data.get("user_info") or body.get("userInfo") or body.get("user_info") or {}
@@ -175,36 +166,25 @@ def _identity_once(access_token: str, origin: str, timeout: int = 15) -> dict:
                 return str(val).strip()
         return ""
 
-    uid = pick("realUserID", "real_user_id")
+    uid = pick("realUserID", "real_user_id", "userID", "user_id")
     if not uid:
         raise MMPollError("MiniMax 用户信息缺少账号 UID，无法保存授权")
+    nickname = pick("subUserName", "sub_user_name", "userName", "user_name", "name")
+    email = pick("email", "userMail", "user_email", "userEmail")
     return {
         "uid": uid,
         "user_id": pick("userID", "user_id"),
-        "name": pick("subUserName", "sub_user_name", "userName", "user_name", "name", "userMail", "email"),
-        "email": pick("userMail", "email", "user_email"),
+        "name": nickname,
+        "email": email,
         "raw": user,
     }
 
 
 def _identity(access_token: str, region: str, timeout: int = 15) -> dict:
-    """调用 MiniMax Code 官方用户信息接口，返回 uid/name/email。
-
-    官方客户端主进程使用 code.minimax.cn / code.minimax.io；同时兼容 agent 域名，
-    任一域名校验通过即可，全部失败时返回最后一次明确错误。
-    """
+    """调用 MiniMax Code 官方用户信息接口，返回 uid/name/email。"""
     reg = _region(region)
-    origins = list(dict.fromkeys([
-        IDENTITY_ORIGINS.get(reg, IDENTITY_ORIGINS["cn"]),
-        AGENT_ORIGINS.get(reg, AGENT_ORIGINS["cn"]),
-    ]))
-    last = None
-    for origin in origins:
-        try:
-            return _identity_once(access_token, origin, timeout=timeout)
-        except MMPollError as exc:
-            last = exc
-    raise last or MMPollError("获取 MiniMax 账号信息失败")
+    origin = AGENT_ORIGINS.get(reg, AGENT_ORIGINS["cn"])
+    return _identity_once(access_token, origin, timeout=timeout)
 
 
 def _resolve_target(reauth_account_id: str | None) -> dict | None:
@@ -254,31 +234,49 @@ def start_login(reauth_account_id: str | None = None, region: str | None = None)
     if status != 200:
         desc = body.get("error_description") or body.get("error") or body.get("message") or f"HTTP {status}"
         raise MMPollError(f"发起 MiniMax 授权失败：{desc}")
-    device_code = str(body.get("device_code") or "")
-    user_code = str(body.get("user_code") or "")
-    verification_uri = str(body.get("verification_uri") or body.get("verification_url") or "")
-    verification_complete = str(body.get("verification_uri_complete") or "")
-    if not device_code or not user_code or not (verification_uri or verification_complete):
+    def _positive_float(value) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return number if number > 0 else 0.0
+
+    def _ceil_seconds(value: float) -> int:
+        return int(value) + (1 if value > int(value) else 0)
+
+    device_code = str(body.get("device_code") or "").strip()
+    user_code = str(body.get("user_code") or "").strip()
+    verification_uri = str(body.get("verification_uri") or body.get("verification_url") or "").strip()
+    expired_in = _positive_float(body.get("expired_in"))
+    polling_kind = "device" if device_code else ("user" if expired_in else "")
+    if polling_kind == "user":
+        verification_complete = str(body.get("verification_uri_complete") or verification_uri).strip()
+    else:
+        verification_complete = str(body.get("verification_uri_complete") or "").strip()
+    if not polling_kind or not user_code or not (verification_uri or verification_complete):
         raise MMPollError("MiniMax 授权服务返回的数据不完整，请稍后重试")
-    try:
-        expires_in = int(float(body.get("expires_in") or 300))
-    except (TypeError, ValueError):
-        expires_in = 300
-    try:
-        interval = int(float(body.get("interval") or 3))
-    except (TypeError, ValueError):
-        interval = 3
-    interval = max(1, min(30, interval))
-    expires_in = max(30, min(1800, expires_in))
+
+    now = time.time()
+    now_ms = int(now * 1000)
+    expires_seconds = _positive_float(body.get("expires_in"))
+    if not expires_seconds and expired_in:
+        expires_seconds = ((expired_in - now_ms) / 1000.0
+                           if expired_in >= 1_000_000_000_000 else expired_in)
+    if expires_seconds <= 0:
+        raise MMPollError("MiniMax 授权有效期无效或已过期")
+    expires_in = max(1, _ceil_seconds(expires_seconds))
+    interval_raw = _positive_float(body.get("interval")) or 5.0
+    interval_seconds = interval_raw / 1000.0 if polling_kind == "user" else interval_raw
+    interval = max(1, _ceil_seconds(interval_seconds))
 
     login_id = secrets.token_urlsafe(16)
-    now = time.time()
     session = {
         "id": login_id,
         "provider": "minimax",
         "region": region,
         "account_origin": origin,
         "verifier": verifier,
+        "polling_kind": polling_kind,
         "device_code": device_code,
         "user_code": user_code,
         "verification_uri": verification_uri,
@@ -352,9 +350,12 @@ def _token_http_error(status: int, body: dict) -> tuple[str, str]:
 
 def _poll_token_once(session: dict) -> tuple[str, dict]:
     origin = session["account_origin"]
+    polling_kind = str(session.get("polling_kind") or "device")
+    polling_field = "user_code" if polling_kind == "user" else "device_code"
     values = {
         "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-        "device_code": session["device_code"],
+        polling_field: str(session.get("user_code") if polling_kind == "user"
+                           else session.get("device_code") or ""),
         "client_id": CLIENT_ID,
         "code_verifier": session["verifier"],
     }
@@ -489,6 +490,15 @@ def _save_account(session: dict, token_body: dict) -> dict:
     finally:
         conn.close()
     mm.clear_cache()
+    snapshot_warning = ""
+    try:
+        saved_account = mm.find_account(account_id, force=True)
+        if saved_account:
+            snapshot = mm.refresh_account_snapshot(
+                saved_account, with_profile=False, timeout=10)
+            snapshot_warning = str(snapshot.get("error") or "")
+    except Exception as exc:
+        snapshot_warning = str(exc)
     return {
         "account_id": account_id,
         "uid": uid,
@@ -497,6 +507,7 @@ def _save_account(session: dict, token_body: dict) -> dict:
         "added": added,
         "expires_at": expires_at,
         "has_refresh_token": bool(refresh_token),
+        "warning": snapshot_warning,
     }
 
 
@@ -567,7 +578,7 @@ def poll_login(login_id: str) -> dict:
         if kind == "slow_down":
             with _LOCK:
                 if _SESSIONS.get(lid) is sess:
-                    sess["interval"] = min(30, int(sess.get("interval") or 3) + 2)
+                    sess["interval"] = int(sess.get("interval") or 3) + 5
             return {"ok": True, "status": "pending", "interval_seconds": sess.get("interval", 5)}
         if kind == "denied":
             res = {"ok": False, "status": "error", "error": data.get("error") or "你已拒绝 MiniMax 授权"}
@@ -595,6 +606,48 @@ def poll_login(login_id: str) -> dict:
         return _finish_session(lid, sess, res)
 
 
+def _pre_wait_for_client_refresh(acc: dict,
+                                 seconds: float | None = None) -> None:
+    """在获取全局续期锁之前，若官方客户端正持有 auth.lock 续期，短暂等待其落盘新凭据。
+
+    只读等待不持有 ``mm._TOKEN_LOCK``，避免阻塞其它 MiniMax 账号的续期；真正的采纳与
+    判定仍在锁内完成（锁内会重新读取客户端候选记录）。
+    """
+    try:
+        from . import mm_switch
+        if not mm_switch.shared_client_records(acc):
+            return
+        if not mm_switch.client_refresh_in_progress(acc):
+            return
+    except Exception:
+        return
+    from . import mm
+    if seconds is None:
+        seconds = _CLIENT_REFRESH_WAIT_SECONDS
+    deadline = time.time() + max(0.0, seconds)
+    original_access = str(acc.get("access_token") or "")
+    original_refresh = str(acc.get("refresh_token") or "")
+    while True:
+        try:
+            try:
+                candidates = mm_switch.candidate_local_accounts(acc)
+            except TypeError:
+                # 兼容只接受 force 参数的 read_local_accounts 替身。
+                candidates = mm.read_local_accounts(force=True)
+            for cand in candidates:
+                if not _local_record_matches_account(acc, cand):
+                    continue
+                la = str(cand.get("access_token") or "")
+                lr = str(cand.get("refresh_token") or "")
+                if (la and la != original_access) or (lr and lr != original_refresh):
+                    return
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return
+        time.sleep(0.25)
+
+
 def refresh_account(acc: dict) -> dict:
     """用保存的 refresh_token 刷新账号凭据，并回写本工具账号库。"""
     from . import mm, store
@@ -602,6 +655,7 @@ def refresh_account(acc: dict) -> dict:
     rt = str(acc.get("refresh_token") or "")
     if not rt:
         return {"ok": False, "refreshed": False, "auth": True, "error": "登录已过期，请点击重新授权"}
+    _pre_wait_for_client_refresh(acc)
     region = _region(acc.get("region"))
     origin = ACCOUNT_ORIGINS[region]
     lock = getattr(mm, "_TOKEN_LOCK", None)
@@ -613,9 +667,11 @@ def refresh_account(acc: dict) -> dict:
             rows = store.imported_accounts(conn, PLATFORM)
         finally:
             conn.close()
-        keys = {str(acc.get("account_id") or ""), str(acc.get("dedupe_key") or ""), str(acc.get("uid") or "")}
+        keys = {k for k in (str(acc.get("account_id") or ""), str(acc.get("dedupe_key") or ""),
+                            str(acc.get("uid") or "")) if k}
         row = next((r for r in rows
-                    if {str(r.get("account_id") or ""), str(r.get("dedupe_key") or ""), str(r.get("uid") or "")} & keys), None)
+                    if keys and {str(r.get("account_id") or ""), str(r.get("dedupe_key") or ""),
+                                 str(r.get("uid") or "")} & keys), None)
         if row and str(row.get("access_token") or "") != str(acc.get("access_token") or ""):
             latest_exp = int(row.get("expires_at") or 0)
             if latest_exp == 0 or latest_exp > time.time() + 30:
@@ -632,112 +688,268 @@ def refresh_account(acc: dict) -> dict:
             acc["refresh_token"] = rt
             acc["dedupe_key"] = str(row.get("dedupe_key") or acc.get("dedupe_key") or "")
             acc["account_id"] = str(row.get("account_id") or acc.get("account_id") or "")
-        # 从本机 MiniMax Code 客户端导入的账号：客户端刷新后 token 会更新，
-        # 优先采用本机较新的登录态，避免与正在运行的客户端重复轮换 refresh token。
-        source = str(acc.get("source") or "")
-        if not source and row:
-            try:
-                source = str((json.loads(row.get("extra") or "{}") or {}).get("source") or "")
-            except Exception:
-                source = ""
-        if source == "local":
-            try:
-                local = next((x for x in mm.read_local_accounts(force=True)
-                              if str(x.get("uid") or "") == str(acc.get("uid") or "")), None)
-            except Exception:
-                local = None
-            la = str((local or {}).get("access_token") or "")
-            if local and la and la != str(acc.get("access_token") or ""):
-                le = int(local.get("expires_at") or 0)
-                if not le or le > time.time() + 30:
-                    lrt = str(local.get("refresh_token") or rt)
-                    conn = store.connect()
-                    try:
-                        store.update_imported_token(
-                            conn, PLATFORM,
-                            {"access_token": la, "refresh_token": lrt,
-                             "token_type": str(local.get("token_type") or "Bearer"),
-                             "expires_at": le,
-                             "refresh_expires_at": int(acc.get("refresh_expires_at") or 0),
-                             "refreshed_at": int(time.time())},
-                            dedupe_key=acc.get("dedupe_key") or None,
-                            account_id=acc.get("account_id") or None,
-                        )
-                    finally:
-                        conn.close()
-                    acc.update({
-                        "access_token": la,
-                        "refresh_token": lrt,
-                        "token_type": str(local.get("token_type") or "Bearer"),
-                        "expires_at": le,
-                    })
-                    mm.clear_cache()
-                    return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
-        if not rt:
-            return {"ok": False, "refreshed": False, "auth": True, "error": "登录已过期，请点击重新授权"}
-
-        status, body = _post_form(f"{origin}/oauth2/token", {
-            "grant_type": "refresh_token",
-            "refresh_token": rt,
-            "client_id": CLIENT_ID,
-            "scope": SCOPE,
-            "audience": AUDIENCE,
-        })
-        if status != 200 or not body.get("access_token"):
-            err = str(body.get("error") or "").lower()
-            desc = str(body.get("error_description") or body.get("message") or "")
-            if status in (400, 401) or err in ("invalid_grant", "unauthorized", "access_denied", "expired", "invalid_token"):
-                return {"ok": False, "refreshed": False, "auth": True,
-                        "error": "登录已过期，请点击重新授权", "detail": desc or err or f"HTTP {status}"}
-            return {"ok": False, "refreshed": False, "auth": False,
-                    "error": f"刷新 MiniMax 登录态失败：{desc or f'HTTP {status}'}"}
-
-        now_ts = int(time.time())
-        try:
-            expires_in = int(float(body.get("expires_in") or 0))
-        except (TypeError, ValueError):
-            expires_in = 0
-        access_token = str(body.get("access_token") or "")
-        expires_at = now_ts + expires_in if expires_in > 0 else (_jwt_exp(access_token) or (now_ts + 3600))
-        new_rt = str(body.get("refresh_token") or rt)
-        refresh_expires_at = _jwt_exp(new_rt)
-        if not refresh_expires_at:
-            try:
-                re_in = int(float(body.get("refresh_expires_in") or 0))
-            except (TypeError, ValueError):
-                re_in = 0
-            if re_in > 0:
-                refresh_expires_at = now_ts + re_in
-            else:
-                refresh_expires_at = int(acc.get("refresh_expires_at") or 0)
-        token_type = str(body.get("token_type") or acc.get("token_type") or "Bearer")
-
-        saved = False
-        if acc.get("account_id") or acc.get("dedupe_key"):
+        # 本机 MiniMax Code 客户端与账号库可能共享同一份授权：客户端续期会轮换 refresh token，
+        # 客户端先续期时先采纳它的新凭据（不论账号来源是本地导入、OAuth 还是切号写入），避免拿
+        # 已作废的 refresh token 去刷新导致 invalid_grant。
+        def _adopt_local(local_acc: dict | None) -> bool:
+            if not local_acc:
+                return False
+            la = str(local_acc.get("access_token") or "")
+            lrt = str(local_acc.get("refresh_token") or "")
+            le = int(local_acc.get("expires_at") or 0)
+            cur_exp = int(acc.get("expires_at") or 0)
+            cur_access = str(acc.get("access_token") or "")
+            cur_refresh = str(acc.get("refresh_token") or "")
+            now = int(time.time())
+            newer_expiry = le > max(cur_exp, now + 30)
+            rotated_same_expiry = (lrt and lrt != cur_refresh and le >= cur_exp and le > now + 30)
+            if not (la and la != cur_access and (newer_expiry or rotated_same_expiry)):
+                return False
+            token_type = str(local_acc.get("token_type") or "Bearer")
             conn = store.connect()
             try:
-                saved = store.update_imported_token(
+                store.update_imported_token(
                     conn, PLATFORM,
-                    {
-                        "access_token": access_token,
-                        "refresh_token": new_rt,
-                        "token_type": token_type,
-                        "expires_at": expires_at,
-                        "refresh_expires_at": refresh_expires_at,
-                        "refreshed_at": now_ts,
-                    },
+                    {"access_token": la, "refresh_token": lrt or cur_refresh,
+                     "token_type": token_type,
+                     "expires_at": le,
+                     "refresh_expires_at": int(acc.get("refresh_expires_at") or 0),
+                     "refreshed_at": now},
                     dedupe_key=acc.get("dedupe_key") or None,
                     account_id=acc.get("account_id") or None,
                 )
             finally:
                 conn.close()
-        acc.update({
-            "access_token": access_token,
-            "refresh_token": new_rt,
-            "token_type": token_type,
-            "expires_at": expires_at,
-            "refresh_expires_at": refresh_expires_at,
-        })
-        acc.pop("_refresh_failed", None)
-        mm.clear_cache()
-        return {"ok": True, "refreshed": True, "auth": False, "saved": saved, "expires_at": expires_at}
+            acc.update({
+                "access_token": la,
+                "refresh_token": lrt or cur_refresh,
+                "token_type": token_type,
+                "expires_at": le,
+            })
+            mm.clear_cache()
+            return True
+
+        def _local_candidates() -> list[dict]:
+            try:
+                from . import mm_switch
+                return mm_switch.candidate_local_accounts(acc)
+            except TypeError:
+                # 兼容只接受 force 参数的 read_local_accounts 替身。
+                try:
+                    return mm.read_local_accounts(force=True)
+                except Exception:
+                    return []
+            except Exception:
+                return []
+
+        def _matches_acc(cand: dict) -> bool:
+            if _local_record_matches_account(acc, cand):
+                return True
+            rec = cand.get("auth_raw")
+            if not isinstance(rec, dict):
+                return False
+            try:
+                cand_exp = int(cand.get("expires_at") or 0)
+                cur_exp = int(acc.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                return False
+            if cand_exp <= max(cur_exp, int(time.time()) + 30):
+                return False
+            try:
+                from . import mm_switch
+                return bool(mm_switch._record_belongs_to_account(
+                    acc, rec, str(cand.get("region") or "cn")))
+            except Exception:
+                return False
+
+        def _find_local() -> dict | None:
+            for cand in _local_candidates():
+                if _matches_acc(cand):
+                    return cand
+            return None
+
+        def _wait_for_client_refresh(seconds: float = _CLIENT_REFRESH_WAIT_SECONDS) -> dict | None:
+            deadline = time.time() + max(0.0, seconds)
+            original_access = str(acc.get("access_token") or "")
+            original_refresh = str(acc.get("refresh_token") or "")
+            while True:
+                for cand in _local_candidates():
+                    if not _matches_acc(cand):
+                        continue
+                    la = str(cand.get("access_token") or "")
+                    lr = str(cand.get("refresh_token") or "")
+                    if (la and la != original_access) or (lr and lr != original_refresh):
+                        return cand
+                if time.time() >= deadline:
+                    return None
+                time.sleep(0.25)
+
+        if _adopt_local(_find_local()):
+            return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
+        # 客户端正在运行且与本账号共享同一份凭据：续期交给客户端，避免并发轮换 refresh token。
+        try:
+            from . import mm_switch
+            shared_with_client = bool(mm_switch.shared_client_records(acc))
+            client_busy = bool(mm_switch.client_refresh_in_progress(acc))
+        except Exception:
+            shared_with_client, client_busy = False, False
+        if shared_with_client and client_busy:
+            # 官方客户端正在续期：短暂等待它落盘的新凭据并采纳，避免双方同时消费同一个 refresh token。
+            if _adopt_local(_wait_for_client_refresh()):
+                return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
+        if shared_with_client and mm.local_client_running():
+            exp = int(acc.get("expires_at") or 0)
+            if str(acc.get("access_token") or "") and (not exp or exp > time.time() + 30):
+                return {"ok": True, "refreshed": False, "auth": False,
+                        "warning": "MiniMax Code 客户端正在运行，已复用客户端登录态"}
+            return {"ok": False, "refreshed": False, "auth": False,
+                    "error": "检测到 MiniMax Code 客户端正在运行，请先退出客户端，避免并发轮换 refresh token"}
+        if shared_with_client and client_busy:
+            exp = int(acc.get("expires_at") or 0)
+            if str(acc.get("access_token") or "") and (not exp or exp > time.time() + 30):
+                return {"ok": True, "refreshed": False, "auth": False,
+                        "warning": "MiniMax Code 客户端正在续期，已复用当前登录态"}
+            return {"ok": False, "refreshed": False, "auth": False,
+                    "error": "MiniMax Code 客户端正在续期登录态，请稍后重试"}
+        if not rt:
+            return {"ok": False, "refreshed": False, "auth": True, "error": "登录已过期，请点击重新授权"}
+
+        # 官方客户端在续期期间持有 auth.lock 直到写入新凭据结束：轮换前先锁住仍持有同一份
+        # 旧令牌的客户端命名空间，整个 HTTP 续期 + 回写期间不释放，避免双方并发消费同一个
+        # refresh token；客户端此刻正续期（拿不到锁）时等待其落盘并采纳，或复用/提示。
+        old_access = str(acc.get("access_token") or "")
+        locked_paths: list[str] = []
+        client_lock_dirs: list[str] = []
+        lock_busy = False
+        try:
+            from . import mm_switch
+            locked_paths = mm_switch.shared_client_paths(acc, old_access, rt)
+            if locked_paths:
+                acquired = mm_switch.acquire_client_locks(locked_paths, timeout=0.5)
+                if acquired is None:
+                    lock_busy = True
+                else:
+                    client_lock_dirs = acquired
+        except Exception:
+            locked_paths, client_lock_dirs = [], []
+        if lock_busy:
+            if _adopt_local(_wait_for_client_refresh()):
+                return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
+            exp = int(acc.get("expires_at") or 0)
+            if str(acc.get("access_token") or "") and (not exp or exp > time.time() + 30):
+                return {"ok": True, "refreshed": False, "auth": False,
+                        "warning": "MiniMax Code 客户端正在续期，已复用当前登录态"}
+            return {"ok": False, "refreshed": False, "auth": False,
+                    "error": "MiniMax Code 客户端正在续期登录态，请稍后重试"}
+
+        try:
+            # 拿到锁后复核客户端是否刚写入新凭据（例如上一轮官方续期刚提交）。
+            if client_lock_dirs and _adopt_local(_find_local()):
+                return {"ok": True, "refreshed": True, "auth": False, "from_local": True}
+            status, body = _post_form(f"{origin}/oauth2/token", {
+                "grant_type": "refresh_token",
+                "refresh_token": rt,
+                "client_id": CLIENT_ID,
+                "scope": SCOPE,
+                "audience": AUDIENCE,
+            })
+            if status != 200 or not body.get("access_token"):
+                err = str(body.get("error") or "").lower()
+                desc = str(body.get("error_description") or body.get("message") or "")
+                if status in (400, 401) or err in ("invalid_grant", "unauthorized", "access_denied", "expired", "invalid_token"):
+                    return {"ok": False, "refreshed": False, "auth": True,
+                            "error": "登录已过期，请点击重新授权", "detail": desc or err or f"HTTP {status}"}
+                return {"ok": False, "refreshed": False, "auth": False,
+                        "error": f"刷新 MiniMax 登录态失败：{desc or f'HTTP {status}'}"}
+
+            now_ts = int(time.time())
+            try:
+                expires_in = int(float(body.get("expires_in") or 0))
+            except (TypeError, ValueError):
+                expires_in = 0
+            access_token = str(body.get("access_token") or "")
+            expires_at = now_ts + expires_in if expires_in > 0 else (_jwt_exp(access_token) or (now_ts + 3600))
+            new_rt = str(body.get("refresh_token") or rt)
+            refresh_expires_at = _jwt_exp(new_rt)
+            if not refresh_expires_at:
+                try:
+                    re_in = int(float(body.get("refresh_expires_in") or 0))
+                except (TypeError, ValueError):
+                    re_in = 0
+                if re_in > 0:
+                    refresh_expires_at = now_ts + re_in
+                else:
+                    refresh_expires_at = int(acc.get("refresh_expires_at") or 0)
+            token_type = str(body.get("token_type") or acc.get("token_type") or "Bearer")
+
+            saved = False
+            if acc.get("account_id") or acc.get("dedupe_key"):
+                conn = store.connect()
+                try:
+                    saved = store.update_imported_token(
+                        conn, PLATFORM,
+                        {
+                            "access_token": access_token,
+                            "refresh_token": new_rt,
+                            "token_type": token_type,
+                            "expires_at": expires_at,
+                            "refresh_expires_at": refresh_expires_at,
+                            "refreshed_at": now_ts,
+                        },
+                        dedupe_key=acc.get("dedupe_key") or None,
+                        account_id=acc.get("account_id") or None,
+                    )
+                finally:
+                    conn.close()
+            acc.update({
+                "access_token": access_token,
+                "refresh_token": new_rt,
+                "token_type": token_type,
+                "expires_at": expires_at,
+                "refresh_expires_at": refresh_expires_at,
+            })
+            acc.pop("_refresh_failed", None)
+            client_sync = {"ok": True, "updated": [], "errors": []}
+            try:
+                from . import mm_switch
+                align_records: list[tuple[str, str]] = []
+                try:
+                    align_records = mm_switch.alignable_client_records(
+                        acc, new_expires_ms=int(expires_at or 0) * 1000,
+                        exclude_paths=set(locked_paths))
+                except Exception:
+                    align_records = []
+                client_sync = mm_switch.push_refreshed_credentials(
+                    acc, old_access=old_access, old_refresh=rt,
+                    new_access=access_token, new_refresh=new_rt,
+                    expires_at=expires_at, token_type=token_type,
+                    held_locks=set(locked_paths), align_records=align_records)
+            except Exception as exc:
+                client_sync = {"ok": False, "updated": [], "errors": [str(exc)]}
+            mm.clear_cache()
+            result = {"ok": True, "refreshed": True, "auth": False, "saved": saved,
+                      "expires_at": expires_at, "client_sync": client_sync}
+            sync_errors = [str(x) for x in (client_sync.get("errors") or []) if x]
+            if sync_errors:
+                result["warning"] = "已续期，但回写 MiniMax Code 客户端登录态失败：" + "；".join(sync_errors[:2])
+            return result
+        finally:
+            if client_lock_dirs:
+                try:
+                    from . import mm_switch
+                    mm_switch.release_client_locks(client_lock_dirs)
+                except Exception:
+                    pass
+
+
+def _local_record_matches_account(account: dict, local: dict) -> bool:
+    """本机客户端记录是否属于该账号：UID 相同，或持有相同 access/refresh 令牌（同一份授权）。"""
+    a_uid = str((account or {}).get("uid") or "").strip()
+    l_uid = str((local or {}).get("uid") or "").strip()
+    if a_uid and l_uid and a_uid == l_uid:
+        return True
+    a_access = str((account or {}).get("access_token") or "")
+    a_refresh = str((account or {}).get("refresh_token") or "")
+    l_access = str((local or {}).get("access_token") or "")
+    l_refresh = str((local or {}).get("refresh_token") or "")
+    return bool((a_access and a_access == l_access) or (a_refresh and a_refresh == l_refresh))

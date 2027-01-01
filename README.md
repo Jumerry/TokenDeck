@@ -44,7 +44,7 @@
 |---|---|---|:---:|:---:|:---:|:---:|
 | **TRAE 国内版** | `trae_cn` | 官方 OAuth / PKCE、本机 `storage.json` 只读导入、Cockpit / JSON 导入 | ✅ | ✅ 分组与月度包 | ✅ | ✅ |
 | **WorkBuddy 系列** | `workbuddy` · `workbuddy_ai` · `codebuddy_cn` · `codebuddy` | 官方客户端共享登录文件（只读，兼容新版加密登录字段）+ OAuth / JSON / 国内版互转 | ✅ | ✅ 逐条资源到期 | ✅ | ✅ |
-| **MiniMax Code** | `minimaxcode` | 官方设备码授权、本机 `auth.json` 只读导入、Cockpit / JSON 导入 | ✅ | ✅ 额度包明细 | ✅ | ✅ |
+| **MiniMax Code** | `minimaxcode` | 官方设备码授权、粘贴 access token、本机 `auth.json` 只读导入、Cockpit / JSON 导入、多实例 | ✅ | ✅ 额度包明细 / 分页积分包 / 临期积分 | ✅ | ✅ |
 | **商汤小浣熊** | `xiaohuanxiong` | 官方网页授权（loopback 回调）、桌面端 `auth.json` / 浏览器 Cookie 只读、JSON 导入 | ⚠️ 官方验证码手动领取页（可自动打开） | ✅ 积分余额与时效 | ✅ | ✅ |
 
 - **WorkBuddy 新版客户端兼容**：官方桌面端 5.6+ 会将本地登录字段加密为 `$wbEncrypted` 信封，本工具从已安装客户端只读派生内存密钥（不落盘、不改写官方文件）解密读取；同时兼容嵌套/旧版扁平会话、企业租户请求头、按日切片额度与 `CycleResetTime` 重置时间。
@@ -79,7 +79,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | `./wool digest` | 输出账号与签到文字摘要，适合接入通知机器人 |
 | `./wool serve --port 8765` | 启动本地看板（仅监听 `127.0.0.1`） |
 | `./wool doctor` | 环境与数据自检 |
-| `python -m unittest discover -s tests -v` | 全量自动化测试（4 平台 / 7 端、兼容性、桌面自动更新与本机安全，389 个用例） |
+| `python -m unittest discover -s tests -v` | 全量自动化测试（4 平台 / 7 端、兼容性、桌面自动更新与本机安全，451 个用例） |
 | `python scripts/compat_smoke.py` | 跨平台兼容性冒烟测试（macOS / Windows / Linux 通用，零依赖，36 项检查） |
 
 ### 3. 环境变量
@@ -94,7 +94,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | `TOKENDECK_BROWSER` | Windows：设为 `1` 强制使用系统浏览器模式 | — |
 | `GITHUB_TOKEN` | 检查更新时可选附带，提升 GitHub API 配额 | — |
 
-> 调试 / 测试覆盖：`TRAE_STATE_JSON`、`CODEBUDDY_CONFIG_DIR`、`MINIMAX_AUTH_JSON`、`MINIMAX_IDENTITY_JSON`、`CODEARTS_STATE_DB`、`XIAOHUANXIONG_AUTH_JSON` 可分别覆写对应平台的本机登录态路径，便于隔离测试；`TOKENDECK_NO_BACKGROUND=1` 只启动本地 HTTP 服务、不启动后台调度。
+> 调试 / 测试覆盖：`TRAE_STATE_JSON`、`CODEBUDDY_CONFIG_DIR`、`MINIMAX_AUTH_JSON`、`MINIMAX_IDENTITY_JSON`、`MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR` / `DATA_DIR`（MiniMax 客户端数据根目录，多实例同样以 `--data-dir` 传入）、`MINIMAX_CLIENT_RUNNING`（`0/1` 覆盖客户端运行探测）、`XIAOHUANXIONG_AUTH_JSON` 可分别覆写对应平台的本机登录态路径，便于隔离测试；`TOKENDECK_NO_BACKGROUND=1` 只启动本地 HTTP 服务、不启动后台调度。
 
 ## 🖥 桌面端与发布
 

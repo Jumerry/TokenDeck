@@ -23,7 +23,7 @@ from . import apps, ospaths, proc_utils, store
 
 DEFAULT_INSTANCE_ID = "__default__"
 PLATFORMS = ("workbuddy", "codebuddy_cn", "codebuddy",
-             "trae_cn", "trae_solo_cn", "trae", "trae_solo")
+             "trae_cn", "trae_solo_cn", "trae", "trae_solo", "minimaxcode")
 _INSTANCE_LOCK = threading.RLock()
 _INSTANCE_LOCAL = threading.local()
 _LOCK_TIMEOUT = 5.0
@@ -35,6 +35,7 @@ _INSTANCE_FILES = {
     "trae_solo_cn": "trae_solo_cn_instances.json",
     "trae": "trae_instances.json",
     "trae_solo": "trae_solo_instances.json",
+    "minimaxcode": "minimax_code_instances.json",
 }
 _CONFIG_ENV = {
     "workbuddy": "WORKBUDDY_CONFIG_DIR",
@@ -154,7 +155,14 @@ def _instances_path(platform: str = "workbuddy") -> str:
 
 def _default_config_dir(platform: str = "workbuddy") -> str:
     plat = _platform(platform)
-    env = os.environ.get(_CONFIG_ENV[plat])
+    if plat == "minimaxcode":
+        # 对齐 Cockpit / 客户端 getExplicitDataDirArg 的优先级
+        for key in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "DATA_DIR"):
+            value = str(os.environ.get(key) or "").strip()
+            if value:
+                return os.path.abspath(os.path.expanduser(value))
+        return os.path.join(_home(), ".minimax")
+    env = os.environ.get(_CONFIG_ENV.get(plat) or "")
     if env:
         return os.path.abspath(os.path.expanduser(env))
     if plat == "workbuddy":
@@ -509,6 +517,18 @@ def bind_default_account(platform: str, account_id: str) -> None:
     update_instance({"id": DEFAULT_INSTANCE_ID, "bindAccountId": acc_id}, plat)
 
 
+@_synchronized
+def record_default_pid(pid, platform: str = "workbuddy") -> None:
+    """记录默认实例最近启动的客户端 PID（TRAE 切号启动后调用，用于运行中刷新保护）。"""
+    plat = _platform(platform)
+    data = _load(plat)
+    ds = data["defaultSettings"]
+    value = int(pid) if pid else None
+    ds["lastPid"] = value
+    ds["lastPidStart"] = (proc_utils.pid_start_token(value) if value else "") or None
+    _save(data, plat)
+
+
 def trae_bound_account_contexts() -> list[dict]:
     """默认实例和子实例当前绑定的 TRAE 账号及其 storage.json。"""
     out: list[dict] = []
@@ -662,10 +682,18 @@ def _launch_process(app_path: str, config_dir: str, electron_dir: str,
     if platform == "workbuddy":
         env["WORKBUDDY_CONFIG_DIR"] = config_dir
         env["WORKBUDDY_USER_DATA_DIR"] = electron_dir
+    elif platform == "minimaxcode":
+        # 客户端以 data root 隔离登录态：--data-dir / MINIMAX_DATA_DIR 指向实例目录。
+        env["MINIMAX_DATA_DIR"] = config_dir
     args = shlex.split(str(extra_args or ""))
     exe = _app_executable(app_path)
     cmd = [exe]
-    if os.name == "nt":
+    if platform == "minimaxcode":
+        if os.name == "nt":
+            cmd.extend([f"--data-dir={config_dir}", *args])
+        else:
+            cmd.extend(["--data-dir", config_dir, *args])
+    elif os.name == "nt":
         cmd.extend([f"--user-data-dir={electron_dir}", *args])
     else:
         cmd.extend(["--user-data-dir", electron_dir, *args])
@@ -701,6 +729,13 @@ def _stop_pid(pid) -> bool:
 def _bind_instance_account(platform: str, bind_id: str, config_dir: str) -> tuple[bool, bool, str]:
     """把绑定账号写入实例登录态；返回 (ok, already_current, warning)。"""
     from . import trae
+    if platform == "minimaxcode":
+        from . import mm_switch
+        res = mm_switch.switch_account(
+            bind_id, launch=False, stop_client=False, user_data_dir=config_dir)
+        if not res.get("ok"):
+            raise ValueError(res.get("error") or "绑定账号写入失败")
+        return True, bool(res.get("already_current")), ""
     if platform in trae.PLATFORMS:
         from . import accounts as accounts_mod
         from . import trae_switch
@@ -788,7 +823,16 @@ def start_instance(payload: dict, platform: str = "workbuddy") -> dict:
     os.makedirs(electron_dir, exist_ok=True)
     old_pid = item.get("lastPid")
     was_running = _pid_running(old_pid, item.get("lastPidStart"))
+    prepared = None
+    if plat == "minimaxcode" and bind_id:
+        from . import mm_switch
+        prepared = mm_switch.prepare_client_switch(str(bind_id), user_data_dir=config_dir)
+        if not prepared.get("ok"):
+            raise ValueError(prepared.get("error") or "MiniMax Code 切号准备失败")
     if was_running and not _stop_pid(old_pid):
+        if prepared:
+            from . import mm_switch
+            mm_switch.finish_client_switch(prepared)
         raise ValueError("无法停止实例旧进程，请手动退出客户端后重试")
 
     def _record_pid(value) -> None:
@@ -805,6 +849,11 @@ def start_instance(payload: dict, platform: str = "workbuddy") -> dict:
     warning = ""
     try:
         if bind_id:
+            if prepared:
+                from . import mm_switch
+                checked = mm_switch.recheck_client_switch(prepared)
+                if not checked.get("ok"):
+                    raise ValueError(checked.get("error") or "MiniMax Code 重启后复核登录态失败")
             _ok, _current, warning = _bind_instance_account(
                 plat, str(bind_id), config_dir if plat == "workbuddy" else electron_dir)
         pid = _launch_process(app_path, config_dir, electron_dir,
@@ -827,6 +876,10 @@ def start_instance(payload: dict, platform: str = "workbuddy") -> dict:
             _save(data, plat)
             raise ValueError(f"{exc}（原实例已停止，且重新拉起失败）") from exc
         raise
+    finally:
+        if prepared:
+            from . import mm_switch
+            mm_switch.finish_client_switch(prepared)
     _record_pid(pid)
     _save(data, plat)
     if plat in ("trae_cn", "trae_solo_cn", "trae", "trae_solo") and bind_id:

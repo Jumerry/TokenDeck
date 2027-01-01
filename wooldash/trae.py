@@ -466,7 +466,12 @@ def _mac_info() -> tuple[str, str, str, str]:
 
 
 def _recent_log_files(platform_id: str) -> list[str]:
-    root = os.path.join(local_storage_dir(platform_id), "logs")
+    storage_dir = local_storage_dir(platform_id)
+    roots = [
+        os.path.join(os.path.dirname(os.path.dirname(storage_dir)), "logs"),
+        os.path.join(storage_dir, "logs"),
+    ]
+    root = next((path for path in roots if os.path.isdir(path)), roots[0])
     try:
         dirs = sorted(
             [os.path.join(root, name) for name in os.listdir(root)
@@ -489,6 +494,70 @@ def _recent_log_files(platform_id: str) -> list[str]:
     return out
 
 
+def _read_storage_root(platform_id: str) -> dict:
+    path = local_storage_paths(platform_id)[0] if local_storage_paths(platform_id) else ""
+    if not path or not os.path.isfile(path):
+        return {}
+    return _read_json_file(path)
+
+
+def _valid_device_id_for(platform_id: str, value) -> str:
+    text = str(value or "").strip()
+    want = 15 if is_cn_platform(platform_id) else 19
+    if text.isdigit() and len(text) == want and not text.startswith("0"):
+        return text
+    return ""
+
+
+def _valid_machine_id_for(platform_id: str, value) -> str:
+    text = str(value or "").strip().lower()
+    want = 64 if is_cn_platform(platform_id) else 32
+    if len(text) == want and all(ch in "0123456789abcdef" for ch in text):
+        return text
+    return ""
+
+
+def _find_storage_field(obj, keys: tuple[str, ...], depth: int = 0):
+    if depth > 4:
+        return None
+    if isinstance(obj, dict):
+        for key in keys:
+            value = obj.get(key)
+            if isinstance(value, (str, int, float)) and str(value).strip():
+                return str(value).strip()
+        for value in obj.values():
+            if isinstance(value, (dict, list)):
+                found = _find_storage_field(value, keys, depth + 1)
+                if found:
+                    return found
+    elif isinstance(obj, list):
+        for value in obj[:40]:
+            if isinstance(value, (dict, list)):
+                found = _find_storage_field(value, keys, depth + 1)
+                if found:
+                    return found
+    return None
+
+
+def _device_from_storage(platform_id: str) -> str:
+    root = _read_storage_root(platform_id)
+    if not root:
+        return ""
+    value = _find_storage_field(root, (
+        "device_id", "deviceId", "x_device_id", "X-Device-Id",
+        "iCubeDeviceId", "iCubeDeviceID", "icube_device_id"))
+    return _valid_device_id_for(platform_id, value)
+
+
+def _machine_from_storage(platform_id: str) -> str:
+    root = _read_storage_root(platform_id)
+    if not root:
+        return ""
+    value = _find_storage_field(root, (
+        "machineId", "machine_id", "x_machine_id", "X-Machine-Id"))
+    return _valid_machine_id_for(platform_id, value)
+
+
 def _device_from_logs(platform_id: str) -> tuple[str, str]:
     """从最近客户端日志中提取官方会话使用的设备 ID 与型号。"""
     patterns_id = (
@@ -504,10 +573,10 @@ def _device_from_logs(platform_id: str) -> tuple[str, str]:
     )
     found_id = ""
     found_brand = ""
-    for path in _recent_log_files(platform_id):
+    for path in _recent_log_files(platform_id)[:12]:
         try:
             with open(path, "r", encoding="utf-8", errors="ignore") as fh:
-                text = fh.read(4 * 1024 * 1024)
+                text = fh.read(2 * 1024 * 1024)
         except OSError:
             continue
         if not found_id:
@@ -792,8 +861,22 @@ def _extract_account_fields(exchange: dict, user_info: dict, callback_params: di
     nick = _pick(user_info, [["Result", "ScreenName"], ["Result", "Nickname"], ["Result", "nickname"],
                              ["Result", "Name"], ["result", "nickname"], ["result", "name"],
                              ["data", "nickname"], ["data", "name"], ["nickname"], ["name"]]) or ""
+    if not uid and token:
+        try:
+            part = str(token).split(".")[1]
+            part += "=" * (-len(part) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(part.encode()).decode("utf-8"))
+            if isinstance(payload, dict):
+                data_claims = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+                uid = str(data_claims.get("id") or payload.get("userId") or payload.get("sub") or "")
+        except Exception:
+            uid = ""
+    if not uid:
+        uid = str(email) or str(nick)
+    if not uid and token:
+        uid = "token-" + hashlib.sha1(str(token).encode("utf-8")).hexdigest()[:16]
     return {"access_token": str(token), "refresh_token": str(refresh) if refresh else None,
-            "email": str(email), "uid": str(uid) if uid else str(email) or str(nick), "name": str(nick or email or "TRAE 账号")}
+            "email": str(email), "uid": str(uid), "name": str(nick or email or "TRAE 账号")}
 
 
 def _pending_dir() -> str:
@@ -1032,8 +1115,10 @@ def start_login(platform_id: str = PLATFORM) -> dict:
     verifier, challenge = _pkce()
     priv_pem, pub_pem = _device_keypair()
     log_device_id, log_device_model = _device_from_logs(plat)
-    device_id = log_device_id or _generate_device_id(bool(info.get("cn")))
-    machine_id = _generate_machine_id(bool(info.get("cn")))
+    log_device_id = _valid_device_id_for(plat, log_device_id)
+    device_id = (_device_from_storage(plat) or log_device_id
+                 or _generate_device_id(bool(info.get("cn"))))
+    machine_id = _machine_from_storage(plat) or _generate_machine_id(bool(info.get("cn")))
     device_type, brand, osver, model = _mac_info()
     login_host = _guidance_host(trace, plat)
     session: dict = {
@@ -1138,19 +1223,11 @@ def _auth_code_from_params(params: dict) -> str:
 
 
 def _callback_origin_error(session: dict, params: dict) -> str:
-    trace_param = str(params.get("loginTraceID") or params.get("loginTraceId")
-                      or params.get("login_trace_id") or params.get("trace") or "").strip()
-    if trace_param and session.get("trace") and trace_param != str(session.get("trace")):
-        return "登录回调 trace 与本次登录不匹配"
+    # 对齐 Cockpit：trace 不一致只忽略，不阻断；仅拒绝非 TRAE 官方域名的回调。
     host_param = str(params.get("loginHost") or params.get("login_host")
                      or params.get("LoginHost") or params.get("host") or "").strip()
-    if host_param:
-        origin = _origin_from_host(host_param)
-        if not origin:
-            return "登录回调域名不在 TRAE 官方域名范围内"
-        session_host = _origin_from_host(str(session.get("login_host") or ""))
-        if session_host and origin != session_host:
-            return "登录回调域名与本次登录不匹配"
+    if host_param and not _origin_from_host(host_param):
+        return "登录回调域名不在 TRAE 官方域名范围内"
     return ""
 
 
@@ -1177,9 +1254,6 @@ def _exchange_refresh_callback(platform_id: str, refresh_token: str,
     errors = []
     for origin in origins:
         headers = {"x-cloudide-token": cloudide_token or ""}
-        cookie = ""
-        if cookie:
-            headers["Cookie"] = cookie
         for path in (REFRESH_EXCHANGE, AUTH_CODE_EXCHANGE):
             try:
                 status, data = _http_json(origin + path, body, headers)
@@ -2239,7 +2313,7 @@ def _refresh_token(acc: dict, force: bool = False) -> bool:
             "token": str(acc.get("access_token") or ""),
         }
         candidates.append((REFRESH_EXCHANGE, legacy_body))
-        origins = _routing_origins(base)
+        origins = _routing_origins(base, auth=True)
         cookie = _account_cookie(base)
         proxy = _account_proxy(base)
         headers = {}
@@ -2314,7 +2388,11 @@ def _call_checkin(acc: dict, url: str, retry: bool = True) -> dict:
         if not retry or not _refresh_token(acc):
             return {"http": 401, "data": {}}
         retry = False
-    status, data = _http_json(url, {"req_source": 1}, _checkin_headers(acc), timeout=30)
+    proxy = _account_proxy(acc)
+    if proxy:
+        status, data = _http_json(url, {"req_source": 1}, _checkin_headers(acc), timeout=30, proxy=proxy)
+    else:
+        status, data = _http_json(url, {"req_source": 1}, _checkin_headers(acc), timeout=30)
     if status == 401 or data.get("code") == 1001 or data.get("code") == 4014:
         if retry and _refresh_token(acc):
             return _call_checkin(acc, url, retry=False)
@@ -2465,7 +2543,7 @@ def _trae_identity_from_product_type(pt: int | None) -> str:
 
 def _trae_plan_from_usage(usage: dict, prefer_cn: bool = True) -> str:
     """参考 Cockpit getUsageStatusFromPackList：按有效权益包 product_type 选套餐标识。"""
-    packs = usage.get("user_entitlement_pack_list") if isinstance(usage, dict) else None
+    packs = _usage_packs(usage) if isinstance(usage, dict) else None
     if not isinstance(packs, list) or not packs:
         return ""
     by_type: dict[int, dict] = {}
@@ -2513,12 +2591,32 @@ def _pay_urls(acc: dict, kind: str) -> tuple[str, str]:
 
 
 def _pay_call(acc: dict, kind: str, *, body_v1: dict, body_v2: dict) -> dict:
-    """优先调用 Cockpit 当前使用的 v1 接口，404/405 时兼容回退 v2。"""
-    url_v1, url_v2 = _pay_urls(acc, kind)
-    res = _v2_pay(acc, url_v1, body_v1)
-    if isinstance(res, dict) and res.get("__error__") == "http" and res.get("__status__") in (404, 405):
-        return _v2_pay(acc, url_v2, body_v2)
-    return res
+    """优先调用 Cockpit 当前使用的 v1 接口，404/405 时兼容回退 v2；按区域候选域名依次尝试。"""
+    name = "ide_user_ent_usage" if kind == "usage" else "ide_user_pay_status"
+    bases: list[str] = []
+    for origin in _routing_origins(acc):
+        base = str(origin or "").rstrip("/")
+        if base and base not in bases:
+            bases.append(base)
+    if not bases:
+        url_v1, url_v2 = _pay_urls(acc, kind)
+        bases = [url_v1.split("/trae/api/")[0]]
+    last: dict = {"__error__": "http", "__status__": 0, "__message__": "额度接口请求失败"}
+    for base in bases:
+        res = _v2_pay(acc, f"{base}/trae/api/v1/pay/{name}", body_v1)
+        if not (isinstance(res, dict) and res.get("__error__")):
+            return res
+        if res.get("__error__") == "auth":
+            return res
+        last = res
+    for base in bases:
+        res = _v2_pay(acc, f"{base}/trae/api/v2/pay/{name}", body_v2)
+        if not (isinstance(res, dict) and res.get("__error__")):
+            return res
+        if res.get("__error__") == "auth":
+            return res
+        last = res
+    return last
 
 
 def _v2_pay(acc: dict, url: str, body: dict, retry: bool = True) -> dict:
@@ -2538,6 +2636,9 @@ def _v2_pay(acc: dict, url: str, body: dict, retry: bool = True) -> dict:
         status, data = _http_json(url, body, _checkin_headers(acc), timeout=25)
     if not isinstance(data, dict):
         data = {}
+    if status < 300 and set(data.keys()) == {"_raw"}:
+        return {"__error__": "http", "__status__": status,
+                "__message__": "响应不是有效 JSON"}
     auth_code = _is_auth_code(data.get("code"))
     if status in (401, 403) or auth_code:
         if retry and _refresh_token(acc):
@@ -3141,6 +3242,15 @@ def _repair_idle_storage(acc: dict, storage_path: str) -> bool:
     if not acc.get("id") or not storage_path or not _idle_bound_storage(str(acc["id"]), storage_path):
         return False
     try:
+        plat = platform_of(acc)
+        default_storage = os.path.normcase(os.path.abspath(local_storage_paths(plat)[0]))
+        if os.path.normcase(os.path.abspath(storage_path)) == default_storage:
+            from . import trae_switch
+            if trae_switch._running_pids(None, plat):
+                return False
+    except Exception:
+        pass
+    try:
         with open(storage_path, "rb") as fh:
             storage_hash = hashlib.sha256(fh.read()).digest()
     except OSError:
@@ -3257,11 +3367,12 @@ def refresh_account_token(conn, acc_id: str) -> dict:
         adopted = _apply_runtime_record(acc, acc, runtime_rec)
     refreshed = False
     if not adopted and runtime_rec is None:
+        cockpit_managed = _is_cockpit_account(acc) and _cockpit_record(acc) is not None
         try:
             refreshed = bool(_refresh_token(acc, force=True))
         except Exception:
             refreshed = False
-        if not refreshed:
+        if not refreshed and not cockpit_managed:
             return {"ok": False, "platform": plat, "account_id": acc_id,
                     "error": "刷新登录凭据失败：请确认 refresh token 有效"}
     with _account_metadata_lock(str(acc_id)):
@@ -3275,10 +3386,12 @@ def refresh_account_token(conn, acc_id: str) -> dict:
         except Exception as exc:
             return {"ok": False, "platform": plat, "account_id": acc_id, "error": str(exc)[:200]}
         if login_patch.get("_login_valid") is False:
-            accounts.update_account(
-                conn, acc_id, status="invalid",
-                status_reason=str(login_patch.get("status_reason") or "登录状态校验失败，请重新登录")[:300],
-            )
+            reason = str(login_patch.get("status_reason") or "登录状态校验失败，请重新登录")[:300]
+            accounts.update_account(conn, acc_id, status="invalid", status_reason=reason,
+                                    last_error=reason)
+            return {"ok": False, "platform": plat, "account_id": acc_id,
+                    "refreshed": bool(refreshed), "token_adopted": bool(adopted),
+                    "error": reason}
     return {"ok": True, "platform": plat, "account_id": acc_id,
             "refreshed": bool(refreshed), "token_adopted": bool(adopted),
             "remaining": detail.get("total"), "total": detail.get("total_amount"),
@@ -3320,10 +3433,14 @@ def refresh_account_credits(conn, acc_id: str, acc: dict | None = None,
             detail = fetch_credits(full)
         except TraeAuthError as exc:
             now_ms = int(time.time() * 1000)
-            accounts.update_account(
-                conn, acc_id, status="invalid", last_error=str(exc)[:300],
-                status_reason=str(exc)[:300], quota_query_last_error=str(exc)[:300],
-                quota_query_last_error_at=now_ms)
+            fields = {
+                "status": "invalid", "last_error": str(exc)[:300],
+                "status_reason": str(exc)[:300], "quota_query_last_error": str(exc)[:300],
+                "quota_query_last_error_at": now_ms,
+            }
+            if extra_changed:
+                fields["extra"] = json.dumps(extra, ensure_ascii=False)
+            accounts.update_account(conn, acc_id, **fields)
             raise
         except Exception as exc:
             now_ms = int(time.time() * 1000)
@@ -3418,7 +3535,7 @@ def fetch_credits(acc: dict) -> dict:
     base_items: list[dict] = []
     bonus_items: list[dict] = []
     monthly_items: list[dict] = []
-    for pack in usage.get("user_entitlement_pack_list") or []:
+    for pack in _usage_packs(usage):
         base = pack.get("entitlement_base_info") or {}
         quota = _pack_quota(pack)
         u = pack.get("usage") or {}
@@ -3476,14 +3593,23 @@ def fetch_credits(acc: dict) -> dict:
         if m_exp:
             monthly_summary["expire_at"] = m_exp
 
-    us = usage.get("usage_summary") or {}
-    total_amount = usage.get("total_amount")
-    if total_amount is None:
-        total_amount = us.get("total_amount")
-    consumed = us.get("consumed_amount")
-    remaining = usage.get("total_balance")
-    if remaining is None:
-        remaining = usage.get("total_quota")
+    usage_roots = _usage_root_records(usage)
+    us = next((root.get("usage_summary") for root in usage_roots
+               if isinstance(root.get("usage_summary"), dict)), {}) or {}
+
+    def _usage_val(*names):
+        for root in usage_roots:
+            for name in names:
+                if root.get(name) not in (None, ""):
+                    return root.get(name)
+        for name in names:
+            if us.get(name) not in (None, ""):
+                return us.get(name)
+        return None
+
+    total_amount = _usage_val("total_amount")
+    consumed = _usage_val("consumed_amount")
+    remaining = _usage_val("total_balance", "total_quota")
     if remaining is None:
         remaining = sum(g["remaining"] for g in groups if not g["unlimited"])
     if total_amount is None:
@@ -3505,7 +3631,7 @@ def fetch_credits(acc: dict) -> dict:
         "consumed": _num(consumed),
         "plan": plan, "plan_raw": plan_raw,
         "checked_in": checked_in,
-        "expiring_soon": _num(usage.get("expiring_soon_credits") or 0),
+        "expiring_soon": _num(_usage_val("expiring_soon_credits") or 0),
         "monthly": monthly_summary,
         "groups": groups,
         "updated_at": now,

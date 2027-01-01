@@ -217,6 +217,66 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
             conn.close()
         self.assertEqual([r["action"] for r in rows], ["manual"])
 
+    def test_minimax_auto_checkin_endpoints(self) -> None:
+        code, raw = self._req("GET", "/api/minimax/auto-checkin/config")
+        self.assertEqual(code, 200)
+        body = json.loads(raw)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["config"]["window_start"], 360)
+        self.assertEqual(body["config"]["window_end"], 720)
+
+        code, raw = self._req("POST", "/api/minimax/auto-checkin/config",
+                              {"window_start": 700, "window_end": 300})
+        self.assertEqual(code, 400)
+        self.assertFalse(json.loads(raw)["ok"])
+
+        code, raw = self._req("POST", "/api/minimax/auto-checkin/config", {
+            "enabled": True, "window_start": 420, "window_end": 660,
+            "max_retries": 3, "retry_interval": 10,
+        })
+        self.assertEqual(code, 200)
+        cfg = json.loads(raw)["config"]
+        self.assertEqual(
+            (cfg["window_start"], cfg["window_end"], cfg["max_retries"], cfg["retry_interval"]),
+            (420, 660, 3, 10),
+        )
+
+        conn = store.connect()
+        try:
+            conn.execute(
+                "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name,"
+                " action, status, message, credit, duration_ms)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("2026-01-02 09:00:01", "2026-01-02", "minimaxcode", "mm-1", "MM",
+                 "auto", "success", "", 30, 150),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        code, raw = self._req("GET", "/api/minimax/auto-checkin/logs?limit=10")
+        self.assertEqual(code, 200)
+        logs = json.loads(raw)
+        self.assertTrue(logs["ok"])
+        self.assertEqual(len(logs["logs"]), 1)
+        day = logs["logs"][0]
+        self.assertEqual(day["status"], "success")
+        self.assertEqual(day["duration_ms"], 150)
+        self.assertEqual(day["success_count"], 1)
+        self.assertEqual(day["details"][0]["status"], "success")
+
+        with mock.patch.object(scheduler, "run_ro_all", return_value=[]) as run:
+            code, raw = self._req("POST", "/api/minimax/auto-checkin/run-now", {"force": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(run.called)
+        out = json.loads(raw)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["total"], 0)
+
+        code, raw = self._req("POST", "/api/minimax/auto-checkin/logs/clear", {})
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
     def test_xhx_claim_auto_open_setting_and_checkin_open_page(self) -> None:
         code, raw = self._req("GET", "/api/checkin/config")
         self.assertEqual(code, 200)

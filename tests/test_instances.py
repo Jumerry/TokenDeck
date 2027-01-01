@@ -143,7 +143,7 @@ class WorkbuddyInstanceTests(_support.IsolatedCase):
             self.assertTrue(os.path.isdir(target))
             self.assertTrue(os.path.isfile(instances._instances_path("codebuddy_cn")))
         with self.assertRaises(ValueError):
-            instances.list_instances("minimaxcode")
+            instances.list_instances("unknown_platform")
 
     def test_create_existing_mode_matches_frontend_value(self) -> None:
         existing = os.path.join(self.root, "inst-existing-ui")

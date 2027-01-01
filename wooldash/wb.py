@@ -2999,6 +2999,7 @@ def fetch_recent_credit_usage(acc: dict, platform: str) -> list[dict] | None:
 QUOTA_ALERT_CONFIG_KEY = "quota_alert_config"
 QUOTA_ALERT_STATE_KEY = "quota_alerts"
 QUOTA_ALERT_COOLDOWN = 600
+MINIMAX_QUOTA_ALERT_CONFIG_KEY = "minimax_quota_alert_config"
 
 
 def quota_alert_config(conn) -> dict:
@@ -3031,6 +3032,40 @@ def set_quota_alert_config(conn, patch: dict) -> tuple[dict | None, str | None]:
         except (TypeError, ValueError):
             return None, "threshold 需为 0–100 的整数"
     store.meta_set(conn, QUOTA_ALERT_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
+    return cfg, None
+
+
+def minimax_quota_alert_config(conn) -> dict:
+    """MiniMax Code 独立配额预警配置（对齐 Cockpit ``minimax_code_quota_alert_*``）。"""
+    from . import store
+    raw = store.meta_get(conn, MINIMAX_QUOTA_ALERT_CONFIG_KEY)
+    cfg = {"enabled": False, "threshold": 20}
+    if raw:
+        try:
+            saved = json.loads(raw)
+            if isinstance(saved, dict):
+                if "enabled" in saved:
+                    cfg["enabled"] = _as_bool(saved.get("enabled"), False)
+                if "threshold" in saved:
+                    cfg["threshold"] = int(saved.get("threshold") or 0)
+        except (TypeError, ValueError):
+            pass
+    cfg["threshold"] = max(0, min(100, int(cfg.get("threshold") or 0)))
+    return cfg
+
+
+def set_minimax_quota_alert_config(conn, patch: dict) -> tuple[dict | None, str | None]:
+    from . import store
+    cfg = minimax_quota_alert_config(conn)
+    patch = patch if isinstance(patch, dict) else {}
+    if "enabled" in patch and patch["enabled"] is not None:
+        cfg["enabled"] = _as_bool(patch["enabled"], cfg["enabled"])
+    if "threshold" in patch and patch["threshold"] is not None:
+        try:
+            cfg["threshold"] = max(0, min(100, int(patch["threshold"])))
+        except (TypeError, ValueError):
+            return None, "threshold 需为 0–100 的整数"
+    store.meta_set(conn, MINIMAX_QUOTA_ALERT_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
     return cfg, None
 
 
@@ -3069,13 +3104,68 @@ def record_dosage_notify(conn, platform: str, account_id: str, dosage) -> None:
     store.meta_set(conn, "wb_dosage_notify", json.dumps(d, ensure_ascii=False))
 
 
+def _minimax_quota_percent(quota: dict) -> float | None:
+    """MiniMax 额度明细里所有积分包的最低剩余百分比，无可用明细时退回总量口径。"""
+    if not isinstance(quota, dict):
+        return None
+    raw = quota.get("raw") if isinstance(quota.get("raw"), dict) else {}
+    packages = raw.get("packages") if isinstance(raw.get("packages"), list) else []
+    lowest: float | None = None
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        try:
+            total = float(pkg.get("total"))
+            remaining = float(pkg.get("remaining"))
+        except (TypeError, ValueError):
+            continue
+        if total <= 0 or remaining < 0:
+            continue
+        pct = remaining / total * 100.0
+        lowest = pct if lowest is None else min(lowest, pct)
+    if lowest is None:
+        # 兼容 Cockpit 原样保存的 quota_raw.data.details（granted_amount / remaining_amount）。
+        details = raw.get("details")
+        if not isinstance(details, list):
+            nested = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+            details = nested.get("details") if isinstance(nested.get("details"), list) else []
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            try:
+                total = float(detail.get("granted_amount", detail.get("grantedAmount")))
+                remaining = float(detail.get("remaining_amount", detail.get("remainingAmount")))
+            except (TypeError, ValueError):
+                continue
+            if total <= 0 or remaining < 0:
+                continue
+            pct = remaining / total * 100.0
+            lowest = pct if lowest is None else min(lowest, pct)
+    if lowest is not None:
+        return lowest
+    try:
+        total = float(quota.get("total"))
+        remaining = float(quota.get("remaining"))
+    except (TypeError, ValueError):
+        return None
+    if total <= 0 or remaining < 0:
+        return None
+    return remaining / total * 100.0
+
+
 def run_quota_alert_if_needed(conn) -> list[dict]:
-    """额度低于阈值（或 dosage notify 报警）时记录提醒，10 分钟内同一账号不重复。"""
+    """额度低于阈值（或 dosage notify 报警）时记录提醒，10 分钟内同一账号不重复。
+
+    MiniMax Code 使用独立配置与口径（对齐 Cockpit）：取所有积分明细里
+    ``remaining_amount / granted_amount`` 的最低百分比，``<=`` 阈值即触发。
+    """
     from . import store
-    cfg = quota_alert_config(conn)
-    if not cfg.get("enabled") or int(cfg.get("threshold") or 0) <= 0:
+    wb_cfg = quota_alert_config(conn)
+    mm_cfg = minimax_quota_alert_config(conn)
+    wb_on = bool(wb_cfg.get("enabled")) and int(wb_cfg.get("threshold") or 0) > 0
+    mm_on = bool(mm_cfg.get("enabled")) and int(mm_cfg.get("threshold") or 0) > 0
+    if not wb_on and not mm_on:
         return []
-    threshold = int(cfg["threshold"])
     now = int(time.time())
     try:
         sent_raw = store.meta_get(conn, "quota_alert_sent")
@@ -3093,28 +3183,53 @@ def run_quota_alert_if_needed(conn) -> list[dict]:
     alerts = []
     rows = store.load_accounts(conn)
     for platform, items in rows.items():
-        if platform not in SUPPORTED:
+        if platform == "minimaxcode":
+            if not mm_on:
+                continue
+            threshold = int(mm_cfg["threshold"])
+        elif platform in SUPPORTED:
+            if not wb_on:
+                continue
+            threshold = int(wb_cfg["threshold"])
+        else:
             continue
         for row in items:
             key = f"{platform}::{row.get('account_id')}"
             if key in sent:
                 continue
             quota = row.get("quota") if isinstance(row.get("quota"), dict) else {}
-            try:
-                remaining = float(quota.get("remaining"))
-                total = float(quota.get("total"))
-            except (TypeError, ValueError):
-                remaining = total = -1
-            percent = int(remaining * 100 / total) if total > 0 and remaining >= 0 else None
+            exact = None
+            if platform == "minimaxcode":
+                exact = _minimax_quota_percent(quota)
+                percent = int(round(exact)) if exact is not None else None
+            else:
+                try:
+                    remaining = float(quota.get("remaining"))
+                    total = float(quota.get("total"))
+                except (TypeError, ValueError):
+                    remaining = total = -1
+                if total > 0 and remaining >= 0:
+                    exact = remaining * 100 / total
+                    percent = int(exact)
+                else:
+                    percent = None
             dosage = dosage_map.get(key) if isinstance(dosage_map.get(key), dict) else {}
             code = str(dosage.get("code") or "")
-            low = percent is not None and percent < threshold
+            if platform == "minimaxcode":
+                low = exact is not None and exact <= threshold
+            else:
+                low = percent is not None and percent < threshold
             notified = bool(code) and code.upper() != "USAGE_NORMAL"
             if not low and not notified:
                 continue
             message = str(dosage.get("zh") or dosage.get("en") or "").strip()
             if not message:
-                message = f"剩余额度 {percent}% 低于阈值 {threshold}%" if percent is not None else "配额即将耗尽"
+                if platform == "minimaxcode" and exact is not None:
+                    message = f"MiniMax Code 配额即将耗尽（剩余 {exact:.1f}%）"
+                elif percent is not None:
+                    message = f"剩余额度 {percent}% 低于阈值 {threshold}%"
+                else:
+                    message = "配额即将耗尽"
             alerts.append({
                 "platform": platform,
                 "account_id": row.get("account_id"),

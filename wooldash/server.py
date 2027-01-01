@@ -381,9 +381,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/quota-alert/config":
+            plat = (qs.get("platform") or [""])[0]
             conn = store.connect()
             try:
-                self._json({"ok": True, "config": wb.quota_alert_config(conn)})
+                cfg = (wb.minimax_quota_alert_config(conn) if plat == mm.PLATFORM
+                       else wb.quota_alert_config(conn))
+                self._json({"ok": True, "config": cfg})
             finally:
                 conn.close()
             return
@@ -392,7 +395,8 @@ class Handler(BaseHTTPRequestHandler):
             conn = store.connect()
             try:
                 self._json({"ok": True, "alerts": wb.quota_alerts(conn),
-                            "config": wb.quota_alert_config(conn)})
+                            "config": wb.quota_alert_config(conn),
+                            "minimax": {"config": wb.minimax_quota_alert_config(conn)}})
             finally:
                 conn.close()
             return
@@ -522,8 +526,15 @@ class Handler(BaseHTTPRequestHandler):
                             continue
                         minute = accounts.ensure_ro_schedule(conn, plat, aid, plat_cfg)
                         schedules[f"{plat}::{aid}"] = {"minute": minute, "date": today}
+                configs = {}
+                for _plat in report.RUNTIME_PLATFORMS:
+                    try:
+                        configs[_plat] = accounts.get_checkin_config(conn, _plat)
+                    except Exception:
+                        pass
                 self._json({"stats": report.checkin_stats(conn),
                             "config": cfg,
+                            "configs": configs,
                             "accounts": [a for a in accounts.list_accounts(conn) if a.get("platform") in trae.PLATFORMS],
                             "schedules": schedules,
                             "logs": accounts.recent_logs(conn, 40)})
@@ -596,6 +607,27 @@ class Handler(BaseHTTPRequestHandler):
             conn = store.connect()
             try:
                 self._json(scheduler.trae_cn_checkin_logs(conn, max(1, min(100, limit))))
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/minimax/auto-checkin/config":
+            conn = store.connect()
+            try:
+                self._json({"ok": True,
+                            "config": accounts.get_checkin_config(conn, mm.PLATFORM)})
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/minimax/auto-checkin/logs":
+            try:
+                limit = int((qs.get("limit") or ["30"])[0])
+            except (TypeError, ValueError):
+                limit = 30
+            conn = store.connect()
+            try:
+                self._json(scheduler.minimax_checkin_logs(conn, limit))
             finally:
                 conn.close()
             return
@@ -1560,6 +1592,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if plat in trae.PLATFORMS:
                     res = trae.add_with_token(conn, plat, token)
+                elif plat == mm.PLATFORM:
+                    res = mm.add_with_token(token, str(payload.get("region") or "cn"))
                 else:
                     res = oauth_login.add_with_token(conn, plat, token)
             except Exception as exc:
@@ -1579,6 +1613,35 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
             self._json({"ok": err is None, "config": cfg, "error": err},
                        200 if err is None else 400)
+            return
+
+        if path == "/api/minimax/auto-checkin/config":
+            conn = store.connect()
+            try:
+                cfg, err = accounts.set_checkin_config(conn, payload, mm.PLATFORM)
+            finally:
+                conn.close()
+            self._json({"ok": err is None, "config": cfg, "error": err},
+                       200 if err is None else 400)
+            return
+
+        if path == "/api/minimax/auto-checkin/run-now":
+            conn = store.connect()
+            try:
+                results = scheduler.run_ro_all(conn, mm.PLATFORM, action="auto", force=True)
+            finally:
+                conn.close()
+            ok_count = sum(1 for item in results if item.get("ok"))
+            self._json({"ok": True, "status": "completed", "total": len(results),
+                        "success": ok_count, "results": results})
+            return
+
+        if path == "/api/minimax/auto-checkin/logs/clear":
+            conn = store.connect()
+            try:
+                self._json(scheduler.clear_minimax_checkin_logs(conn))
+            finally:
+                conn.close()
             return
 
         if path == "/api/trae/auto-checkin/run-now":
@@ -1611,6 +1674,17 @@ class Handler(BaseHTTPRequestHandler):
                             res = trae.refresh_all_tokens(conn, plat)
                     finally:
                         conn.close()
+                elif plat == mm.PLATFORM:
+                    if aid:
+                        res = mm.refresh_account(aid)
+                    else:
+                        res = mm.refresh_all_accounts()
+                    if res.get("ok"):
+                        conn = store.connect()
+                        try:
+                            report.sync_platform(conn, mm.PLATFORM, with_quota=False)
+                        finally:
+                            conn.close()
                 elif aid:
                     res = wb.refresh_account_token(plat, aid)
                 else:
@@ -1695,7 +1769,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/quota-alert/config":
             conn = store.connect()
             try:
-                cfg, err = wb.set_quota_alert_config(conn, payload)
+                if str(payload.get("platform") or "") == mm.PLATFORM:
+                    cfg, err = wb.set_minimax_quota_alert_config(conn, payload)
+                else:
+                    cfg, err = wb.set_quota_alert_config(conn, payload)
             finally:
                 conn.close()
             if err:
@@ -1937,6 +2014,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def _usage_credit_packages(self, platform: str, account_id: str, package_codes: list[str],
                                expired: bool, page: int, locale: str) -> None:
+        if platform == mm.PLATFORM:
+            acc = mm.find_account(account_id, force=True)
+            if not acc:
+                self._json({"ok": False, "error": "未找到该账号"}, 404)
+                return
+            res = mm.credit_packages(acc, expired=expired, page=page)
+            if res.get("error"):
+                self._json({"ok": False, "error": res["error"]}, 502)
+                return
+            self._json({"ok": True, "platform": platform, "account_id": account_id,
+                        "items": res.get("items") or [], "hasMore": bool(res.get("hasMore"))})
+            return
         acc = self._usage_account(platform, account_id)
         if not acc:
             self._json({"ok": False, "error": "未找到该账号"}, 404)
