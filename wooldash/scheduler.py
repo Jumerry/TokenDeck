@@ -167,7 +167,8 @@ def _maybe_auto_open_xhx_claim(conn, platform: str, account_id: str, res: dict,
     if not res.get("manual_required"):
         return None
     try:
-        cfg = accounts.get_checkin_config(conn)
+        # 平台设置保存的是 xiaohuanxiong 覆盖配置，须按平台读取，避免忽略平台级开关。
+        cfg = accounts.get_checkin_config(conn, xiaohuanxiong.PLATFORM)
     except Exception:
         cfg = {}
     if not cfg.get("xhx_claim_auto_open", True):

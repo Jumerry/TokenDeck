@@ -778,17 +778,31 @@ class WorkbuddyAuditRegressionTests(_support.IsolatedCase):
         self.assertTrue(res.get("rolled_back"))
 
     def test_client_process_markers_do_not_cross_products(self) -> None:
-        workbuddy = sessions._client_process_markers("workbuddy")
-        ai = sessions._client_process_markers("workbuddy_ai")
-        cn = sessions._client_process_markers("codebuddy_cn")
-        intl = sessions._client_process_markers("codebuddy")
-        self.assertIn("/applications/workbuddy.app/", workbuddy)
-        self.assertNotIn("/applications/workbuddy.app/", ai)
-        self.assertIn("/applications/workbuddy ai.app/", ai)
-        self.assertNotIn("/applications/codebuddy.app/", cn)
-        self.assertIn("/applications/workbuddy code cn.app/", cn)
-        self.assertIn("/applications/codebuddy.app/", intl)
-        self.assertNotIn("/applications/workbuddy code cn.app/", intl)
+        with mock.patch.object(sessions, "_configured_app_path", return_value=""), \
+                mock.patch.object(sessions.os, "name", "posix"):
+            workbuddy = sessions._client_process_markers("workbuddy")
+            ai = sessions._client_process_markers("workbuddy_ai")
+            cn = sessions._client_process_markers("codebuddy_cn")
+            intl = sessions._client_process_markers("codebuddy")
+            self.assertIn("/applications/workbuddy.app/", workbuddy)
+            self.assertNotIn("/applications/workbuddy.app/", ai)
+            self.assertIn("/applications/workbuddy ai.app/", ai)
+            self.assertNotIn("/applications/codebuddy.app/", cn)
+            self.assertIn("/applications/workbuddy code cn.app/", cn)
+            self.assertIn("/applications/codebuddy.app/", intl)
+            self.assertNotIn("/applications/workbuddy code cn.app/", intl)
+        with mock.patch.object(sessions, "_configured_app_path", return_value=""), \
+                mock.patch.object(sessions.os, "name", "nt"):
+            workbuddy = sessions._client_process_markers("workbuddy")
+            ai = sessions._client_process_markers("workbuddy_ai")
+            cn = sessions._client_process_markers("codebuddy_cn")
+            intl = sessions._client_process_markers("codebuddy")
+            self.assertIn("workbuddy.exe", workbuddy)
+            self.assertNotIn("workbuddy.exe", ai)
+            self.assertIn("workbuddy ai.exe", ai)
+            self.assertNotIn("codebuddy.exe", cn)
+            self.assertIn("workbuddy code cn.exe", cn)
+            self.assertNotIn("workbuddy code cn.exe", intl)
 
 
 if __name__ == "__main__":

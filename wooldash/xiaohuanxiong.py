@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import glob
 import hashlib
+import html
 import json
 import os
 import platform
@@ -1036,20 +1037,50 @@ def _identity_for_account(account_id: str) -> tuple[str, str]:
 
 
 def _persist_account(acc: dict) -> None:
+    """保存/更新导入副本：复用已有行的去重键与规范账号 ID，并保留已有 extra 元数据。"""
     try:
         from . import store
         conn = store.connect()
         try:
+            rows = store.imported_accounts(conn, PLATFORM)
+            uid = str(acc.get("uid") or acc.get("id") or "").strip()
+            aid = str(acc.get("id") or acc.get("uid") or "").strip()
+            dkey = str(acc.get("dedupe_key") or "").strip()
+            subj = subject_of(acc)
+            target = None
+            if dkey:
+                target = next((r for r in rows if str(r.get("dedupe_key") or "") == dkey), None)
+            if target is None:
+                target = next((r for r in rows
+                               if (aid and str(r.get("account_id") or "") == aid)
+                               or (uid and str(r.get("uid") or "") == uid)), None)
+            if target is None and subj:
+                def _row_subject(r: dict) -> str:
+                    return (_jwt_subject(r.get("access_token") or "")
+                            or _jwt_subject(r.get("refresh_token") or ""))
+                target = next((r for r in rows if _row_subject(r) == subj), None)
+            t_aid = str((target or {}).get("account_id") or "").strip()
+            t_uid = str((target or {}).get("uid") or "").strip()
+            # 已有行保存了数值规范账号 ID 时保留；旧行仍是 JWT sub 时允许升级为数值 ID。
+            account_id = t_aid if (t_aid and t_aid != subj) else (aid or t_aid or uid)
+            save_uid = t_uid if (t_uid and t_uid != subj) else (uid or t_uid or account_id)
+            dedupe_key = str((target or {}).get("dedupe_key") or dkey or save_uid or account_id)
+            old_extra = (target or {}).get("extra")
+            extra = dict(old_extra) if isinstance(old_extra, dict) else {}
+            extra.update({
+                "region": "cn",
+                "source": str(acc.get("source") or extra.get("source") or "local"),
+            })
             store.save_imported_account(conn, PLATFORM, {
-                "dedupe_key": str(acc.get("dedupe_key") or acc.get("uid") or acc.get("id") or ""),
-                "account_id": str(acc.get("id") or acc.get("uid") or ""),
-                "uid": str(acc.get("uid") or acc.get("id") or ""),
-                "name": str(acc.get("name") or ""),
-                "email": str(acc.get("email") or ""),
+                "dedupe_key": dedupe_key,
+                "account_id": account_id,
+                "uid": save_uid,
+                "name": str(acc.get("name") or (target or {}).get("name") or ""),
+                "email": str(acc.get("email") or (target or {}).get("email") or ""),
                 "access_token": str(acc.get("access_token") or ""),
                 "refresh_token": str(acc.get("refresh_token") or ""),
                 "token_type": "Bearer",
-                "extra": {"region": "cn", "source": str(acc.get("source") or "local")},
+                "extra": extra,
                 "expires_at": int(acc.get("expires_at") or 0),
                 "refresh_expires_at": int(acc.get("refresh_expires_at") or 0),
             })
@@ -1204,11 +1235,11 @@ def _refresh_token(acc: dict, force: bool = False) -> dict:
             return {"ok": False, "auth": False, "error": f"小浣熊登录续期失败（网络）：{exc}"}
         if not isinstance(payload, dict):
             return {"ok": False, "auth": False, "error": "小浣熊登录续期响应格式异常"}
-        if payload.get("code") not in (None, 0, "0"):
-            msg = str(payload.get("message") or f"code={payload.get('code')}")
+        if payload.get("code") not in (None, 0, "0") or payload.get("success") is False:
+            msg = str(payload.get("message") or payload.get("msg") or f"code={payload.get('code')}")
             auth = _refresh_auth_error(msg, payload.get("code"))
             return {"ok": False, "auth": auth, "error": f"小浣熊登录续期失败：{msg}"}
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         new_tok = _clean_token(data.get("access_token") or data.get("accessToken"))
         if not new_tok:
             return {"ok": False, "auth": False, "error": "小浣熊登录续期响应缺少 access_token"}
@@ -1407,10 +1438,17 @@ def _send_once(acc: dict, method: str, url: str, data, timeout: int, heartbeat: 
         return {"ok": False, "auth": False, "code": 0, "message": f"网络请求失败：{exc}"}
     if not isinstance(payload, dict):
         return {"ok": False, "auth": False, "code": status, "message": "返回格式异常", "raw": {}}
-    err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
-    code = payload.get("code", err.get("code"))
-    msg = str(payload.get("message") or err.get("message") or payload.get("msg") or "")
+    raw_error = payload.get("error")
+    err = raw_error if isinstance(raw_error, dict) else {}
+    code = payload.get("code")
+    if code is None:
+        code = err.get("code")
+    raw_error_text = raw_error.strip() if isinstance(raw_error, str) else ""
+    if code is None and raw_error_text:
+        code = raw_error_text
     code_s = str(code) if code is not None else ""
+    err_text = raw_error_text if raw_error_text and raw_error_text != code_s else ""
+    msg = str(payload.get("message") or err.get("message") or err_text or payload.get("msg") or "")
     if code_s == "AGREEMENT_REQUIRED":
         return {"ok": False, "auth": False, "code": code, "message": msg or "请先在小浣熊客户端或网页版同意 RaccoonWork 服务条款", "raw": payload}
     if code_s == "AUTH_ACCOUNT_DISABLED":
@@ -2294,7 +2332,8 @@ def claim_api_request(key: str, path: str, body: dict | None = None) -> dict:
         return {"ok": False, "error": "未找到该账号的登录凭据，请打开商汤小浣熊客户端重新登录"}
     ens = _ensure_token(acc)
     if not ens.get("ok"):
-        return {"ok": False, "error": ens.get("error") or "小浣熊登录已过期，请重新登录或重新授权"}
+        return {"ok": False, "auth": bool(ens.get("auth")), "auth_failed": bool(ens.get("auth")),
+                "error": ens.get("error") or "小浣熊登录已过期，请重新登录或重新授权"}
     data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
     url = ORIGIN + api_path
     res = _send_once(acc, "POST", url, data, 30, False)
@@ -2414,12 +2453,16 @@ _LOGIN_TTL = 600
 
 def _login_cleanup() -> None:
     now = time.time()
+    stale: list[dict] = []
     with _LOGIN_LOCK:
-        stale = [lid for lid, sess in _LOGIN_SESSIONS.items()
-                 if now - float(sess.get("created") or 0) > _LOGIN_TTL]
-        for lid in stale:
-            sess = _LOGIN_SESSIONS.pop(lid, None)
-            _close_login_server(sess)
+        for lid, sess in list(_LOGIN_SESSIONS.items()):
+            if now - float(sess.get("created") or 0) > _LOGIN_TTL:
+                removed = _LOGIN_SESSIONS.pop(lid, None)
+                if removed is not None:
+                    stale.append(removed)
+    # 不在持锁期间 shutdown，避免阻塞其它登录/轮询请求。
+    for sess in stale:
+        _close_login_server(sess)
 
 
 def _close_login_server(sess: dict | None) -> None:
@@ -2441,14 +2484,8 @@ def _close_login_server(sess: dict | None) -> None:
 def _fetch_profile(token: str) -> dict:
     """用刚拿到的桌面 token 读取小浣熊用户信息（best effort）。"""
     url = ORIGIN + "/api/web/auth/v1/user_info"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-        "User-Agent": _UA_DESKTOP,
-        "X-Client-Name": "raccoon-work",
-        "X-Client-Platform": f"desktop-{_os_name()}",
-        "X-Client-Version": CLIENT_VERSION,
-    }
+    headers = _headers({"access_token": token, "source": "local"})
+    headers["Accept"] = "application/json"
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=15, context=_ssl_ctx()) as r:
@@ -2575,11 +2612,11 @@ def _make_callback_handler(session: dict):
             qs = urllib.parse.parse_qs(parsed.query)
             code = (qs.get("code") or [""])[0].strip()
             got_state = (qs.get("state") or [""])[0].strip()
-            if not code or got_state != state:
+            if not code or not got_state or not secrets.compare_digest(got_state, state):
                 session["status"] = "error"
                 session["error"] = "登录回调校验失败（state 不匹配或缺少授权码），请重新发起登录"
-                _close_login_server(session)
                 self._send(400, "<h3>登录校验失败</h3><p>请回到 TokenDeck 重新发起登录。</p>")
+                _close_login_server(session)
                 return
             session["status"] = "exchanging"
             res = _exchange_web_code(code, expected_account_id=session.get("reauth_account_id"))
@@ -2596,7 +2633,7 @@ def _make_callback_handler(session: dict):
                 session["error"] = res.get("error") or "登录失败，请回到 TokenDeck 重试"
                 self._send(400, "<!doctype html><meta charset='utf-8'><title>登录失败</title>"
                                 "<body style='font-family:-apple-system,sans-serif;padding:48px;text-align:center'>"
-                                "<h2>登录失败</h2><p>" + str(session["error"]).replace("<", "&lt;") + "</p></body>")
+                                "<h2>登录失败</h2><p>" + html.escape(str(session["error"])) + "</p></body>")
             _close_login_server(session)
 
     return Handler
@@ -2631,30 +2668,42 @@ def start_login(reauth_account_id: str | None = None) -> dict:
 
 def poll_login(login_id: str) -> dict:
     _login_cleanup()
+    lid = str(login_id or "")
+    do_sync = False
     with _LOGIN_LOCK:
-        sess = _LOGIN_SESSIONS.get(str(login_id or ""))
-    if not sess:
-        return {"status": "expired", "error": "登录会话已失效，请重新发起登录"}
-    status = sess.get("status")
+        sess = _LOGIN_SESSIONS.get(lid)
+        if not sess:
+            return {"status": "expired", "error": "登录会话已失效，请重新发起登录"}
+        status = sess.get("status")
+        acc = dict(sess.get("result") or {}) if status == "done" else {}
+        if status == "done" and not sess.get("synced") and not sess.get("syncing"):
+            sess["syncing"] = True
+            do_sync = True
+        error = sess.get("error") or ""
+        created = float(sess.get("created") or 0)
     if status == "done":
-        acc = sess.get("result") or {}
-        if not sess.get("synced"):
-            sess["synced"] = True
+        if do_sync:
+            synced_ok = False
             try:
                 from . import report, store
                 conn = store.connect()
                 try:
-                    report.sync_platform(conn, PLATFORM, with_quota=True, refresh_status=True)
+                    synced = report.sync_platform(conn, PLATFORM, with_quota=True, refresh_status=True)
+                    synced_ok = isinstance(synced, dict) and synced.get("ok") is not False
                 finally:
                     conn.close()
             except Exception:
-                pass
+                synced_ok = False
+            with _LOGIN_LOCK:
+                if _LOGIN_SESSIONS.get(lid) is sess:
+                    if synced_ok:
+                        sess["synced"] = True
+                    sess["syncing"] = False
         return {"status": "done", "account_id": acc.get("id"), "uid": acc.get("uid"),
                 "name": acc.get("name"), "expires_at": acc.get("expires_at")}
     if status == "error":
-        err = sess.get("error") or "登录失败，请重试"
-        return {"status": "error", "error": err}
-    if time.time() - float(sess.get("created") or 0) > _LOGIN_TTL:
+        return {"status": "error", "error": error or "登录失败，请重试"}
+    if time.time() - created > _LOGIN_TTL:
         return {"status": "expired", "error": "登录超时，请重新发起登录"}
     return {"status": "pending", "interval_seconds": 1.5}
 

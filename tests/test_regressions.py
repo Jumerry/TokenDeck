@@ -695,5 +695,380 @@ class XhxClaimAutoOpenTests(_support.IsolatedCase):
                 os.environ["TOKENDECK_NO_BACKGROUND"] = old_env
 
 
+class XiaohuanxiongAuditTests(_support.IsolatedCase):
+    ACC = {"id": "7022830", "uid": "7022830", "name": "小浣熊 A",
+           "access_token": "tok", "refresh_token": "rt", "source": "local"}
+
+    def test_platform_checkin_setting_controls_auto_open(self) -> None:
+        conn = store.connect()
+        try:
+            acc = {"id": "7022830", "name": "小浣熊 A",
+                   "access_token": "tok", "refresh_token": "rt"}
+            res = {"ok": True, "status": "inactive", "active": False,
+                   "manual_required": True, "credit": None,
+                   "message": xiaohuanxiong.MANUAL_CLAIM_MSG}
+            cfg, err = accounts.set_checkin_config(conn, {
+                "enabled": True, "window_start": 0, "window_end": 1440,
+                "xhx_claim_auto_open": False,
+            }, "xiaohuanxiong")
+            self.assertIsNone(err, cfg)
+            self.assertTrue(accounts.get_checkin_config(conn)["xhx_claim_auto_open"])
+            self.assertFalse(
+                accounts.get_checkin_config(conn, "xiaohuanxiong")["xhx_claim_auto_open"])
+            opened: list[str] = []
+            with mock.patch.object(xiaohuanxiong, "find_account", return_value=acc), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})), \
+                    mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+                scheduler._maybe_auto_open_xhx_claim(
+                    conn, "xiaohuanxiong", "7022830", dict(res))
+            self.assertEqual(opened, [])
+
+            accounts.set_checkin_config(conn, {"xhx_claim_auto_open": False})
+            cfg2, err2 = accounts.set_checkin_config(conn, {
+                "enabled": True, "window_start": 0, "window_end": 1440,
+                "xhx_claim_auto_open": True,
+            }, "xiaohuanxiong")
+            self.assertIsNone(err2, cfg2)
+            xiaohuanxiong.reset_auto_open_state()
+            with mock.patch.object(xiaohuanxiong, "find_account", return_value=acc), \
+                    mock.patch.object(apps, "open_url",
+                                      side_effect=lambda url: (opened.append(url) or {"ok": True})), \
+                    mock.patch.object(xiaohuanxiong, "runtime_port", return_value=8765):
+                out = dict(res)
+                scheduler._maybe_auto_open_xhx_claim(
+                    conn, "xiaohuanxiong", "7022830", out)
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(out.get("claim_auto_opened"))
+            self.assertTrue(out.get("claim_key"))
+        finally:
+            conn.close()
+
+    def test_persist_account_keeps_existing_row_and_extra(self) -> None:
+        future = int(time.time()) + 3600
+        tok_old = _support.fake_jwt({"sub": "pu-xhx-1", "exp": future})
+        tok_new = _support.fake_jwt({"sub": "pu-xhx-1", "exp": future + 600})
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "xiaohuanxiong", {
+                "dedupe_key": "7022830", "account_id": "7022830", "uid": "7022830",
+                "name": "Old", "email": "", "access_token": tok_old,
+                "refresh_token": "rt-1", "token_type": "Bearer",
+                "extra": {"region": "cn", "source": "local", "checkin_streak": 4},
+                "expires_at": future, "refresh_expires_at": future + 86400,
+            })
+            xiaohuanxiong._persist_account({
+                "id": "7022830", "uid": "7022830", "dedupe_key": "pu-xhx-1",
+                "name": "New", "email": "n@example.test", "access_token": tok_new,
+                "refresh_token": "rt-2", "expires_at": future + 600,
+                "refresh_expires_at": future + 86400, "source": "local",
+            })
+            rows = store.imported_accounts(conn, "xiaohuanxiong")
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["dedupe_key"], "7022830")
+            self.assertEqual(row["account_id"], "7022830")
+            self.assertEqual(row["uid"], "7022830")
+            self.assertEqual(row["access_token"], tok_new)
+            self.assertEqual((row.get("extra") or {}).get("checkin_streak"), 4)
+            self.assertEqual((row.get("extra") or {}).get("source"), "local")
+
+            # 合并账号 uid 等于 JWT sub 时按 subject 命中，仍保留数值规范 ID
+            xiaohuanxiong._persist_account({
+                "id": "pu-xhx-1", "uid": "pu-xhx-1", "dedupe_key": "pu-xhx-1",
+                "name": "Sub", "access_token": tok_new, "refresh_token": "rt-3",
+                "expires_at": future + 600, "source": "local",
+            })
+            rows2 = store.imported_accounts(conn, "xiaohuanxiong")
+            self.assertEqual(len(rows2), 1)
+            self.assertEqual(rows2[0]["account_id"], "7022830")
+            self.assertEqual(rows2[0]["uid"], "7022830")
+            self.assertEqual(rows2[0]["dedupe_key"], "7022830")
+
+            # 旧行只有 JWT sub 时，OAuth 返回数值 UID 后可升级规范 ID 且不新增重复行
+            tok_sub = _support.fake_jwt({"sub": "pu-xhx-2", "exp": future})
+            store.save_imported_account(conn, "xiaohuanxiong", {
+                "dedupe_key": "pu-xhx-2", "account_id": "pu-xhx-2", "uid": "pu-xhx-2",
+                "name": "SubOnly", "access_token": tok_sub, "refresh_token": "rt-s",
+                "extra": {"region": "cn", "source": "web"},
+                "expires_at": future,
+            })
+            xiaohuanxiong._persist_account({
+                "id": "888001", "uid": "888001", "dedupe_key": "888001",
+                "name": "Numeric", "access_token": tok_sub, "refresh_token": "rt-s2",
+                "expires_at": future, "source": "local",
+            })
+            rows3 = store.imported_accounts(conn, "xiaohuanxiong")
+            self.assertEqual(len(rows3), 2)
+            row3 = next(r for r in rows3 if r["dedupe_key"] == "pu-xhx-2")
+            self.assertEqual(row3["account_id"], "888001")
+            self.assertEqual(row3["uid"], "888001")
+            self.assertEqual((row3.get("extra") or {}).get("source"), "local")
+            self.assertEqual((row3.get("extra") or {}).get("checkin_streak"), None)
+        finally:
+            conn.close()
+
+    def test_send_once_string_error_envelopes(self) -> None:
+        class Resp:
+            status = 200
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(self._payload).encode("utf-8")
+
+        acc = {"id": "x1", "uid": "u1", "access_token": "tok", "source": "local"}
+        with mock.patch.object(xiaohuanxiong.urllib.request, "urlopen",
+                               return_value=Resp({"error": "AGREEMENT_REQUIRED"})):
+            res = xiaohuanxiong._send_once(
+                acc, "GET", "https://xiaohuanxiong.com/x", None, 5, False)
+        self.assertFalse(res["ok"])
+        self.assertIn("服务条款", res["message"])
+        with mock.patch.object(xiaohuanxiong.urllib.request, "urlopen",
+                               return_value=Resp({"error": "AUTH_UNAUTHORIZED"})):
+            res2 = xiaohuanxiong._send_once(
+                acc, "GET", "https://xiaohuanxiong.com/x", None, 5, False)
+        self.assertTrue(res2.get("auth"))
+        with mock.patch.object(xiaohuanxiong.urllib.request, "urlopen",
+                               return_value=Resp({"code": None,
+                                                  "error": {"code": "200003", "message": "expired"}})):
+            res2n = xiaohuanxiong._send_once(
+                acc, "GET", "https://xiaohuanxiong.com/x", None, 5, False)
+        self.assertTrue(res2n.get("auth"))
+        with mock.patch.object(xiaohuanxiong.urllib.request, "urlopen",
+                               return_value=Resp({"code": 0, "data": {"ok": 1}, "error": ""})):
+            res3 = xiaohuanxiong._send_once(
+                acc, "GET", "https://xiaohuanxiong.com/x", None, 5, False)
+        self.assertTrue(res3["ok"])
+        self.assertEqual(res3["data"], {"ok": 1})
+
+    def test_fetch_profile_uses_desktop_client_headers(self) -> None:
+        captured = {}
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps({"data": {"id": "u-1", "name": "N"}}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=15, context=None):
+            captured["headers"] = {str(k).lower(): str(v) for k, v in req.header_items()}
+            return Resp()
+
+        with mock.patch.object(xiaohuanxiong.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            info = xiaohuanxiong._fetch_profile("tok-xyz")
+        self.assertEqual(info["uid"], "u-1")
+        h = captured["headers"]
+        self.assertEqual(h.get("authorization"), "Bearer tok-xyz")
+        self.assertEqual(h.get("x-client-name"), "@raccoon/office-desktop")
+        self.assertEqual(
+            h.get("x-client-platform"),
+            f"desktop-{xiaohuanxiong._os_name()}-{xiaohuanxiong._arch_name()}")
+        self.assertEqual(h.get("x-client-version"), xiaohuanxiong.CLIENT_VERSION)
+        self.assertIn("x-stainless-lang", h)
+
+    def test_poll_login_retries_sync_after_failure(self) -> None:
+        session = {"id": "login-sync", "state": "s" * 64, "status": "done",
+                   "reauth_account_id": "", "created": time.time(),
+                   "result": {"id": "7022830", "uid": "7022830", "name": "A", "expires_at": 1},
+                   "error": "", "server": None, "synced": False}
+        xiaohuanxiong._LOGIN_SESSIONS["login-sync"] = session
+        try:
+            with mock.patch.object(report, "sync_platform",
+                                   side_effect=[RuntimeError("boom"), {"ok": True}]) as sync:
+                first = xiaohuanxiong.poll_login("login-sync")
+                self.assertEqual(first.get("status"), "done")
+                self.assertFalse(session.get("synced"))
+                self.assertFalse(session.get("syncing"))
+                second = xiaohuanxiong.poll_login("login-sync")
+                self.assertEqual(second.get("status"), "done")
+                self.assertTrue(session.get("synced"))
+                third = xiaohuanxiong.poll_login("login-sync")
+                self.assertEqual(third.get("status"), "done")
+            self.assertEqual(sync.call_count, 2)
+        finally:
+            xiaohuanxiong._LOGIN_SESSIONS.pop("login-sync", None)
+
+    def test_json_import_keeps_newer_existing_session(self) -> None:
+        future = int(time.time()) + 3600
+        new_tok = _support.fake_jwt({"sub": "pu-xhx-imp", "exp": future + 600})
+        old_tok = _support.fake_jwt({"sub": "pu-xhx-imp", "exp": future})
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "xiaohuanxiong", {
+                "dedupe_key": "7022830", "account_id": "7022830", "uid": "7022830",
+                "name": "Newer", "email": "", "access_token": new_tok,
+                "refresh_token": "rt-new", "token_type": "Bearer",
+                "extra": {"region": "cn", "source": "local", "checkin_streak": 5},
+                "expires_at": future + 600, "refresh_expires_at": future + 86400,
+            })
+            with mock.patch.object(transfer, "_refresh_direct_after_import",
+                                   return_value={"refreshed": False, "accounts": 0,
+                                                 "available": 0, "invalid": 0, "failed": 0}):
+                res = transfer.import_payload(conn, "xiaohuanxiong", {
+                    "accounts": [{
+                        "access_token": old_tok, "refresh_token": "rt-old",
+                        "expires_at": future, "source": "web",
+                    }]})
+            self.assertTrue(res.get("ok"), res)
+            self.assertEqual(res.get("kept"), 1, res)
+            self.assertEqual(res.get("updated"), 0)
+            rows = store.imported_accounts(conn, "xiaohuanxiong")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["access_token"], new_tok)
+            self.assertEqual(rows[0]["refresh_token"], "rt-new")
+            self.assertEqual((rows[0].get("extra") or {}).get("checkin_streak"), 5)
+        finally:
+            conn.close()
+
+    def test_local_import_upgrades_sub_row_without_duplicate(self) -> None:
+        future = int(time.time()) + 3600
+        tok = _support.fake_jwt({"sub": "pu-xhx-local", "exp": future})
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "xiaohuanxiong", {
+                "dedupe_key": "pu-xhx-local", "account_id": "pu-xhx-local",
+                "uid": "pu-xhx-local", "name": "SubOnly", "email": "",
+                "access_token": tok, "refresh_token": "rt-1", "token_type": "Bearer",
+                "extra": {"region": "cn", "source": "web", "checkin_streak": 2},
+                "expires_at": future, "refresh_expires_at": future + 86400,
+            })
+            local_acc = {"id": "pu-xhx-local", "uid": "pu-xhx-local",
+                         "account_id": "pu-xhx-local", "dedupe_key": "pu-xhx-local",
+                         "name": "Local", "access_token": tok, "refresh_token": "rt-1",
+                         "expires_at": future, "refresh_expires_at": future + 86400,
+                         "source": "local"}
+            canon = {"id": "7022830", "uid": "7022830", "subject": "pu-xhx-local",
+                     "name": "Canon", "access_token": tok}
+            with mock.patch.object(transfer, "_direct_accounts", return_value=[dict(local_acc)]), \
+                    mock.patch.object(xiaohuanxiong, "read_accounts", return_value=[dict(canon)]), \
+                    mock.patch.object(transfer, "_refresh_direct_after_import",
+                                      return_value={"refreshed": False, "accounts": 1,
+                                                    "available": 1, "invalid": 0, "failed": 0}), \
+                    mock.patch.object(store, "load_accounts",
+                                      return_value={"xiaohuanxiong": [{"account_id": "7022830", "name": "Canon"}]}):
+                res = transfer._import_direct(conn, "xiaohuanxiong")
+            self.assertTrue(res.get("ok"), res)
+            rows = store.imported_accounts(conn, "xiaohuanxiong")
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["dedupe_key"], "pu-xhx-local")
+            self.assertEqual(row["account_id"], "7022830")
+            self.assertEqual(row["uid"], "7022830")
+            self.assertEqual((row.get("extra") or {}).get("checkin_streak"), 2)
+        finally:
+            conn.close()
+
+    def test_refresh_token_accepts_top_level_tokens_and_success_false(self) -> None:
+        class Resp:
+            status = 200
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(self._payload).encode("utf-8")
+
+        acc = {"id": "xhx-r1", "uid": "xhx-r1", "access_token": "old-tok",
+               "refresh_token": "rt-old", "source": "local", "expires_at": 1}
+        with mock.patch.object(xiaohuanxiong.urllib.request, "urlopen",
+                               return_value=Resp({"access_token": "new-tok",
+                                                  "refresh_token": "rt-new",
+                                                  "expires_in": 3600})), \
+                mock.patch.object(xiaohuanxiong, "_persist_account") as persist:
+            res = xiaohuanxiong._refresh_token(acc, force=True)
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(acc["access_token"], "new-tok")
+        self.assertEqual(acc["refresh_token"], "rt-new")
+        self.assertGreater(acc["expires_at"], int(time.time()))
+        persist.assert_called_once()
+
+        acc2 = {"id": "xhx-r2", "uid": "xhx-r2", "access_token": "old-tok",
+                "refresh_token": "rt-old", "source": "local", "expires_at": 1}
+        with mock.patch.object(xiaohuanxiong.urllib.request, "urlopen",
+                               return_value=Resp({"success": False, "code": 401,
+                                                  "message": "refresh token expired"})):
+            res2 = xiaohuanxiong._refresh_token(acc2, force=True)
+        self.assertFalse(res2.get("ok"))
+        self.assertTrue(res2.get("auth"))
+
+    def test_loopback_login_callback_flow_and_state_check(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        started = xiaohuanxiong.start_login()
+        self.assertTrue(started.get("ok"), started)
+        lid = started["login_id"]
+        sess = xiaohuanxiong._LOGIN_SESSIONS[lid]
+        try:
+            port = sess["server"].server_address[1]
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/auth/callback?code=x&state=bad", timeout=5)
+            self.assertEqual(cm.exception.code, 400)
+            self.assertEqual(sess.get("status"), "error")
+            self.assertIn("state", sess.get("error") or "")
+        finally:
+            xiaohuanxiong.cancel_login(lid)
+            xiaohuanxiong._LOGIN_SESSIONS.pop(lid, None)
+
+        started2 = xiaohuanxiong.start_login()
+        lid2 = started2["login_id"]
+        sess2 = xiaohuanxiong._LOGIN_SESSIONS[lid2]
+        try:
+            port2 = sess2["server"].server_address[1]
+            account = {"id": "7022830", "uid": "7022830", "name": "回调账号",
+                       "access_token": "tok-cb", "refresh_token": "rt-cb",
+                       "expires_at": int(time.time()) + 3600}
+            with mock.patch.object(xiaohuanxiong, "_exchange_web_code",
+                                   return_value={"ok": True, "account": account}) as exchange:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port2}/auth/callback"
+                        f"?code=code-1&state={sess2['state']}", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = resp.read().decode("utf-8")
+                self.assertIn("登录成功", body)
+            exchange.assert_called_once_with("code-1", expected_account_id="")
+            self.assertEqual(sess2.get("status"), "done")
+            with mock.patch.object(report, "sync_platform", return_value={"ok": True}) as sync:
+                polled = xiaohuanxiong.poll_login(lid2)
+            self.assertEqual(polled.get("status"), "done")
+            self.assertEqual(polled.get("account_id"), "7022830")
+            self.assertEqual(sync.call_count, 1)
+        finally:
+            xiaohuanxiong.cancel_login(lid2)
+            xiaohuanxiong._LOGIN_SESSIONS.pop(lid2, None)
+
+    def test_claim_api_request_marks_expired_session(self) -> None:
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=dict(self.ACC)):
+            key = xiaohuanxiong.create_claim_session("7022830")["key"]
+        with mock.patch.object(xiaohuanxiong, "find_account", return_value=dict(self.ACC)), \
+                mock.patch.object(xiaohuanxiong, "_ensure_token",
+                                  return_value={"ok": False, "auth": True, "error": "已过期"}):
+            res = xiaohuanxiong.claim_api_request(
+                key, "/api/web/points/v2/daily-claim/prepare", {})
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("auth"))
+        self.assertTrue(res.get("auth_failed"))
+
+
 if __name__ == "__main__":
     unittest.main()

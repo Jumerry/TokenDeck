@@ -1080,6 +1080,13 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
             old = next((r for r in existing_rows
                         if str(r.get("uid") or "") == uid or str(r.get("dedupe_key") or "") == uid
                         or str(r.get("account_id") or "") == aid), None)
+            if old is None and platform == xhx_mod.PLATFORM:
+                subj = xhx_mod.subject_of(a)
+                if subj:
+                    old = next((r for r in existing_rows
+                                if (xhx_mod._jwt_subject(r.get("access_token") or "")
+                                    or xhx_mod._jwt_subject(r.get("refresh_token") or "")) == subj),
+                               None)
             rexp = int(a.get("refresh_expires_at") or 0)
             if not rexp and old:
                 rexp = int(old.get("refresh_expires_at") or 0)
@@ -1101,14 +1108,23 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
                     if a.get(key) is not None:
                         extra[key] = a[key]
             save_name = a.get("name") or (old or {}).get("name") or uid or aid
+            save_dedupe = str((old or {}).get("dedupe_key") or uid or aid)
+            save_aid = str((old or {}).get("account_id") or aid)
+            save_uid = str((old or {}).get("uid") or uid)
             if platform == xhx_mod.PLATFORM:
                 subj = xhx_mod.subject_of(a)
                 if str(a.get("name") or "") in ("", uid, aid, subj) and (old or {}).get("name"):
                     save_name = (old or {}).get("name")
+                if old is not None and subj:
+                    t_aid = str(old.get("account_id") or "")
+                    t_uid = str(old.get("uid") or "")
+                    save_aid = t_aid if (t_aid and t_aid != subj) else (aid or t_aid or uid)
+                    save_uid = t_uid if (t_uid and t_uid != subj) else (uid or t_uid or save_aid)
+                    save_dedupe = str(old.get("dedupe_key") or save_dedupe)
             store.save_imported_account(conn, platform, {
-                "dedupe_key": uid or aid,
-                "account_id": aid,
-                "uid": uid,
+                "dedupe_key": save_dedupe,
+                "account_id": save_aid,
+                "uid": save_uid,
                 "name": save_name,
                 "email": a.get("email") or (old or {}).get("email") or "",
                 "access_token": a.get("access_token") or "",
@@ -1547,8 +1563,20 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
     """JSON 导入小浣熊 token / cookie（支持本工具导出格式或手写 access_token / xhx_token）。"""
     from . import store, xiaohuanxiong as xhx_mod
     results = []
-    imported = updated = skipped = 0
+    imported = updated = kept = skipped = 0
     after_items = []
+
+    def _cred_rank(access, refresh, exp, rexp, now_ts: int) -> tuple:
+        access_s, refresh_s = str(access or ""), str(refresh or "")
+        exp_i, rexp_i = int(exp or 0), int(rexp or 0)
+        live = bool(access_s) and (not exp_i or exp_i > now_ts)
+        ref_live = bool(refresh_s) and (not rexp_i or rexp_i > now_ts)
+        if live:
+            return (2, exp_i, 1 if ref_live else 0, rexp_i)
+        if ref_live:
+            return (1, exp_i, 1 if access_s else 0, rexp_i)
+        return (0, exp_i, 1 if access_s else 0, 1 if refresh_s else 0)
+
     # 预先按 uid / account_id / dedupe_key / JWT 主体建立索引，避免逐条查询造成 O(N^2)。
     by_key: dict[str, dict] = {}
 
@@ -1597,6 +1625,7 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
                     acc["id"] = canon
                     acc["uid"] = canon
         dedupe_key = str((old or {}).get("dedupe_key") or uid)
+        dedupe_key = str((old or {}).get("dedupe_key") or uid)
         if not acc.get("refresh_token") and old:
             acc["refresh_token"] = str(old.get("refresh_token") or "")
         rexp = int(acc.get("refresh_expires_at") or 0)
@@ -1606,14 +1635,34 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
         if source not in ("local", "web", "json", "imported"):
             source = "web"
         save_name = acc.get("name") or (old or {}).get("name") or uid
+        subj = xhx_mod.subject_of(acc)
         if old:
-            subj = xhx_mod.subject_of(acc)
             if str(acc.get("name") or "") in ("", uid, str(acc.get("id") or ""), subj) and old.get("name"):
                 save_name = old.get("name")
+        now_ts = int(time.time())
+        if old:
+            old_rank = _cred_rank(old.get("access_token"), old.get("refresh_token"),
+                                  old.get("expires_at"), old.get("refresh_expires_at"), now_ts)
+            new_rank = _cred_rank(acc.get("access_token"), acc.get("refresh_token"),
+                                  acc.get("expires_at"), rexp, now_ts)
+            if old_rank > new_rank:
+                kept += 1
+                results.append({"id": str(old.get("account_id") or acc["id"]), "uid": uid,
+                                "name": old.get("name") or save_name, "action": "kept"})
+                continue
+        # 已有数值规范账号 ID 时保留；旧行仍是 JWT sub 且新凭据更优时升级为数值 ID。
+        t_aid = str((old or {}).get("account_id") or "")
+        t_uid = str((old or {}).get("uid") or "")
+        save_aid = t_aid if (t_aid and t_aid != subj) else (acc["id"] or t_aid or uid)
+        save_uid = t_uid if (t_uid and t_uid != subj) else (uid or t_uid or save_aid)
+        dedupe_key = str((old or {}).get("dedupe_key") or dedupe_key or save_uid or save_aid)
+        old_extra = (old or {}).get("extra")
+        extra = dict(old_extra) if isinstance(old_extra, dict) else {}
+        extra.update({"region": "cn", "source": source})
         saved = {
             "dedupe_key": dedupe_key,
-            "account_id": acc["id"],
-            "uid": uid,
+            "account_id": save_aid,
+            "uid": save_uid,
             "name": save_name,
             "email": acc.get("email") or (old or {}).get("email") or "",
             "access_token": acc.get("access_token") or "",
@@ -1621,7 +1670,7 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
             "token_type": "Bearer",
             "expires_at": int(acc.get("expires_at") or 0),
             "refresh_expires_at": rexp,
-            "extra": {"region": "cn", "source": source},
+            "extra": extra,
         }
         store.save_imported_account(conn, xhx_mod.PLATFORM, saved)
         if old:
@@ -1633,15 +1682,21 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
             _index_row(saved)
             imported += 1
             action = "imported"
-        results.append({"id": acc["id"], "uid": uid, "name": save_name or acc.get("name") or uid, "action": action})
+        results.append({"id": save_aid, "uid": save_uid,
+                        "name": save_name or acc.get("name") or uid, "action": action})
         after_items.append(acc)
-    if not after_items:
+    if not after_items and not kept:
         return {"ok": False, "error": "没有解析到有效账号：需要包含 access_token / xhx_token 或本工具导出的账号 JSON",
                 "results": results, "imported": 0, "updated": 0, "kept": 0, "platform": xhx_mod.PLATFORM}
+    if not after_items:
+        return {"ok": True, "platform": xhx_mod.PLATFORM, "imported": imported, "updated": updated,
+                "kept": kept, "skipped": skipped, "results": results,
+                "quota_summary": {"refreshed": False, "accounts": 0, "available": 0,
+                                  "invalid": 0, "failed": 0}}
     xhx_mod.clear_cache()
     quota_summary = _refresh_direct_after_import(conn, xhx_mod.PLATFORM)
     return {"ok": True, "platform": xhx_mod.PLATFORM, "imported": imported, "updated": updated,
-            "kept": 0, "skipped": skipped, "results": results, "quota_summary": quota_summary}
+            "kept": kept, "skipped": skipped, "results": results, "quota_summary": quota_summary}
 
 
 def _export_item_keys(item: dict) -> set[str]:
