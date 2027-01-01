@@ -277,8 +277,10 @@ class Handler(BaseHTTPRequestHandler):
                     item = {**a, "alias": m.get("alias") or "",
                             "tag": m.get("tag") or "",
                             "tags": list(m.get("tags") or ([m["tag"]] if m.get("tag") else [])),
-                            "last_used": int(rec.get("last_used") or 0),
-                            "last_switched_at": int(rec.get("last_switched_at") or 0)}
+                            "last_used": max(int(a.get("last_used") or 0),
+                                             int(rec.get("last_used") or 0)),
+                            "last_switched_at": max(int(a.get("last_switched_at") or 0),
+                                                    int(rec.get("last_switched_at") or 0))}
                     cd = item.get("credit_detail") if isinstance(item.get("credit_detail"), dict) else {}
                     monthly = cd.get("monthly") if isinstance(cd.get("monthly"), dict) else {}
                     item["reset_at"] = cd.get("reset_at") or monthly.get("reset_at") or monthly.get("expire_at") or None
@@ -574,6 +576,26 @@ class Handler(BaseHTTPRequestHandler):
             conn = store.connect()
             try:
                 self._json(accounts.get_checkin_config(conn, plat or None))
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/trae/auto-checkin/config":
+            conn = store.connect()
+            try:
+                self._json({"ok": True, "config": accounts.get_checkin_config(conn, "trae_cn")})
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/trae/auto-checkin/logs":
+            try:
+                limit = int((qs.get("limit") or ["30"])[0])
+            except (TypeError, ValueError):
+                limit = 30
+            conn = store.connect()
+            try:
+                self._json(scheduler.trae_cn_checkin_logs(conn, max(1, min(100, limit))))
             finally:
                 conn.close()
             return
@@ -1065,6 +1087,12 @@ class Handler(BaseHTTPRequestHandler):
                 launch=payload.get("launch", True) is not False,
             )
             if res.get("ok"):
+                if (res.get("already_current") and plat in trae.PLATFORMS):
+                    try:
+                        paths = trae.local_storage_paths(plat)
+                        trae.schedule_metadata_refresh(acc_id, paths[0] if paths else "")
+                    except Exception:
+                        pass
                 msg = res.get("message") or "切换完成"
                 if res.get("warning"):
                     msg += f"（{res.get('warning')}）"
@@ -1530,7 +1558,10 @@ class Handler(BaseHTTPRequestHandler):
             token = str(payload.get("access_token") or payload.get("token") or "")
             conn = store.connect()
             try:
-                res = oauth_login.add_with_token(conn, plat, token)
+                if plat in trae.PLATFORMS:
+                    res = trae.add_with_token(conn, plat, token)
+                else:
+                    res = oauth_login.add_with_token(conn, plat, token)
             except Exception as exc:
                 self._json({"ok": False, "error": str(exc)}, 500)
                 return
@@ -1538,6 +1569,33 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
             ok = res.get("status") == "done"
             self._json({"ok": ok, **res}, 200 if ok else 400)
+            return
+
+        if path == "/api/trae/auto-checkin/config":
+            conn = store.connect()
+            try:
+                cfg, err = accounts.set_checkin_config(conn, payload, "trae_cn")
+            finally:
+                conn.close()
+            self._json({"ok": err is None, "config": cfg, "error": err},
+                       200 if err is None else 400)
+            return
+
+        if path == "/api/trae/auto-checkin/run-now":
+            force = wb._as_bool(payload.get("force"), True)
+            conn = store.connect()
+            try:
+                self._json(scheduler.run_trae_cn_all(conn, force=force))
+            finally:
+                conn.close()
+            return
+
+        if path == "/api/trae/auto-checkin/logs/clear":
+            conn = store.connect()
+            try:
+                self._json(scheduler.clear_trae_cn_checkin_logs(conn))
+            finally:
+                conn.close()
             return
 
         if path == "/api/accounts/refresh-token":

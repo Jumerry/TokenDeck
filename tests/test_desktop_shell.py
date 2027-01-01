@@ -42,9 +42,9 @@ class DesktopShellTests(unittest.TestCase):
         self.assertNotIn('data-act="switch-account"', js)
         self.assertNotIn('act === "switch-account"', js)
         self.assertNotIn("SWITCH_SVG", js)
-        # 两类卡片（托管 / 只读）的「打开」按钮都带 data-acc 条件输出（当前账号不输出）
-        self.assertEqual(js.count('${canSwitch ? ` data-acc='), 2)
-        self.assertEqual(js.count('data-act="open-app"'), 2)
+        # 两类卡片与 TRAE 列表视图两类行（托管 / 只读）的「打开」按钮都带 data-acc 条件输出（当前账号不输出）
+        self.assertEqual(js.count('${canSwitch ? ` data-acc='), 4)
+        self.assertEqual(js.count('data-act="open-app"'), 4)
         # 接口返回 already_current 时回退为直接打开客户端
         self.assertIn("if (r.already_current)", js)
 

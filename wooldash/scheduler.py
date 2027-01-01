@@ -1,6 +1,7 @@
 """签到执行器 + 后台定时调度（TRAE 国内版 / WorkBuddy 四端 / MiniMax Code 统一）。"""
 from __future__ import annotations
 
+import json
 import threading
 import time
 from datetime import date, datetime
@@ -190,6 +191,183 @@ def _refresh_ro_quota(conn, platform: str, account_id: str) -> None:
         pass
 
 
+def _refresh_trae_cn_siblings(conn, acc: dict) -> None:
+    """CN 双端同 UID 共用一次签到结果，成功后同步刷新兄弟账号额度。"""
+    uid = str(acc.get("uid") or "").strip()
+    if not uid or str(acc.get("platform") or "") not in trae.CN_PLATFORMS:
+        return
+    for row in accounts.list_accounts(conn):
+        if (row.get("platform") not in trae.CN_PLATFORMS
+                or str(row.get("uid") or "").strip() != uid
+                or str(row.get("id") or "") == str(acc.get("id") or "")):
+            continue
+        full = accounts.get_account(conn, row["id"])
+        if not full:
+            continue
+        try:
+            trae.refresh_account_credits(conn, row["id"], full)
+        except Exception:
+            pass
+
+
+def run_trae_cn_all(conn, force: bool = True) -> dict:
+    """TRAE 国内双端立即签到；同 UID 仅执行代表账号并按日聚合日志。"""
+    started = time.monotonic()
+    cfg = accounts.get_checkin_config(conn, "trae_cn")
+    if not force and not cfg.get("enabled"):
+        return {"ok": True, "status": "disabled", "duration_ms": 0, "results": []}
+    rows = [a for a in accounts.list_accounts(conn)
+            if a.get("platform") in trae.CN_PLATFORMS and (force or a.get("enabled"))]
+    if not rows:
+        return {"ok": True, "status": "no_accounts",
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "results": []}
+    reps = _trae_cn_representatives(rows)
+    results: list[dict] = []
+    seen: set[str] = set()
+    for acc in rows:
+        uid = str(acc.get("uid") or "").strip()
+        if uid and (uid in seen or _is_trae_cn_duplicate(acc, reps)):
+            continue
+        if uid:
+            seen.add(uid)
+        if not force and not accounts.get_checkin_config(conn, acc.get("platform")).get("enabled"):
+            continue
+        result = run_checkin(conn, acc["id"], action="auto")
+        results.append({
+            "account_id": acc["id"],
+            "email": acc.get("email") or "",
+            "name": acc.get("name") or "",
+            "platform": acc.get("platform"),
+            **result,
+        })
+        time.sleep(0.15)
+    failed = sum(1 for item in results
+                 if item.get("status") not in ("success", "already_checked", "unsupported"))
+    succeeded = any(item.get("status") in ("success", "already_checked") for item in results)
+    overall = ("no_accounts" if not results else
+               "success" if failed == 0 else
+               "partial" if succeeded else "failed")
+    return {"ok": True, "status": overall,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "results": results}
+
+
+def trae_cn_checkin_logs(conn, limit: int = 30) -> dict:
+    """按日期合并 TRAE 国内双端签到明细，返回 Cockpit 自动签到日志结构。"""
+    placeholders = ",".join("?" for _ in trae.CN_PLATFORMS)
+    days = [str(row["date"] or "") for row in conn.execute(
+        f"SELECT DISTINCT date FROM checkin_logs WHERE platform IN ({placeholders})"
+        " AND action = 'auto' AND date IS NOT NULL AND date <> ''"
+        " ORDER BY date DESC LIMIT ?",
+        (*trae.CN_PLATFORMS, max(1, int(limit))),
+    ).fetchall()]
+    rows = []
+    if days:
+        day_marks = ",".join("?" for _ in days)
+        rows = conn.execute(
+            f"SELECT * FROM checkin_logs WHERE platform IN ({placeholders})"
+            f" AND action = 'auto' AND date IN ({day_marks}) ORDER BY id DESC",
+            (*trae.CN_PLATFORMS, *days),
+        ).fetchall()
+    by_day: dict[str, dict[str, dict]] = {}
+    by_day_duration: dict[str, int] = {}
+    for row in rows:
+        item = dict(row)
+        day = str(item.get("date") or str(item.get("ts") or "")[:10])
+        if not day:
+            continue
+        aid = str(item.get("account_id") or "")
+        details = by_day.setdefault(day, {})
+        try:
+            by_day_duration[day] = by_day_duration.get(day, 0) + max(
+                0, int(item.get("duration_ms") or 0))
+        except (TypeError, ValueError):
+            pass
+        if aid in details:
+            continue
+        status = str(item.get("status") or "failed")
+        if status in ("error",):
+            status = "failed"
+        if status == "invalid":
+            status = "failed"
+        details[aid] = {
+            "accountId": aid,
+            "email": item.get("account_name") or aid,
+            "status": status,
+            "time": str(item.get("ts") or "")[11:19],
+            "message": item.get("message") or "",
+            "credit": item.get("credit"),
+        }
+    out: list[dict] = []
+    for day in sorted(by_day, reverse=True)[:max(1, int(limit))]:
+        details = list(by_day[day].values())
+        success_count = sum(1 for d in details if d["status"] == "success")
+        already_count = sum(1 for d in details if d["status"] == "already_checked")
+        failed_count = sum(1 for d in details if d["status"] == "failed")
+        inactive_count = sum(1 for d in details if d["status"] == "inactive")
+        total = sum(1 for d in details if d["status"] != "inactive")
+        overall = ("no_accounts" if total == 0
+                   else "success" if failed_count == 0
+                   else "partial" if success_count or already_count
+                   else "failed")
+        out.append({
+            "id": day,
+            "timestamp": f"{day} {max((d['time'] for d in details), default='00:00:00')}",
+            "date": day,
+            "duration_ms": by_day_duration.get(day, 0),
+            "total_accounts": total,
+            "success_count": success_count,
+            "already_checked_count": already_count,
+            "failed_count": failed_count,
+            "inactive_count": inactive_count,
+            "status": overall,
+            "details": details,
+        })
+    return {"ok": True, "logs": out, "total": len(out)}
+
+
+def clear_trae_cn_checkin_logs(conn) -> dict:
+    placeholders = ",".join("?" for _ in trae.CN_PLATFORMS)
+    cur = conn.execute(
+        f"DELETE FROM checkin_logs WHERE platform IN ({placeholders}) AND action = 'auto'",
+        trae.CN_PLATFORMS,
+    )
+    conn.commit()
+    return {"ok": True, "cleared": int(cur.rowcount or 0)}
+
+
+def _persist_trae_checkin_info(conn, acc: dict, result: dict) -> None:
+    status = result.get("status")
+    if status not in ("success", "already_checked"):
+        return
+    try:
+        extra = json.loads(acc.get("extra") or "{}")
+    except (TypeError, ValueError):
+        extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
+    updated = False
+    for key in ("last_checkin_time", "checkin_streak", "checkin_rewards",
+                "checkin_dates", "streak_bonus_days", "streak_bonus_credit"):
+        if result.get(key) is not None:
+            extra[key] = result[key]
+            updated = True
+    if result.get("checkin_streak") is None:
+        base = int(extra.get("checkin_streak") or 0)
+        extra["checkin_streak"] = base + 1 if status == "success" else max(base, 1)
+        updated = True
+    if result.get("last_checkin_time") is None:
+        extra["last_checkin_time"] = int(time.time())
+        updated = True
+    if extra.get("checkin_rewards") is None and result.get("credits") is not None:
+        extra["checkin_rewards"] = {"credit": result.get("credits")}
+        updated = True
+    if updated:
+        accounts.update_account(conn, acc["id"], extra=json.dumps(extra, ensure_ascii=False))
+        acc["extra"] = json.dumps(extra, ensure_ascii=False)
+
+
 def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, action: str,
                 refresh_quota: bool = True, acc: dict | None = None) -> None:
     today = date.today().isoformat()
@@ -266,6 +444,7 @@ def run_checkin(conn, account_id: str, action: str = "manual") -> dict:
     adapter = _adapter(acc["platform"])
     if not adapter:
         return {"ok": False, "error": f"{acc['platform']} 暂无签到适配器"}
+    started = time.monotonic()
     with _CHECKIN_RUN_LOCK:
         try:
             result = adapter.claim(acc)
@@ -275,8 +454,12 @@ def run_checkin(conn, account_id: str, action: str = "manual") -> dict:
             result = {"status": "error", "message": f"执行异常：{exc}"}
     if result.get("auth") and result.get("status") not in ("success", "already_checked"):
         result["status"] = "invalid"
+    duration_ms = int((time.monotonic() - started) * 1000)
     accounts.record_checkin(conn, acc, result["status"], result.get("message", ""),
-                            credit=result.get("credits"), action=action)
+                            credit=result.get("credits"), action=action,
+                            duration_ms=duration_ms)
+    if str(acc.get("platform") or "") in trae.PLATFORMS:
+        _persist_trae_checkin_info(conn, acc, result)
     ok = result["status"] in ("success", "already_checked")
     refresh = getattr(adapter, "refresh_account_credits", None)
     if refresh and ok and trae.is_checkin_platform(acc.get("platform")):
@@ -284,6 +467,7 @@ def run_checkin(conn, account_id: str, action: str = "manual") -> dict:
             refresh(conn, acc["id"], acc)
         except Exception:
             pass
+        _refresh_trae_cn_siblings(conn, acc)
     return {"ok": ok, **result}
 
 
@@ -560,8 +744,8 @@ def _tick(conn):
                     report.sync_platform(conn, acc["platform"])
                 except Exception:
                     pass
-        elif r.get("status") == "invalid":
-            _retry_stop(key, today, max_retries)  # 登录失效无需当日继续重试
+        elif r.get("status") in ("invalid", "inactive", "unsupported"):
+            _retry_stop(key, today, max_retries)  # 登录失效或活动终止失败无需当日继续重试
     # 2) WorkBuddy 四端 + MiniMax Code（同一 UID 在多个 WorkBuddy 平台只签到一次）
     roi_uid_map = _ro_uid_map()
     family_done = _ro_family_done_uids(conn, roi_uid_map)

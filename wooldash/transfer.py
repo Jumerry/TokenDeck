@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import glob
 import hashlib
 import json
@@ -73,6 +74,12 @@ def _normalize_ms(value) -> int:
     if v > 10 ** 12:
         return v // 1000
     return v
+
+
+def _normalize_ts(value) -> int:
+    if isinstance(value, str) and value.strip() and not value.strip().isdigit():
+        return int(trae._parse_iso_ts(value) or 0)
+    return _normalize_ms(value)
 
 
 def _effective_score(c: dict, now: int):
@@ -186,23 +193,30 @@ def _parse_trae_storage_root(item: dict, platform: str = "trae_cn") -> dict | No
     raw_extra = {
         "api_host": str(auth_obj.get("host") or acct.get("host") or ""),
         "login_host": str(auth_obj.get("loginHost") or ""),
+        "login_region": str(auth_obj.get("loginRegion") or ""),
         "device_type": str(di.get("OSInfo") or ""),
         "os_version": str(di.get("OSVersion") or ""),
         "device_brand": str(di.get("DeviceBrand") or ""),
         "device_model": str(di.get("DeviceModel") or ""),
         "client_id": str(auth_obj.get("authClientId") or ""),
+        "trae_auth_raw": copy.deepcopy(auth_obj),
+        "trae_profile_raw": copy.deepcopy(acct),
         "trae_server_raw": server_raw,
         "trae_entitlement_raw": ent_raw,
         "trae_usertag_raw": usertag_raw,
-        "login_region": str(auth_obj.get("loginRegion") or ""),
     }
     raw_extra = {k: v for k, v in raw_extra.items() if v not in (None, "")}
     return {
         "platform": plat,
         "uid": uid, "name": name, "email": email,
         "access_token": access, "refresh_token": refresh or None,
+        "token_type": str(auth_obj.get("tokenType") or auth_obj.get("token_type") or "Bearer"),
         "device_id": device_id, "machine_id": machine_id, "device_key": dev_key,
         "expires_at": int(exp or 0), "refresh_expires_at": int(rexp or 0),
+        "plan": str(auth_obj.get("plan") or auth_obj.get("planType") or ""),
+        "plan_reset_at": int(trae._parse_iso_ts(auth_obj.get("planResetAt")
+                                                or auth_obj.get("plan_reset_at")) or 0),
+        "status_reason": str(auth_obj.get("statusReason") or ""),
         "last_used": 0, "extra": raw_extra,
     }
 
@@ -240,9 +254,12 @@ def _parse_cockpit_file(path: str, key_b64: str) -> dict | None:
         "login_region": str(raw.get("loginRegion") or ""),
         "client_id": str(raw.get("authClientId") or ""),
         "usertag": str(payload.get("trae_usertag_raw") or raw.get("userTag") or ""),
+        "trae_auth_raw": copy.deepcopy(raw) if isinstance(raw, dict) else None,
+        "trae_profile_raw": copy.deepcopy(payload.get("trae_profile_raw")),
         "trae_server_raw": payload.get("trae_server_raw"),
         "trae_entitlement_raw": payload.get("trae_entitlement_raw"),
-        "trae_auth_raw": raw if isinstance(raw, dict) else None,
+        "trae_usage_raw": copy.deepcopy(payload.get("trae_usage_raw")),
+        "trae_usertag_raw": payload.get("trae_usertag_raw") or raw.get("userTag") or "",
     }
     raw_extra = {k: v for k, v in raw_extra.items() if v not in (None, "")}
     return {
@@ -255,11 +272,13 @@ def _parse_cockpit_file(path: str, key_b64: str) -> dict | None:
         "plan": str(payload.get("plan_type") or ""),
         "access_token": access,
         "refresh_token": refresh or None,
+        "token_type": str(payload.get("token_type") or raw.get("tokenType") or "Bearer"),
         "device_id": str(di.get("DeviceID") or ""),
         "machine_id": str(di.get("MachineID") or ""),
         "device_key": str(dkp.get("privateKeyPEM") or ""),
         "expires_at": int(expires or 0),
         "refresh_expires_at": int(refresh_exp or 0),
+        "plan_reset_at": int(_normalize_ts(payload.get("plan_reset_at")) or 0),
         "last_used": int(payload.get("last_used") or 0),
         "created_at": int(payload.get("created_at") or 0),
         "extra": raw_extra,
@@ -549,6 +568,15 @@ def _merge_one(conn: sqlite3.Connection, c: dict, now: int, source: str,
     payload = {
         "platform": plat, "uid": uid, "name": c.get("name") or uid, "email": c.get("email") or "",
         "access_token": c.get("access_token"), "refresh_token": c.get("refresh_token"),
+        "token_type": c.get("token_type") or "Bearer",
+        "expires_at": int(c.get("expires_at") or 0),
+        "refresh_expires_at": int(c.get("refresh_expires_at") or 0),
+        "plan_type": c.get("plan") or extra.get("plan_type") or "",
+        "plan_reset_at": int(_normalize_ts(c.get("plan_reset_at")
+                                           or extra.get("plan_reset_at")) or 0),
+        "status_reason": c.get("status_reason") or extra.get("status_reason") or "",
+        "status": c.get("status") or "ok",
+        "last_used": int(c.get("last_used") or 0),
         "device_id": c.get("device_id") or "", "machine_id": c.get("machine_id") or "",
         "device_key": c.get("device_key") or "",
         "extra": extra,
@@ -1376,14 +1404,14 @@ def import_payload(conn: sqlite3.Connection, platform: str, obj) -> dict:
                 parsed["cockpit_id"] = it.get("cockpit_id") or it.get("id")
                 cands.append(parsed)
                 continue
-        raw = it.get("trae_auth_raw")
+        extra = it.get("extra") if isinstance(it.get("extra"), dict) else {}
+        raw = it.get("trae_auth_raw") or extra.get("trae_auth_raw")
         if isinstance(raw, str):
             try:
                 raw = json.loads(raw)
             except Exception:
                 raw = None
         auth = raw if isinstance(raw, dict) else {}
-        extra = it.get("extra") if isinstance(it.get("extra"), dict) else {}
         access = _cred_text(it.get("access_token") or auth.get("accessToken") or auth.get("token"))
         refresh = _cred_text(it.get("refresh_token") or auth.get("refreshToken"))
         claims = _jwt_claims(access).get("data")
@@ -1398,24 +1426,37 @@ def import_payload(conn: sqlite3.Connection, platform: str, obj) -> dict:
         dkp = auth.get("deviceKeyPair") if isinstance(auth.get("deviceKeyPair"), dict) else {}
         device_key = str(it.get("device_key") or dkp.get("privateKeyPEM") or "")
         raw_extra = dict(extra)
-        for key, src in (("trae_server_raw", it.get("trae_server_raw") or extra.get("trae_server_raw")),
+        for key, src in (("trae_auth_raw", auth or extra.get("trae_auth_raw")),
+                         ("trae_profile_raw", it.get("trae_profile_raw") or extra.get("trae_profile_raw")),
+                         ("trae_server_raw", it.get("trae_server_raw") or extra.get("trae_server_raw")),
                          ("trae_entitlement_raw", it.get("trae_entitlement_raw") or extra.get("trae_entitlement_raw")),
+                         ("trae_usage_raw", it.get("trae_usage_raw") or extra.get("trae_usage_raw")),
                          ("trae_usertag_raw", it.get("trae_usertag_raw") or extra.get("trae_usertag_raw")),
                          ("api_host", it.get("api_host") or extra.get("api_host") or auth.get("host")),
                          ("login_host", extra.get("login_host") or auth.get("loginHost")),
+                         ("login_region", extra.get("login_region") or auth.get("loginRegion")),
                          ("client_id", extra.get("client_id") or auth.get("authClientId"))):
             if src not in (None, "") and key not in raw_extra:
                 raw_extra[key] = src
         plat_guess = _trae_platform_from_record(it, auth, target_plat)
+        di = auth.get("deviceInfo") if isinstance(auth.get("deviceInfo"), dict) else {}
         cands.append({
             "cockpit_id": it.get("cockpit_id") or it.get("id"), "uid": uid,
             "platform": plat_guess,
             "name": str(it.get("name") or it.get("nickname") or uid), "email": str(it.get("email") or ""),
-            "plan": pl, "access_token": access, "refresh_token": refresh or None,
-            "device_id": str(it.get("device_id") or auth.get("userId") or ""), "machine_id": str(it.get("machine_id") or ""),
+            "plan": pl, "plan_reset_at": _normalize_ts(it.get("plan_reset_at")
+                                                       or extra.get("plan_reset_at")),
+            "access_token": access, "refresh_token": refresh or None,
+            "token_type": str(it.get("token_type") or auth.get("tokenType") or "Bearer"),
+            "device_id": str(it.get("device_id") or di.get("DeviceID") or ""),
+            "machine_id": str(it.get("machine_id") or di.get("MachineID") or ""),
             "device_key": device_key, "expires_at": exp,
-            "refresh_expires_at": (_normalize_ms(refresh_expires) or trae._parse_iso_ts(refresh_expires)),
-            "last_used": _normalize_ms(it.get("last_used")),
+            "refresh_expires_at": (_normalize_ms(refresh_expires)
+                                   or trae._parse_iso_ts(refresh_expires)
+                                   or _normalize_ms(auth.get("refreshExpiredAt"))),
+            "status": str(it.get("status") or ("invalid" if extra.get("reauth_required") else "ok")),
+            "status_reason": str(it.get("status_reason") or extra.get("status_reason") or ""),
+            "last_used": _normalize_ms(it.get("last_used") or extra.get("last_used")),
             "extra": raw_extra,
         })
     if not cands:
@@ -1622,12 +1663,31 @@ def export_accounts(conn: sqlite3.Connection, platform: str, ids=None) -> dict:
             except (TypeError, ValueError):
                 cd = {}
             items.append({
-                "kind": "trae", "platform": platform, "uid": r.get("uid"), "name": r.get("name"),
+                "id": r.get("id"), "kind": "trae", "platform": platform,
+                "uid": r.get("uid"), "name": r.get("name"),
                 "email": r.get("email") or "", "plan": cd.get("plan") or extra.get("plan_type") or "",
                 "access_token": r.get("access_token"), "refresh_token": r.get("refresh_token"),
+                "token_type": r.get("token_type") or "Bearer",
+                "expires_at": int(r.get("expires_at") or 0),
+                "refresh_expires_at": int(r.get("refresh_expires_at") or 0),
+                "plan_type": r.get("plan_type") or extra.get("plan_type") or "",
+                "plan_reset_at": int(r.get("plan_reset_at") or extra.get("plan_reset_at") or 0),
                 "device_id": r.get("device_id") or "", "machine_id": r.get("machine_id") or "",
                 "device_key": r.get("device_key") or "",
-                "credits": r.get("credits"), "status": r.get("status"),
+                "trae_auth_raw": extra.get("trae_auth_raw"),
+                "trae_profile_raw": extra.get("trae_profile_raw"),
+                "trae_entitlement_raw": extra.get("trae_entitlement_raw"),
+                "trae_usage_raw": extra.get("trae_usage_raw"),
+                "trae_server_raw": extra.get("trae_server_raw"),
+                "trae_usertag_raw": extra.get("trae_usertag_raw") or extra.get("usertag") or "",
+                "status": r.get("status"),
+                "status_reason": r.get("status_reason") or "",
+                "quota_query_last_error": r.get("quota_query_last_error") or "",
+                "quota_query_last_error_at": int(r.get("quota_query_last_error_at") or 0),
+                "usage_updated_at": int(r.get("usage_updated_at") or 0),
+                "last_used": int(r.get("last_used") or 0),
+                "last_switched_at": int(r.get("last_switched_at") or 0),
+                "credits": r.get("credits"),
                 "last_checkin_date": r.get("last_checkin_date"),
                 "last_checkin_status": r.get("last_checkin_status"),
                 "user_id": r.get("uid"),

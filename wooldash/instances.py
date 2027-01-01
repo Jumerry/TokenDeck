@@ -509,6 +509,49 @@ def bind_default_account(platform: str, account_id: str) -> None:
     update_instance({"id": DEFAULT_INSTANCE_ID, "bindAccountId": acc_id}, plat)
 
 
+def trae_bound_account_contexts() -> list[dict]:
+    """默认实例和子实例当前绑定的 TRAE 账号及其 storage.json。"""
+    out: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for plat in ("trae_cn", "trae_solo_cn", "trae", "trae_solo"):
+        data = _load(plat)
+        default = data.get("defaultSettings") or {}
+        default_id = str(default.get("bindAccountId") or "").strip()
+        if default_id:
+            storage_path = os.path.join(
+                _default_user_data_dir(plat), "User", "globalStorage", "storage.json")
+            key = (plat, default_id, os.path.normcase(os.path.abspath(storage_path)))
+            seen.add(key)
+            out.append({
+                "platform": plat,
+                "account_id": default_id,
+                "storage_path": storage_path,
+                "running": _pid_running(default.get("lastPid"), default.get("lastPidStart")),
+            })
+        for item in data.get("instances") or []:
+            account_id = str(item.get("bindAccountId") or "").strip()
+            if not account_id:
+                continue
+            storage_path = os.path.join(
+                str(item.get("userDataDir") or ""), "User", "globalStorage", "storage.json")
+            key = (plat, account_id, os.path.normcase(os.path.abspath(storage_path)))
+            if key in seen:
+                continue
+            out.append({
+                "platform": plat,
+                "account_id": account_id,
+                "storage_path": storage_path,
+                "running": _pid_running(item.get("lastPid"), item.get("lastPidStart")),
+            })
+            seen.add(key)
+    return out
+
+
+def trae_running_bound_accounts() -> dict[str, str]:
+    return {item["account_id"]: item["storage_path"]
+            for item in trae_bound_account_contexts() if item.get("running")}
+
+
 def _safe_remove_dir(path: str, extra_protected: list[str] | None = None) -> None:
     raw = os.path.abspath(os.path.expanduser(str(path or "")))
     if not raw or raw == os.sep or raw == os.path.dirname(raw):
@@ -668,7 +711,21 @@ def _bind_instance_account(platform: str, bind_id: str, config_dir: str) -> tupl
             conn.close()
         if not account or str(account.get("platform") or "") != platform:
             raise ValueError("未找到该 TRAE 账号或平台不匹配")
+        if trae.prepare_credentials_for_launch(account):
+            conn = store.connect()
+            try:
+                account = accounts_mod.get_account(conn, bind_id) or account
+            finally:
+                conn.close()
         trae_switch.inject_account(account, config_dir, platform)
+        try:
+            conn = store.connect()
+            try:
+                store.touch_account_recency(conn, platform, bind_id, switched=True)
+            finally:
+                conn.close()
+        except Exception:
+            pass
         return True, False, ""
     if platform == "workbuddy":
         from . import wb_switch
@@ -772,6 +829,14 @@ def start_instance(payload: dict, platform: str = "workbuddy") -> dict:
         raise
     _record_pid(pid)
     _save(data, plat)
+    if plat in ("trae_cn", "trae_solo_cn", "trae", "trae_solo") and bind_id:
+        try:
+            from . import trae
+            storage_path = os.path.join(
+                config_dir, "User", "globalStorage", "storage.json")
+            trae.schedule_metadata_refresh(str(bind_id), storage_path)
+        except Exception:
+            pass
     view = (_view({}, platform=plat, is_default=True, default_settings=ds)
             if instance_id == DEFAULT_INSTANCE_ID else _view(item, platform=plat))
     return {"ok": True, "platform": plat, "instance": view, "pid": pid, "warning": warning}

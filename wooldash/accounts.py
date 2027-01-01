@@ -312,22 +312,42 @@ def get_by_uid(conn: sqlite3.Connection, platform: str, uid: str) -> dict | None
 
 def upsert_account(conn: sqlite3.Connection, data: dict) -> dict:
     now = datetime.now().isoformat(timespec="seconds")
+    extra_obj = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+    token_type = data.get("token_type") or extra_obj.get("token_type") or "Bearer"
+    expires_at = int(data.get("expires_at") or extra_obj.get("expires_at") or 0)
+    refresh_expires_at = int(data.get("refresh_expires_at")
+                             or extra_obj.get("refresh_expires_at") or 0)
+    plan_type = str(data.get("plan_type") or extra_obj.get("plan_type") or "")
+    plan_reset_at = int(data.get("plan_reset_at") or extra_obj.get("plan_reset_at") or 0)
+    status_reason = str(data.get("status_reason") or extra_obj.get("status_reason") or "")
+    usage_updated_at = int(data.get("usage_updated_at")
+                           or extra_obj.get("usage_updated_at") or 0)
+    last_used = int(data.get("last_used") or 0)
+    account_status = str(data.get("status") or "ok")
+    if account_status not in ("ok", "invalid"):
+        account_status = "ok"
     enc = store.encrypt_managed_fields({
         "access_token": data.get("access_token"),
         "refresh_token": data.get("refresh_token"),
         "device_key": data.get("device_key"),
+        "extra": data.get("extra") or {},
     })
     existing = get_by_uid(conn, data["platform"], data["uid"])
     if existing:
         account_id = existing["id"]
         conn.execute(
             """UPDATE my_accounts SET name=?, email=?, access_token=?, refresh_token=?, device_id=?,
-                machine_id=?, device_key=?, extra=?, status='ok', last_error=NULL, updated_at=?
+                machine_id=?, device_key=?, extra=?, token_type=?, expires_at=?, refresh_expires_at=?,
+                plan_type=?, plan_reset_at=?, status_reason=?, usage_updated_at=?,
+                last_used=MAX(COALESCE(last_used, 0), ?),
+                status=?, last_error=NULL, updated_at=?
                WHERE id=?""",
             (data.get("name"), data.get("email"), enc.get("access_token"),
              enc.get("refresh_token"), data.get("device_id"), data.get("machine_id"),
              enc.get("device_key"),
-             json.dumps(data.get("extra") or {}, ensure_ascii=False), now, account_id),
+             enc.get("extra") or "{}", token_type,
+             expires_at, refresh_expires_at, plan_type, plan_reset_at, status_reason,
+             usage_updated_at, last_used, account_status, now, account_id),
         )
     else:
         account_id = make_id(data["platform"], data["uid"])
@@ -336,14 +356,17 @@ def upsert_account(conn: sqlite3.Connection, data: dict) -> dict:
         minute = data.get("schedule_minute") or pick_minute(cfg["window_start"], cfg["window_end"])
         conn.execute(
             """INSERT INTO my_accounts (id, platform, name, uid, email, access_token, refresh_token,
-                device_id, machine_id, device_key, extra, status, enabled, schedule_minute, schedule_date,
-                created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,'ok',1,?,?,?,?)""",
+                token_type, expires_at, refresh_expires_at, device_id, machine_id, device_key, extra,
+                status, enabled, schedule_minute, schedule_date, plan_type, plan_reset_at,
+                status_reason, usage_updated_at, last_used, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?)""",
             (account_id, data["platform"], data.get("name") or data.get("email") or data["uid"],
              data["uid"], data.get("email"), enc.get("access_token"), enc.get("refresh_token"),
+             token_type, expires_at, refresh_expires_at,
              data.get("device_id"), data.get("machine_id"), enc.get("device_key"),
-             json.dumps(data.get("extra") or {}, ensure_ascii=False), minute, date.today().isoformat(),
-             now, now),
+             enc.get("extra") or "{}", account_status,
+             minute, date.today().isoformat(),
+             plan_type, plan_reset_at, status_reason, usage_updated_at, last_used, now, now),
         )
     conn.commit()
     return get_account(conn, account_id)
@@ -418,7 +441,8 @@ def mark_checked_in(conn: sqlite3.Connection, account_id: str, day: str | None =
 
 
 def record_checkin(conn: sqlite3.Connection, acc: dict, status: str, message: str,
-                   credit: int | None = None, action: str = "checkin"):
+                   credit: int | None = None, action: str = "checkin",
+                   duration_ms: int = 0):
     """写签到日志并更新账号最近一次结果。status: success/already_checked/failed/error"""
     now = datetime.now()
     today = now.date().isoformat()
@@ -430,10 +454,11 @@ def record_checkin(conn: sqlite3.Connection, acc: dict, status: str, message: st
         duplicate = row is not None
     if not duplicate:
         conn.execute(
-            "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action, status, message, credit)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name, action,"
+            " status, message, credit, duration_ms) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (now.isoformat(timespec="seconds"), today, acc["platform"], acc["id"],
-             acc.get("name") or acc.get("uid"), action, status, message, credit),
+             acc.get("name") or acc.get("uid"), action, status, message, credit,
+             max(0, int(duration_ms or 0))),
         )
     fields = {"last_checkin_date": now.date().isoformat(),
               "last_checkin_status": status, "last_checkin_message": message[:300]}

@@ -468,6 +468,52 @@
   </div>
 </div>
 
+<!-- TRAE 自动签到配置与日志 -->
+<div class="modal-mask" id="modal-trae-checkin" hidden>
+  <div class="modal modal-traec">
+    <button class="modal-close" id="traec-close" type="button" aria-label="关闭">×</button>
+    <div class="traec-head">
+      <span class="traec-badge">TRAE</span>
+      <div>
+        <h3>自动签到</h3>
+        <p>国内版与 SOLO 国内版共用同一套配置，同 UID 只签到一次；每次任务会记录到下方日志。</p>
+      </div>
+    </div>
+    <div class="traec-config" id="traec-config">
+      <div class="traec-enable">
+        <div><b>启用自动签到</b><span id="traec-enabled-state">已关闭</span></div>
+        <label class="switch" title="启用 TRAE 自动签到"><input type="checkbox" id="traec-enabled"><span></span></label>
+      </div>
+      <div class="traec-grid">
+        <label class="traec-field traec-window"><span>签到时间段</span>
+          <div class="time-range time-select">
+            <select id="traec-start-h" aria-label="开始小时"></select><span class="tsep">:</span><select id="traec-start-m" aria-label="开始分钟"></select>
+            <span class="time-dash">至</span>
+            <select id="traec-end-h" aria-label="结束小时"></select><span class="tsep">:</span><select id="traec-end-m" aria-label="结束分钟"></select>
+          </div>
+        </label>
+        <label class="traec-field"><span>失败重试（0 不限）</span>
+          <div class="ck-unit"><input type="number" id="traec-retries" min="0" max="10" step="1"><i>次</i></div>
+        </label>
+        <label class="traec-field"><span>重试间隔</span>
+          <div class="ck-unit"><input type="number" id="traec-interval" min="1" max="60" step="1"><i>分钟</i></div>
+        </label>
+      </div>
+    </div>
+    <div class="traec-toolbar">
+      <span class="login-err" id="traec-err" hidden></span>
+      <div class="traec-actions">
+        <button class="btn small" id="traec-refresh" type="button">刷新</button>
+        <button class="btn small" id="traec-clear" type="button">清空日志</button>
+        <button class="btn small" id="traec-run" type="button">立即执行</button>
+        <button class="btn primary small" id="traec-save" type="button">保存设置</button>
+      </div>
+    </div>
+    <div class="traec-log-head"><b>运行记录</b><span id="traec-log-summary">加载中…</span></div>
+    <div class="traec-logs" id="traec-logs"></div>
+  </div>
+</div>
+
 <!-- 账号签到历史弹窗 -->
 <div class="modal-mask" id="modal-chistory" hidden>
   <div class="modal modal-ck modal-ckh">

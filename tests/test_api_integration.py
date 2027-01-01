@@ -139,6 +139,84 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
         finally:
             conn.close()
 
+    def test_trae_auto_checkin_endpoints(self) -> None:
+        code, raw = self._req("GET", "/api/trae/auto-checkin/config")
+        self.assertEqual(code, 200)
+        body = json.loads(raw)
+        self.assertTrue(body["ok"])
+        self.assertIn("enabled", body["config"])
+
+        code, raw = self._req("POST", "/api/trae/auto-checkin/config",
+                              {"window_start": 600, "window_end": 300})
+        self.assertEqual(code, 400)
+        self.assertFalse(json.loads(raw)["ok"])
+
+        code, raw = self._req("POST", "/api/trae/auto-checkin/config", {
+            "enabled": True, "window_start": 60, "window_end": 120,
+            "max_retries": 2, "retry_interval": 15,
+        })
+        self.assertEqual(code, 200)
+        cfg = json.loads(raw)["config"]
+        self.assertEqual(
+            (cfg["window_start"], cfg["window_end"], cfg["max_retries"], cfg["retry_interval"]),
+            (60, 120, 2, 15),
+        )
+
+        conn = store.connect()
+        try:
+            conn.execute(
+                "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name,"
+                " action, status, message, credit, duration_ms)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("2026-01-01 09:00:01", "2026-01-01", "trae_cn", "acc-1", "a@example.com",
+                 "auto", "success", "", 10, 120),
+            )
+            conn.execute(
+                "INSERT INTO checkin_logs (ts, date, platform, account_id, account_name,"
+                " action, status, message, credit, duration_ms)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("2026-01-01 09:00:02", "2026-01-01", "trae_cn", "acc-1", "a@example.com",
+                 "manual", "success", "", 10, 50),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        code, raw = self._req("GET", "/api/trae/auto-checkin/logs?limit=10")
+        self.assertEqual(code, 200)
+        logs = json.loads(raw)
+        self.assertTrue(logs["ok"])
+        self.assertEqual(len(logs["logs"]), 1)
+        day = logs["logs"][0]
+        self.assertEqual(day["date"], "2026-01-01")
+        self.assertEqual(day["duration_ms"], 120)
+        self.assertEqual(day["success_count"], 1)
+        self.assertEqual(len(day["details"]), 1)
+
+        with mock.patch.object(
+            scheduler, "run_trae_cn_all",
+            return_value={"ok": True, "status": "done", "results": []},
+        ) as run:
+            code, raw = self._req("POST", "/api/trae/auto-checkin/run-now", {"force": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(run.call_args.kwargs.get("force"), True)
+        self.assertEqual(json.loads(raw)["status"], "done")
+
+        code, raw = self._req("POST", "/api/trae/auto-checkin/logs/clear", {})
+        self.assertEqual(code, 200)
+        cleared = json.loads(raw)
+        self.assertTrue(cleared["ok"])
+        self.assertEqual(cleared["cleared"], 1)
+
+        conn = store.connect()
+        try:
+            rows = conn.execute(
+                "SELECT action FROM checkin_logs WHERE platform='trae_cn'"
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual([r["action"] for r in rows], ["manual"])
+
     def test_xhx_claim_auto_open_setting_and_checkin_open_page(self) -> None:
         code, raw = self._req("GET", "/api/checkin/config")
         self.assertEqual(code, 200)

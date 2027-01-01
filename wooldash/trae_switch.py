@@ -165,10 +165,16 @@ def _auth_refresh(auth: dict | None) -> str:
 
 def _build_auth(account: dict, existing: dict | None, now: int,
                 platform_id: str | None = None) -> dict:
-    """构造目标账号的 iCubeAuthInfo 登录态；保留当前文件中未知的结构字段。"""
+    """构造目标账号的 iCubeAuthInfo 登录态。
+
+    对齐 Cockpit：优先以目标账号保存的 ``trae_auth_raw`` 为模板，保留目标账号的
+    scope/sessionState/自定义字段；当前 storage 只补充目标模板里不存在的未知字段。
+    """
     plat = _platform_for(account, platform_id)
     info = trae.platform_info(plat)
     extra = _extra(account)
+    raw_auth = extra.get("trae_auth_raw")
+    raw_auth = raw_auth if isinstance(raw_auth, dict) else {}
     uid = _text(account.get("uid"))
     access = _text(account.get("access_token"))
     refresh = _text(account.get("refresh_token"))
@@ -186,21 +192,49 @@ def _build_auth(account: dict, existing: dict | None, now: int,
     if rexp < exp:
         # 账号库没记录刷新到期时间时沿用当前登录态（同一客户端的刷新令牌有效期规则一致），
         # 避免把 refreshExpiredAt 设得和 access token 同时到期。
-        existing_rexp = trae._parse_iso_ts((existing or {}).get("refreshExpiredAt"))
+        existing_rexp = (
+            trae._parse_iso_ts(raw_auth.get("refreshExpiredAt"))
+            or trae._parse_iso_ts((existing or {}).get("refreshExpiredAt"))
+        )
         rexp = existing_rexp if existing_rexp > exp else exp
 
-    auth = copy.deepcopy(existing) if isinstance(existing, dict) else {}
-    # 旧账号的身份字段不能带进目标账号（手机号、头像、UID 融合信息等）。
-    auth.pop("uidFusionInfo", None)
-    auth.pop("exchangeResponse", None)
-    auth.pop("cookie", None)
-    auth.pop("Cookie", None)
-    account_obj = auth.get("account") if isinstance(auth.get("account"), dict) else {}
-    for key in ("cloudIdeTenantId", "nonPlainTextMobile", "avatar_url", "wechatOpenId"):
-        account_obj.pop(key, None)
+    auth = copy.deepcopy(raw_auth)
+    unsafe_from_existing = {
+        "uidFusionInfo", "exchangeResponse", "cookie", "Cookie",
+    }
+    if isinstance(existing, dict):
+        for key, value in existing.items():
+            if key not in auth and key not in unsafe_from_existing:
+                auth[key] = copy.deepcopy(value)
+    account_obj = copy.deepcopy(raw_auth.get("account")) if isinstance(raw_auth.get("account"), dict) else {}
+    existing_account = ((existing or {}).get("account")
+                        if isinstance((existing or {}).get("account"), dict) else {})
+    unsafe_account = {
+        "cloudIdeTenantId", "nonPlainTextMobile", "avatar_url", "wechatOpenId",
+        "username", "email", "scope", "loginScope", "storeCountryCode",
+        "storeCountrySrc", "storeRegion", "userTag", "description",
+        "organization", "work_country",
+    }
+    for key, value in existing_account.items():
+        if key not in account_obj and key not in unsafe_account:
+            account_obj[key] = copy.deepcopy(value)
 
     region_raw = str(extra.get("login_region") or ("cn" if info.get("cn") else "sg")).strip().lower()
-    user_tag = _text(extra.get("usertag")) or ("cn" if info.get("cn") else ("row" if not region_raw else region_raw))
+    user_tag = (
+        _text(extra.get("usertag"))
+        or _text(account_obj.get("userTag"))
+        or ("cn" if info.get("cn") else ("row" if not region_raw else region_raw))
+    )
+    scope = _text(account_obj.get("scope")) or "marscode"
+    if scope.lower() == "trae":
+        scope = "marscode"
+    login_scope = _text(account_obj.get("loginScope")) or info.get("auth_from") or "trae"
+    avatar_url = _text(account_obj.get("avatar_url"))
+    description = _text(account_obj.get("description"))
+    store_country_code = _text(account_obj.get("storeCountryCode"))
+    store_country_src = _text(account_obj.get("storeCountrySrc"))
+    store_region = _text(account_obj.get("storeRegion")) or ("CN" if info.get("cn") else region_raw.upper())
+
     auth["token"] = access
     auth["accessToken"] = access
     if refresh:
@@ -208,12 +242,23 @@ def _build_auth(account: dict, existing: dict | None, now: int,
     auth["userId"] = uid
     auth["expiredAt"] = _iso(exp)
     auth["refreshExpiredAt"] = _iso(rexp)
-    auth["tokenReleaseAt"] = _iso(now)
+    auth["tokenReleaseAt"] = _text(raw_auth.get("tokenReleaseAt")) or _iso(now)
     auth["host"] = host
     auth["loginHost"] = host
-    auth["authClientId"] = _text(auth.get("authClientId")) or _text(extra.get("client_id")) or info["client_id"]
+    auth["authClientId"] = (
+        _text(raw_auth.get("authClientId"))
+        or _text(extra.get("client_id"))
+        or info["client_id"]
+    )
+    token_type = _text(account.get("token_type")) or _text(raw_auth.get("tokenType"))
+    if token_type and ("tokenType" in raw_auth or "token_type" in raw_auth):
+        auth["tokenType"] = token_type
     region_name = "CN" if info.get("cn") else region_raw.upper()
-    auth["userRegion"] = {"region": region_name, "_aiRegion": region_name}
+    user_region = copy.deepcopy(raw_auth.get("userRegion")) if isinstance(raw_auth.get("userRegion"), dict) else {}
+    ai_region = _text(user_region.get("_aiRegion")) or _text(user_region.get("region")) or region_name
+    user_region["region"] = ai_region
+    user_region["_aiRegion"] = ai_region
+    auth["userRegion"] = user_region
     auth.setdefault("loginRegion", region_raw)
     auth.setdefault("authDomain", info["auth_domain"])
     auth["platformId"] = plat
@@ -225,13 +270,13 @@ def _build_auth(account: dict, existing: dict | None, now: int,
         "organization": "",
         "work_country": "",
         "email": email,
-        "avatar_url": "",
-        "description": "",
-        "scope": "marscode",
-        "loginScope": info.get("auth_from") or "trae",
-        "storeCountryCode": "",
-        "storeCountrySrc": "",
-        "storeRegion": region_name,
+        "avatar_url": avatar_url,
+        "description": description,
+        "scope": scope,
+        "loginScope": login_scope,
+        "storeCountryCode": store_country_code,
+        "storeCountrySrc": store_country_src,
+        "storeRegion": store_region,
         "userTag": user_tag,
     })
     auth["account"] = account_obj
@@ -370,11 +415,8 @@ def _running_pids(app_path: str | None, platform_id: str = PLATFORM) -> list[int
 
 
 def _token_fresh(account: dict) -> bool:
-    access = _text(account.get("access_token"))
-    if not access:
-        return False
-    exp = trae._jwt_exp(access)
-    return bool(exp and exp > time.time() + 60)
+    """是否已处于官方免刷新窗口内（与 Cockpit 启动窗口判定一致）。"""
+    return not trae.should_refresh_for_launch(account)
 
 
 def _adopt_client_credentials(account: dict, current: dict | None) -> bool:
@@ -403,6 +445,7 @@ def _adopt_client_credentials(account: dict, current: dict | None) -> bool:
     if client_refresh:
         fields["refresh_token"] = client_refresh
     extra = _extra(account)
+    extra["trae_auth_raw"] = copy.deepcopy(auth_obj)
     rexp = (trae._parse_iso_ts(auth_obj.get("refreshExpiredAt") or auth_obj.get("refreshExpiresAt"))
             or trae._jwt_exp(client_refresh))
     if rexp:
@@ -499,7 +542,7 @@ def _switch_locked(account_id: str, *, app_override: str | None,
     if not _token_fresh(account):
         refreshed = False
         try:
-            refreshed = bool(trae._refresh_token(account))
+            refreshed = bool(trae.prepare_credentials_for_launch(account))
         except Exception:
             refreshed = False
         if refreshed:
@@ -516,6 +559,14 @@ def _switch_locked(account_id: str, *, app_override: str | None,
 
     if (_auth_uid(current) == uid and _auth_access(current) == access
             and _auth_refresh(current) == _text(account.get("refresh_token"))):
+        try:
+            conn = store.connect()
+            try:
+                store.touch_account_recency(conn, plat, acc_id)
+            finally:
+                conn.close()
+        except Exception:
+            pass
         return {
             "ok": True,
             "platform": plat,
@@ -603,6 +654,22 @@ def _switch_locked(account_id: str, *, app_override: str | None,
         pass
 
     launched = False
+    switched_at = int(time.time())
+    try:
+        conn = store.connect()
+        try:
+            latest = accounts.get_account(conn, acc_id) or account
+            latest_extra = _extra(latest)
+            latest_extra["trae_auth_raw"] = copy.deepcopy(written_auth)
+            accounts.update_account(
+                conn, acc_id, extra=json.dumps(latest_extra, ensure_ascii=False),
+                last_used=switched_at, last_switched_at=switched_at,
+            )
+            store.touch_account_recency(conn, plat, acc_id, switched=True, ts=switched_at)
+        finally:
+            conn.close()
+    except Exception:
+        pass
     if launch:
         if app_path:
             launched, launch_warning = wb_switch._launch_client(app_path)
@@ -610,6 +677,11 @@ def _switch_locked(account_id: str, *, app_override: str | None,
                 warnings.append(launch_warning)
         else:
             warnings.append(f"未检测到本机 {label} 客户端，已写入登录态但未自动启动客户端")
+    if launched:
+        try:
+            trae.schedule_metadata_refresh(acc_id, storage_path)
+        except Exception:
+            pass
 
     name = _text(account.get("name")) or uid
     return {

@@ -19,6 +19,7 @@ let EXPORT_STATE = null; // { platform, res, doc }
 let LOGIN = { id: null, url: null, timer: null, closeTimer: null, gen: 0, mode: "add", oauth: false, reauth: null };
 const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 const TRAE_PLATFORMS = ["trae_cn", "trae_solo_cn", "trae", "trae_solo"];
+const TOKEN_PLATFORMS = [...OAUTH_PLATFORMS, ...TRAE_PLATFORMS];
 const TRAE_CN_PLATFORMS = ["trae_cn", "trae_solo_cn"];
 const isTraePlatform = (pid) => TRAE_PLATFORMS.includes(pid);
 const isTraeCnPlatform = (pid) => TRAE_CN_PLATFORMS.includes(pid);
@@ -753,8 +754,14 @@ function roExpireToday(a) {
 const PF_SEARCH = {};
 const PF_FILTER = {};
 const PF_SORT = {};
+const PF_GROUP = {};
+const PF_TRAE_PLAN = {};
+const PF_TRAE_VALID = {};
+const PF_VIEW = {};
 const PF_SORT_OPTS = [
   ["default", "默认排序"],
+  ["last_used", "最近使用优先"],
+  ["plan", "按套餐排序"],
   ["rem_desc", "额度从高到低"],
   ["rem_asc", "额度从低到高"],
   ["exp_asc", "到期最近优先"],
@@ -762,6 +769,7 @@ const PF_SORT_OPTS = [
   ["todo", "待签到优先"],
   ["name", "按名称排序"],
 ];
+let TRAE_CK_MODAL = null;
 const PLATFORM_SITE = {
   codebuddy_cn: "https://www.codebuddy.cn/", codebuddy: "https://www.codebuddy.ai/",
   workbuddy: "https://www.workbuddy.cn/", workbuddy_ai: "https://www.workbuddy.ai/",
@@ -1206,8 +1214,25 @@ function renderAccounts() {
     const doneM = (a) => !!a.passed;
     const doneC = (a) => ["success", "already_checked", "inactive"].includes(a.checkin?.status);
     const passF = (done) => flt === "all" || (flt === "done" ? done : !done);
-    const mList = mAll.filter((a) => match(a.alias, a.name, a.email, a.uid) && passF(doneM(a)));
-    const cList = cAll.filter((a) => match(a.alias, a.name, a.plan) && passF(doneC(a)));
+    const planFilter = PF_TRAE_PLAN[pid] || "";
+    const validFilter = PF_TRAE_VALID[pid] || "";
+    const abnormal = (a) => ["invalid", "error", "failed"].includes(a.status)
+      || ["invalid", "error"].includes(a.quota_status);
+    const passTrae = (a, plan) => {
+      if (!isTraePlatform(pid)) return true;
+      if (planFilter && cleanPlanText(plan || "") !== planFilter) return false;
+      if (validFilter) {
+        const invalid = abnormal(a);
+        if (validFilter === "valid" ? invalid : !invalid) return false;
+      }
+      return true;
+    };
+    const mList = mAll.filter((a) => {
+      if (!match(a.alias, a.name, a.email, a.uid) || !passF(doneM(a))) return false;
+      return passTrae(a, a.credit_detail?.plan || a.plan || "");
+    });
+    const cList = cAll.filter((a) =>
+      match(a.alias, a.name, a.plan) && passF(doneC(a)) && passTrae(a, a.plan || ""));
     return { pid, meta, cg, mAll, cAll, mList, cList, kw, flt, totalCount: mAll.length + cAll.length };
   };
 
@@ -1325,6 +1350,7 @@ function renderAccounts() {
         ? `<div class="q-nodata">登录已失效，请重新登录后刷新额度</div>`
         : total != null ? `<div class="q-amount"><b>${fmtC(total)}</b><span>/ ${fmtC(totalCap)}</span></div>
       <div class="bar"><div class="fill ${pctCls}" style="width:${pct ?? 0}%"></div></div>` : `<div class="q-nodata">积分尚未获取，点底部刷新按钮重试</div>`}
+      ${!invalid && isTraePlatform(a.platform) ? traeQuotaMetaHtml(a) : ""}
       ${invalid ? `<div class="q-reauth-row"><button class="btn primary q-reauth-btn" type="button" data-act="relogin" data-pf="${esc(a.platform)}">${KEY_SVG}<span>重新登录</span></button><span class="q-reauth-tip">${esc(meta.label)} 登录已失效</span></div>` : `${monthlyStripHtml(cd?.monthly)}${!cd?.monthly && a.reset_at ? resetRowHtml(a.reset_at) : ""}
       <div class="q-foot">
         <span class="q-exp ${expCls}">${expTxt || " "}</span>
@@ -1425,6 +1451,8 @@ function renderAccounts() {
         exp: creditEarliestExpiry(a.credit_detail),
         done: !!a.passed,
         name: a.alias || a.name || "",
+        plan: cleanPlanText(a.credit_detail?.plan || a.plan || ""),
+        last: Number(a.last_used || 0),
       })),
       ...cList.map((a) => {
         const bad = ["invalid", "error", "failed"].includes(a.status) || ["error", "invalid"].includes(a.quota_status);
@@ -1435,6 +1463,8 @@ function renderAccounts() {
           exp: bad ? null : (a.next_expiry || null),
           done: ["success", "already_checked", "inactive"].includes(a.checkin?.status),
           name: a.alias || a.name || "",
+          plan: cleanPlanText(a.plan || ""),
+          last: Number(a.last_used || 0),
         };
       }),
     ];
@@ -1454,22 +1484,136 @@ function renderAccounts() {
       else if (sortKey === "exp_asc") r = numCmp(ts(x.exp), ts(y.exp), false);
       else if (sortKey === "exp_desc") r = numCmp(ts(x.exp), ts(y.exp), true);
       else if (sortKey === "todo") r = x.done === y.done ? numCmp(x.rem, y.rem, true) : (x.done ? 1 : -1);
+      else if (sortKey === "last_used") r = numCmp(x.last, y.last, true);
+      else if (sortKey === "plan") r = String(x.plan).localeCompare(String(y.plan), "zh-Hans-CN", { numeric: true, sensitivity: "base" });
       else if (sortKey === "name") r = String(x.name).localeCompare(String(y.name), "zh-Hans-CN", { numeric: true, sensitivity: "base" });
       if (r !== 0) return r;
       return x.kind === y.kind ? 0 : (x.kind === "m" ? -1 : 1);
     });
-    const cards = sortItems.map((it) => it.kind === "m" ? managedCardHtml(it.a) : readOnlyCardHtml(it.a, cg, meta, pid)).join("");
+    const renderSortedItem = (it) => it.kind === "m"
+      ? managedCardHtml(it.a) : readOnlyCardHtml(it.a, cg, meta, pid);
+    const isTrae = isTraePlatform(pid);
+    const viewMode = isTrae && PF_VIEW[pid] === "table" ? "table" : "card";
+    const grouped = (() => {
+      if (PF_GROUP[pid] !== "tag") return null;
+      const groups = new Map();
+      sortItems.forEach((it) => {
+        const rawTags = it.a?.tags || (it.a?.tag ? [it.a.tag] : []);
+        const tags = [...new Set(rawTags.map((tag) => String(tag || "").trim()).filter(Boolean))];
+        (tags.length ? tags : ["未分组"]).forEach((tag) => {
+          if (!groups.has(tag)) groups.set(tag, []);
+          groups.get(tag).push(it);
+        });
+      });
+      const ordered = [...groups.keys()].sort((left, right) => {
+        if (left === "未分组") return -1;
+        if (right === "未分组") return 1;
+        return left.localeCompare(right, "zh-Hans-CN", { numeric: true, sensitivity: "base" });
+      });
+      return ordered.map((tag) => ({ tag, items: groups.get(tag) }));
+    })();
+    const cards = grouped
+      ? grouped.map(({ tag, items }) => `<div class="pf-tag-group">
+        <div class="pf-tag-head"><span>${esc(tag)}</span><b>${items.length}</b></div>
+        <div class="pf-tag-grid">${items.map(renderSortedItem).join("")}</div>
+      </div>`).join("")
+      : sortItems.map(renderSortedItem).join("");
+    const traeTableRow = (it) => {
+      const a = it.a;
+      const isM = it.kind === "m";
+      const invalid = isM
+        ? a.status === "invalid"
+        : (a.status === "invalid" || a.quota_status === "invalid" || a.checkin?.status === "invalid");
+      const failed = !isM && !invalid
+        && (a.status === "failed" || a.status === "error" || a.quota_status === "error");
+      const isCurrent = !!a.current;
+      const dispName = a.alias || a.name || (isM ? "TRAE 账号" : "—");
+      const planRaw = cleanPlanText(isM ? (a.credit_detail?.plan || a.plan || "") : (a.plan || ""));
+      const planBadge = planRaw
+        ? `<span class="tier-badge ${planBadgeClass(planRaw, isM ? a.credit_detail?.plan_style : a.plan_style)}">${esc(planRaw)}</span>`
+        : `<span class="tt-muted">—</span>`;
+      const curBadge = isCurrent ? `<span class="cur-badge" title="本机客户端当前正在使用的账号">当前使用</span>` : "";
+      const renameBtn = `<button class="q-name-edit" type="button" data-act="rename-account" data-kind="${isM ? "managed" : "ro"}" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.name || "")}" data-alias="${esc(a.alias || "")}" data-tag="${esc(a.tag || "")}" data-tags="${esc((a.tags || (a.tag ? [a.tag] : [])).join(","))}" title="重命名 / 设置标签">${PENCIL_SVG}</button>`;
+      const canSwitch = SWITCH_PLATFORMS.includes(pid) && !isCurrent && !!a.id;
+      const syncHint = SESSION_SYNC_SWITCH_PLATFORMS.includes(pid) ? "并同步本地会话" : "";
+      const openTitle = canSwitch
+        ? `打开并切换到「${dispName}」（写入客户端登录态${syncHint}）`
+        : `打开 ${appDisplayName(pid) || cg?.label || meta.label}`;
+      let quotaHtml, statusHtml, actsHtml;
+      if (isM) {
+        const passed = a.passed;
+        const paused = !a.enabled;
+        const ckCls = invalid ? "bad" : paused ? "gray" : passed ? "ok" : "todo";
+        const ckTxt = invalid ? "登录失效" : paused ? "已暂停" : passed ? "今日已签" : "待签到";
+        quotaHtml = invalid
+          ? `<span class="tt-muted">登录已失效，请重新登录后刷新额度</span>`
+          : (traeQuotaMetaHtml(a, true)
+            || (it.rem != null ? `<div class="trae-quota-main">剩余 ${fmtC(it.rem)}</div>`
+              : `<span class="tt-muted">积分尚未获取</span>`));
+        statusHtml = `<span class="status-pill ${ckCls}"><i></i>${ckTxt}</span>`;
+        actsHtml = `<button class="m-detail-btn" type="button" data-act="credit-detail" title="查看额度明细">${RO_DETAIL_SVG}<span>额度明细</span></button>
+          <div class="card-actions">
+            <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(pid)}"${canSwitch ? ` data-acc="${esc(a.id)}" data-name="${esc(dispName)}"` : ""} title="${esc(openTitle)}">${PLAY_SVG}</button>
+            <button class="card-action-btn" type="button" data-act="credits" title="刷新额度与签到状态">${REFRESH_SVG}</button>
+            ${invalid ? "" : `<button class="card-action-btn ${passed ? "done" : ""}" type="button" data-act="checkin-history" data-kind="managed" data-pf="${esc(pid)}" data-acc="${esc(a.id)}" data-name="${esc(a.name || "")}" title="${passed ? "今日已签到 · 查看签到记录" : "查看签到记录 / 立即签到"}">${CAL_SVG}</button>`}
+            <button class="card-action-btn danger" type="button" data-act="delete" title="删除账号">${TRASH_SVG}</button>
+          </div>`;
+      } else {
+        const ck = readOnlyCheckinState(a);
+        const ckAct = roCheckinAction(pid, a);
+        const hasNum = !invalid && a.remaining != null;
+        quotaHtml = invalid ? `<span class="tt-muted">登录已失效</span>`
+          : failed ? `<span class="tt-muted">额度查询失败</span>`
+            : hasNum
+              ? `<div class="trae-quota-main">剩余 ${fmtNum(a.remaining)}${a.total != null ? ` / ${fmtNum(a.total)}` : ""}</div>`
+              : `<span class="tt-muted">无余额数据</span>`;
+        statusHtml = invalid ? `<span class="status-pill bad"><i></i>登录失效</span>`
+          : failed ? `<span class="status-pill bad"><i></i>查询失败</span>`
+            : `<span class="status-pill ${ck.cls}" title="${a.checkin_supported ? "今日签到状态" : "该平台暂无签到"}"><i></i>${ck.txt}</span>`;
+        actsHtml = `<button class="m-detail-btn" type="button" data-act="ro-detail" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" title="查看额度明细">${RO_DETAIL_SVG}<span>额度明细</span></button>
+          <div class="card-actions">
+            <button class="card-action-btn success" type="button" data-act="open-app" data-pf="${esc(pid)}"${canSwitch ? ` data-acc="${esc(a.id)}" data-name="${esc(dispName)}"` : ""} title="${esc(openTitle)}">${PLAY_SVG}</button>
+            <button class="card-action-btn" type="button" data-act="ro-refresh" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" title="刷新额度与签到状态">${REFRESH_SVG}</button>
+            ${invalid
+              ? `<button class="card-action-btn warn" type="button" disabled title="登录已失效，请重新登录对应客户端">${CAL_SVG}</button>`
+              : `<button class="card-action-btn ${ckAct.cls}" type="button" data-act="${ckAct.act}" data-kind="ro" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.name || "")}" title="${esc(ckAct.title)}">${CAL_SVG}</button>`}
+            <button class="card-action-btn danger" type="button" data-act="ro-hide" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.name || "")}" title="从列表移除">${TRASH_SVG}</button>
+          </div>`;
+      }
+      const rowCls = [isCurrent ? "is-current" : "", invalid || failed ? "is-bad" : ""].filter(Boolean).join(" ");
+      return `<tr class="${rowCls}" data-id="${esc(a.id || "")}">
+        <td class="tt-acc"><div class="tt-acc-in">
+          ${cardAvatarHtml(pid, meta, dispName)}
+          <div class="tt-acc-txt">
+            <div class="tt-acc-name"><span class="q-name" title="${esc(a.alias && a.name ? dispName + "（原 " + a.name + "）" : dispName)}">${esc(dispName)}</span>${curBadge}${accTagsHtml(a)}${renameBtn}</div>
+            <div class="tt-acc-sub" title="${esc(meta.label)} · ID ${esc(a.uid || "—")}">${esc(meta.label)} · ${esc(a.uid || "—")}</div>
+          </div>
+        </div></td>
+        <td class="tt-plan">${planBadge}</td>
+        <td class="tt-quota">${quotaHtml}</td>
+        <td class="tt-used" title="${a.last_used ? esc(new Date(Number(a.last_used) * 1000).toLocaleString()) : ""}">${esc(fmtLastUsed(it.last || a.last_used))}</td>
+        <td class="tt-status">${statusHtml}</td>
+        <td class="tt-acts"><div class="tt-acts-in">${actsHtml}</div></td>
+      </tr>`;
+    };
     const cOk = cAll.filter((a) => !["invalid", "error", "failed"].includes(a.status) && !["error", "invalid"].includes(a.quota_status));
     const cap = mAll.reduce((s, a) => s + (a.credit_detail?.total != null ? a.credit_detail.total : 0), 0)
       + cOk.reduce((s, a) => s + (a.remaining != null ? a.remaining : 0), 0);
     const expireToday = mAll.reduce((s, a) => s + creditExpireToday(a.credit_detail), 0)
       + cOk.reduce((s, a) => s + roExpireToday(a), 0);
-    const isTrae = isTraePlatform(pid);
     const wbPlat = WB_CHECKIN_PLATFORMS.includes(pid);
     const platformLabel = cg?.label || meta.label;
     let gridInner;
-    if (cards) gridInner = cards;
-    else if ((kw || (flt && flt !== "all")) && totalCount > 0) gridInner = `<div class="acc-empty small">${kw ? `没有匹配「${esc(PF_SEARCH[pid] || "")}」的账号` : "当前筛选下没有账号"}</div>`;
+    if (viewMode === "table" && sortItems.length) {
+      const tbody = grouped
+        ? grouped.map(({ tag, items }) => `<tr class="trae-table-group"><td colspan="6"><div class="pf-tag-head"><span>${esc(tag)}</span><b>${items.length}</b></div></td></tr>${items.map(traeTableRow).join("")}`).join("")
+        : sortItems.map(traeTableRow).join("");
+      gridInner = `<div class="trae-table-wrap"><table class="trae-table">
+        <thead><tr><th class="tt-acc">账号</th><th class="tt-plan">套餐</th><th class="tt-quota">额度</th><th class="tt-used">最近使用</th><th class="tt-status">状态</th><th class="tt-acts">操作</th></tr></thead>
+        <tbody>${tbody}</tbody>
+      </table></div>`;
+    } else if (cards) gridInner = cards;
+    else if ((kw || (flt && flt !== "all") || (isTrae && (PF_TRAE_PLAN[pid] || PF_TRAE_VALID[pid]))) && totalCount > 0) gridInner = `<div class="acc-empty small">${kw ? `没有匹配「${esc(PF_SEARCH[pid] || "")}」的账号` : "当前筛选下没有账号"}</div>`;
     else if (isTrae && ACTIVE_PLATFORM !== "all") gridInner = `<div class="add-card" id="add-card-inline"><span class="add-plus">+</span><span class="add-t">添加新账号</span><span class="add-s">打开登录弹窗，支持官方授权 / 本机导入 / JSON 导入</span></div>`;
     else if (!isTrae && totalCount === 0) gridInner = `<div class="acc-empty small">还没有「${esc(platformLabel)}」账号，点下方工具栏「+」打开客户端登录后，再点刷新即可同步过来。</div>`;
     else gridInner = "";
@@ -1493,6 +1637,7 @@ function renderAccounts() {
       <button class="pf-act primary" type="button" data-act="pf-add" data-pf="${esc(pid)}" title="添加账号：登录、本机 / Cockpit 导入或 JSON 导入">${PLUS_SVG}</button>
       <button class="pf-act ${(allDone || wbDone || mmDone) ? "done" : ""}" type="button" data-act="pf-checkin" data-pf="${esc(pid)}" title="${esc(ckTitle)}">${CAL_SVG}</button>
       <button class="pf-act" type="button" data-act="pf-refresh" data-pf="${esc(pid)}" title="${isTrae ? "刷新积分与额度" : "刷新额度与签到状态"}">${REFRESH_SVG}</button>
+      ${isTraeCnPlatform(pid) ? `<button class="pf-act" type="button" data-act="trae-auto-checkin" data-pf="${esc(pid)}" title="TRAE 自动签到配置与运行记录">${RESET_CLOCK_SVG}</button>` : ""}
       <button class="pf-act" type="button" data-act="pf-settings" data-pf="${esc(pid)}" title="平台设置（应用路径检测等）">${GEAR_SVG}</button>
       ${(family && ["workbuddy", "codebuddy_cn"].includes(family.active)) ? `<span class="pf-sep"></span><button class="pf-act" type="button" data-act="pf-account-sync" data-pf="${esc(family.active)}" title="账号互转：同步到 ${family.active === "workbuddy" ? "WorkBuddy Code 国内版" : "WorkBuddy 国内版"}">${SYNC_SVG}</button>` : `<span class="pf-sep"></span>`}
       <button class="pf-act" type="button" data-act="pf-export" data-pf="${esc(pid)}" ${totalCount ? "" : "disabled"} title="导出该平台账号 JSON">${EXPORT_SVG}</button>
@@ -1508,15 +1653,44 @@ function renderAccounts() {
         <button class="pf-chip ${curFlt === "todo" ? "on" : ""}" type="button" data-pf-filter="todo" data-pf="${esc(pid)}">未签到 <b>${todoCount}</b></button>
       </div>` : "";
     const statsRow = totalCount > 0 ? `<span class="q-sum">剩余合计 <b>${fmtNum(cap)}</b></span><span class="q-sum q-sum-exp ${expireToday > 0 ? "hot" : ""}" title="当日过期：今天到期且当前仍可用的积分合计"><span class="q-sum-lb">当日过期</span><b>${fmtC(expireToday)}</b></span>` : "";
+    const traePlans = [...new Set(mAll.map((a) => cleanPlanText(
+      a.credit_detail?.plan || a.plan || ""
+    )).filter(Boolean))].sort((left, right) =>
+      left.localeCompare(right, "zh-Hans-CN", { numeric: true, sensitivity: "base" }));
+    const curPlan = PF_TRAE_PLAN[pid] || "";
+    const curValid = PF_TRAE_VALID[pid] || "";
+    const traeFilters = isTrae ? `
+      ${traePlans.length ? `<label class="pf-select" title="按套餐筛选"><select data-pf-plan="${esc(pid)}" aria-label="按套餐筛选">
+        <option value="">全部套餐</option>
+        ${traePlans.map((plan) => `<option value="${esc(plan)}" ${curPlan === plan ? "selected" : ""}>${esc(plan)}</option>`).join("")}
+      </select></label>` : ""}
+      <label class="pf-select" title="按账号有效性筛选"><select data-pf-valid="${esc(pid)}" aria-label="按账号有效性筛选">
+        <option value="" ${!curValid ? "selected" : ""}>全部状态</option>
+        <option value="valid" ${curValid === "valid" ? "selected" : ""}>仅正常账号</option>
+        <option value="invalid" ${curValid === "invalid" ? "selected" : ""}>仅失效账号</option>
+      </select></label>` : "";
+    const hasTags = mAll.concat(cAll).some((a) =>
+      (a.tags || (a.tag ? [a.tag] : [])).some((tag) => String(tag || "").trim()));
+    const groupCtl = hasTags ? `<label class="pf-select" title="账号分组"><select data-pf-group="${esc(pid)}" aria-label="账号分组">
+      <option value="" ${PF_GROUP[pid] !== "tag" ? "selected" : ""}>不分组</option>
+      <option value="tag" ${PF_GROUP[pid] === "tag" ? "selected" : ""}>按标签分组</option>
+    </select></label>` : "";
     const sortCtl = totalCount > 0 ? `<label class="pf-sort" title="排序方式">
           <svg viewBox="0 0 24 24"><path d="M7 4v16M7 20l-3-3M7 20l3-3M13 6h7M13 12h5M13 18h3"/></svg>
           <select data-pf-sort="${esc(pid)}" aria-label="排序方式">${PF_SORT_OPTS.map(([v, lb]) => `<option value="${v}" ${sortKey === v ? "selected" : ""}>${lb}</option>`).join("")}</select>
         </label>` : "";
+    const viewSwitch = isTrae ? `<div class="pf-viewswitch" role="group" aria-label="视图切换">
+        <button class="pf-viewbtn ${viewMode === "card" ? "on" : ""}" type="button" data-pf-view="card" data-pf="${esc(pid)}" title="卡片视图" aria-label="卡片视图" aria-pressed="${viewMode === "card"}"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></button>
+        <button class="pf-viewbtn ${viewMode === "table" ? "on" : ""}" type="button" data-pf-view="table" data-pf="${esc(pid)}" title="列表视图" aria-label="列表视图" aria-pressed="${viewMode === "table"}"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+      </div>` : "";
     const toolRow = `<div class="pf-toolrow">
       <div class="pf-bar">
         <label class="pf-search pf-search-wide"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" data-pf-search="${esc(pid)}" placeholder="${totalCount > 0 ? "搜索账号名称、备注或 ID…" : "暂无账号可搜索"}" title="搜索 ${esc(meta.label)} 账号" value="${esc(PF_SEARCH[pid] || "")}" ${totalCount > 0 ? "" : "disabled"}></label>
         ${kw ? `<button class="pf-clear" type="button" data-pf-clear="${esc(pid)}">清除搜索</button>` : ""}
         ${sortCtl}
+        ${traeFilters}
+        ${groupCtl}
+        ${viewSwitch}
         <div class="pf-bar-right">
           ${statsRow}
           ${pfActs}
@@ -1529,7 +1703,7 @@ function renderAccounts() {
         ${chipRow ? `<div class="q-head-right">${chipRow}</div>` : ""}
       </div>
       ${toolRow}
-      <div class="q-grid q-grid-acc">${gridInner}</div>
+      <div class="q-grid q-grid-acc${viewMode === "table" ? " is-trae-table" : ""}">${gridInner}</div>
     </div>`;
   };
 
@@ -2100,6 +2274,73 @@ function monthlyStripHtml(m, pkgs) {
     ${reset ? resetChipHtml(reset, "q-monthly-exp") : ""}
   </div>`;
 }
+
+function traeUsageSummary(a) {
+  const cd = a?.credit_detail || {};
+  const model = cd.usage_model || "";
+  const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+  const creditsRemaining = num(cd.credits_remaining);
+  const creditsUsed = num(cd.credits_used);
+  const creditsLimit = num(cd.credits_limit);
+  const fastAvailable = num(cd.fast_request_available);
+  const fastLimit = num(cd.fast_request_limit);
+  const fastUsed = num(cd.fast_request_used);
+  const fastPerMonth = num(cd.fast_request_per_month);
+  const spent = num(cd.spent_usd);
+  const total = num(cd.total_usd);
+  const basicQuota = num(cd.basic_quota);
+  const basicUsage = num(cd.basic_usage);
+  const bonusQuota = num(cd.bonus_quota);
+  const bonusUsage = num(cd.bonus_usage);
+  const hourly = num(cd.hourly_percentage);
+  const weekly = num(cd.weekly_percentage);
+  const soloLimit = num(cd.solo_parallel_limit);
+  let main = "";
+  if (model === "credits" || !!cd.credits_unlimited || creditsRemaining != null || creditsUsed != null) {
+    if (cd.credits_unlimited) main = "积分不限量";
+    else if (creditsRemaining != null) main = `剩余积分 ${fmtC(creditsRemaining)}`;
+    else if (creditsUsed != null) main = `已用积分 ${fmtC(creditsUsed)}`;
+    if (creditsLimit != null && creditsRemaining != null) main += ` / ${fmtC(creditsLimit)}`;
+  } else if (model === "fast_request" || fastAvailable != null || fastLimit != null) {
+    if (fastAvailable === -1 || fastLimit === -1) main = "速通额度不限";
+    else if (fastAvailable != null) main = `速通可用 ${fmtNum(fastAvailable)} 次`;
+    if (fastLimit != null && fastLimit >= 0) main += ` / ${fmtNum(fastLimit)}`;
+    if (fastUsed != null) main += ` · 已用 ${fmtNum(fastUsed)}`;
+  } else if (spent != null && total != null && total > 0) {
+    main = `已用 $${fmtNum(spent)} / $${fmtNum(total)}`;
+  } else if (total > 0) {
+    main = `额度上限 $${fmtNum(total)}`;
+  }
+  const rows = [];
+  if (hourly || weekly) rows.push(`小时 ${fmtNum(hourly || 0)}% · 每周 ${fmtNum(weekly || 0)}%`);
+  if (model === "usd" || basicQuota != null) {
+    if (basicQuota != null) rows.push(`基础 $${fmtNum(basicUsage || 0)} / $${fmtNum(basicQuota)}`);
+    if (bonusQuota != null) rows.push(`赠送 $${fmtNum(bonusUsage || 0)} / $${fmtNum(bonusQuota)}`);
+  }
+  if (fastPerMonth != null) rows.push(`快请求/月 ${fmtNum(fastPerMonth)}`);
+  if (cd.has_solo_package || soloLimit != null) rows.push(soloLimit != null ? `Solo 并发 ${fmtNum(soloLimit)}` : "含 Solo 套餐");
+  if (cd.has_package) rows.push("含积分包");
+  if (cd.pay_as_you_go_open) rows.push(`按量付费${cd.pay_as_you_go_usd ? ` $${fmtNum(cd.pay_as_you_go_usd)}` : "已开启"}`);
+  if (cd.is_active === false && cd.is_canceled) rows.push("套餐已取消");
+  else if (cd.is_active === false) rows.push("套餐未生效");
+  if (cd.is_billed_yearly) rows.push("年付");
+  if (cd.usage_exhausted) rows.push("额度已用尽");
+  const reset = cd.reset_at || a?.plan_reset_at || a?.reset_at;
+  if (reset) rows.push(`重置 ${fmtResetAbs(reset) || String(reset).slice(5, 16)}`);
+  const err = a?.quota_query_last_error;
+  return { main, rows, error: err || "", model };
+}
+
+function traeQuotaMetaHtml(a, detailed = false) {
+  const info = traeUsageSummary(a);
+  if (!info.main && !info.rows.length && !info.error) return "";
+  const metrics = info.rows.map((item) => `<span class="trae-metric">${esc(item)}</span>`).join("");
+  return `<div class="trae-quota-meta${detailed ? " is-detail" : ""}">
+    ${info.main ? `<div class="trae-quota-main">${esc(info.main)}</div>` : ""}
+    ${metrics ? `<div class="trae-metrics">${metrics}</div>` : ""}
+    ${info.error ? `<div class="trae-quota-error">${esc(info.error)}</div>` : ""}
+  </div>`;
+}
 function cmMonthlyHtml(m, pkgs) {
   if (!m) return "";
   const { rem, total, exp, reset } = monthlySpan(m, pkgs);
@@ -2156,6 +2397,7 @@ function renderCreditModal() {
       ? groups.map(cmCreditGroupHtml).join("")
       : `<div class="cm-empty-mini">暂无额度明细，点右上角「刷新」重新获取</div>`;
     $("#cm-body").innerHTML = stats
+      + (isTraePlatform(a.platform) ? traeQuotaMetaHtml(a, true) : "")
       + cmMonthlyHtml(monthly, monthlyGroup?.items || [])
       + (groups.length || !monthly ? `<div class="cm-sec-title">额度明细<span>${pkgCount} 个额度包 · ${allGroups.length} 个分组</span></div>${groupHtml}` : "");
     renderCreditExtra(a.platform, a.id);
@@ -2558,6 +2800,234 @@ async function saveCheckinSettings() {
     err.textContent = e.message; err.hidden = false;
   }
   btn.disabled = false;
+}
+
+function traecEnsureTimeOptions() {
+  const fill = (el, max) => {
+    if (!el || el.dataset.ready) return;
+    let html = "";
+    for (let i = 0; i <= max; i++) {
+      const value = String(i).padStart(2, "0");
+      html += `<option value="${value}">${value}</option>`;
+    }
+    el.innerHTML = html;
+    el.dataset.ready = "1";
+  };
+  fill($("#traec-start-h"), 23);
+  fill($("#traec-end-h"), 24);
+  fill($("#traec-start-m"), 59);
+  fill($("#traec-end-m"), 59);
+}
+
+function traecSetTime(prefix, minutes) {
+  traecEnsureTimeOptions();
+  const [hour, minute] = fmtMinute(minutes).split(":");
+  if ($(`#${prefix}-h`)) $(`#${prefix}-h`).value = hour;
+  if ($(`#${prefix}-m`)) $(`#${prefix}-m`).value = minute;
+}
+
+function traecGetTime(prefix) {
+  traecEnsureTimeOptions();
+  const hour = $(`#${prefix}-h`)?.value || "00";
+  const minute = $(`#${prefix}-m`)?.value || "00";
+  return toMin(`${hour}:${prefix === "traec-end" && hour === "24" ? "00" : minute}`);
+}
+
+function traecFillConfig(cfg) {
+  if (!cfg || !$("#traec-enabled")) return;
+  $("#traec-enabled").checked = !!cfg.enabled;
+  $("#traec-enabled-state").textContent = cfg.enabled ? "已开启" : "已关闭";
+  traecSetTime("traec-start", cfg.window_start ?? 360);
+  traecSetTime("traec-end", cfg.window_end ?? 720);
+  $("#traec-retries").value = cfg.max_retries ?? 0;
+  $("#traec-interval").value = cfg.retry_interval ?? 5;
+}
+
+function traecLogStatus(status) {
+  const meta = {
+    success: ["成功", "ok"], already_checked: ["已签到", "ok"],
+    failed: ["失败", "bad"], partial: ["部分成功", "warn"],
+    inactive: ["不可用", "muted"], no_accounts: ["无账号", "muted"],
+  };
+  return meta[status] || [status || "未知", "muted"];
+}
+
+function traecDuration(ms) {
+  const value = Math.max(0, Number(ms || 0));
+  if (!value) return "";
+  return value >= 1000 ? `${(value / 1000).toFixed(value >= 10000 ? 0 : 1)} 秒` : `${Math.round(value)} ms`;
+}
+
+function renderTraeCheckinModal() {
+  const state = TRAE_CK_MODAL;
+  if (!state || !$("#modal-trae-checkin") || $("#modal-trae-checkin").hidden) return;
+  const err = $("#traec-err");
+  if (err) {
+    err.hidden = !state.error;
+    err.textContent = state.error || "";
+  }
+  const busy = !!state.busy;
+  ["#traec-refresh", "#traec-clear", "#traec-run", "#traec-save"].forEach((id) => {
+    const button = $(id);
+    if (button) button.disabled = busy || state.loading;
+  });
+  if (state.config) traecFillConfig(state.config);
+  const logs = Array.isArray(state.logs) ? state.logs : [];
+  $("#traec-log-summary").textContent = state.loading
+    ? "加载中…"
+    : `${logs.length} 天记录 · 最近 ${logs[0]?.timestamp || "暂无"}`;
+  $("#traec-logs").innerHTML = state.loading
+    ? `<div class="traec-empty">正在读取运行记录…</div>`
+    : !logs.length
+      ? `<div class="traec-empty">还没有自动签到运行记录</div>`
+      : logs.map((log, index) => {
+          const details = Array.isArray(log.details) ? log.details : [];
+          const status = log.status || "failed";
+          const [statusText, tone] = traecLogStatus(status);
+          const duration = traecDuration(log.duration_ms ?? log.durationMs);
+          const counts = [
+            `成功 ${Number(log.success_count ?? log.successCount ?? 0)}`,
+            `已签到 ${Number(log.already_checked_count ?? log.alreadyCheckedCount ?? 0)}`,
+            `失败 ${Number(log.failed_count ?? log.failedCount ?? 0)}`,
+          ];
+          const inactive = Number(log.inactive_count ?? log.inactiveCount ?? 0);
+          if (inactive) counts.push(`不可用 ${inactive}`);
+          const detailHtml = details.map((item) => {
+            const [itemText, itemTone] = traecLogStatus(item.status);
+            const name = item.email || item.name || item.accountId || item.account_id || "账号";
+            const time = item.time ? ` · ${item.time}` : "";
+            const message = item.message ? `<span>${esc(item.message)}</span>` : "";
+            return `<div class="traec-row">
+              <span class="traec-dot ${esc(itemTone)}"></span>
+              <div><b>${esc(name)}</b><small>${esc(itemText + time)}${message}</small></div>
+            </div>`;
+          }).join("");
+          return `<details class="traec-log" ${index === 0 ? "open" : ""}>
+            <summary>
+              <span class="traec-log-date">${esc(log.date || String(log.timestamp || "").slice(0, 10) || "—")}</span>
+              <span class="traec-status ${esc(tone)}">${esc(statusText)}</span>
+              <span class="traec-log-counts">${esc(counts.join(" · "))}</span>
+              <span class="traec-log-duration">${esc(duration)}</span>
+            </summary>
+            <div class="traec-details">${detailHtml || `<div class="traec-empty small">本轮没有账号明细</div>`}</div>
+          </details>`;
+        }).join("");
+}
+
+async function loadTraeCheckinModal(quiet = false) {
+  const state = TRAE_CK_MODAL;
+  if (!state) return;
+  if (!quiet) state.loading = true;
+  state.error = "";
+  renderTraeCheckinModal();
+  try {
+    const [configRes, logsRes] = await Promise.all([
+      api("/api/trae/auto-checkin/config"),
+      api("/api/trae/auto-checkin/logs?limit=30"),
+    ]);
+    if (TRAE_CK_MODAL !== state) return;
+    state.config = configRes.config || null;
+    state.logs = Array.isArray(logsRes.logs) ? logsRes.logs : [];
+  } catch (e) {
+    if (TRAE_CK_MODAL !== state) return;
+    state.error = e.message || "读取 TRAE 自动签到信息失败";
+  }
+  state.loading = false;
+  renderTraeCheckinModal();
+}
+
+function openTraeCheckinModal(pid = "trae_cn") {
+  TRAE_CK_MODAL = {
+    pid: isTraeCnPlatform(pid) ? pid : "trae_cn",
+    config: null, logs: [], loading: true, busy: false, error: "",
+  };
+  const modal = $("#modal-trae-checkin");
+  if (!modal) return;
+  modal.hidden = false;
+  traecEnsureTimeOptions();
+  renderTraeCheckinModal();
+  loadTraeCheckinModal();
+}
+
+function closeTraeCheckinModal() {
+  TRAE_CK_MODAL = null;
+  const modal = $("#modal-trae-checkin");
+  if (modal) modal.hidden = true;
+}
+
+async function saveTraeCheckinSettings() {
+  const state = TRAE_CK_MODAL;
+  if (!state) return;
+  const start = traecGetTime("traec-start");
+  const end = traecGetTime("traec-end");
+  if (start >= end) {
+    state.error = "结束时间必须晚于开始时间";
+    renderTraeCheckinModal();
+    return;
+  }
+  state.busy = true;
+  state.error = "";
+  renderTraeCheckinModal();
+  try {
+    const result = await api("/api/trae/auto-checkin/config", {
+      enabled: $("#traec-enabled").checked,
+      window_start: start,
+      window_end: end,
+      max_retries: Number($("#traec-retries").value || 0),
+      retry_interval: Number($("#traec-interval").value || 5),
+    });
+    if (TRAE_CK_MODAL !== state) return;
+    state.config = result.config || state.config;
+    toast("TRAE 自动签到设置已保存");
+    loadTraeCheckinModal(true);
+  } catch (e) {
+    state.error = e.message || "保存失败";
+  }
+  state.busy = false;
+  renderTraeCheckinModal();
+}
+
+async function runTraeCheckinNow() {
+  const state = TRAE_CK_MODAL;
+  if (!state || state.busy) return;
+  state.busy = true;
+  state.error = "";
+  renderTraeCheckinModal();
+  try {
+    const result = await api("/api/trae/auto-checkin/run-now", { force: true });
+    const done = Array.isArray(result.results) ? result.results.length : 0;
+    toast(done ? `TRAE 签到已执行，共处理 ${done} 个账号` : "当前没有可执行的 TRAE 账号");
+    [ACC, OV, TASKS] = await Promise.all([
+      api("/api/accounts").catch(() => ACC),
+      api("/api/overview").catch(() => OV),
+      api("/api/tasks").catch(() => TASKS),
+    ]);
+    renderAccounts();
+    renderDash();
+    await loadTraeCheckinModal(true);
+  } catch (e) {
+    state.error = e.message || "执行失败";
+  }
+  state.busy = false;
+  renderTraeCheckinModal();
+}
+
+async function clearTraeCheckinLogs() {
+  const state = TRAE_CK_MODAL;
+  if (!state || state.busy) return;
+  state.busy = true;
+  state.error = "";
+  renderTraeCheckinModal();
+  try {
+    await api("/api/trae/auto-checkin/logs/clear", {});
+    if (TRAE_CK_MODAL !== state) return;
+    state.logs = [];
+    toast("TRAE 运行记录已清空");
+  } catch (e) {
+    state.error = e.message || "清空失败";
+  }
+  state.busy = false;
+  renderTraeCheckinModal();
 }
 
 async function refreshCheckinStatus(btn) {
@@ -3980,6 +4450,20 @@ function daysUntil(s) {
   const a = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const b = new Date(info.d.getFullYear(), info.d.getMonth(), info.d.getDate()).getTime();
   return Math.round((b - a) / 86400000);
+}
+function fmtLastUsed(ts) {
+  const n = Number(ts || 0);
+  if (!n || !isFinite(n)) return "—";
+  const d = new Date(n * 1000);
+  if (isNaN(d.getTime())) return "—";
+  const diff = Math.max(0, Date.now() - d.getTime());
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins} 分钟前`;
+  if (mins < 24 * 60) return `${Math.floor(mins / 60)} 小时前`;
+  if (mins < 7 * 24 * 60) return `${Math.floor(mins / (24 * 60))} 天前`;
+  const pad = (v) => String(v).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 /* ---------------- 日志（签到记录 / 运行日志） ---------------- */
 let LOGS_MODAL = null; // { tab, items, total, hasMore, loading, loadingMore, error, stats, today, updatedAt, filter, rt, rtFilter, seq }
@@ -5645,7 +6129,7 @@ function openLogin(pid) {
   if ($("#add-m-login")) $("#add-m-login").hidden = !supportsLogin;
   if ($("#add-m-local")) $("#add-m-local").hidden = !supportsLocal;
   if ($("#add-m-cockpit")) $("#add-m-cockpit").hidden = !supportsCockpit;
-  const supportsToken = OAUTH_PLATFORMS.includes(addPid);
+  const supportsToken = TOKEN_PLATFORMS.includes(addPid);
   if ($("#add-m-token")) $("#add-m-token").hidden = !supportsToken;
   if ($("#add-token-panel")) $("#add-token-panel").hidden = true;
   if ($("#add-token-input")) $("#add-token-input").value = "";
@@ -5925,7 +6409,7 @@ async function submitAddToken() {
   const input = $("#add-token-input");
   const err = $("#add-token-err");
   const token = (input?.value || "").trim();
-  if (!OAUTH_PLATFORMS.includes(pid)) { toast("该平台暂不支持粘贴 access token", 2800); return; }
+  if (!TOKEN_PLATFORMS.includes(pid)) { toast("该平台暂不支持粘贴 access token", 2800); return; }
   if (!token) {
     if (err) { err.textContent = "请输入 access token"; err.hidden = false; }
     return;
@@ -6213,6 +6697,8 @@ document.addEventListener("click", async (e) => {
   }
   const pfChip = e.target.closest("[data-pf-filter]");
   if (pfChip) { PF_FILTER[pfChip.dataset.pf] = pfChip.dataset.pfFilter; renderAccounts(); return; }
+  const pfView = e.target.closest("[data-pf-view]");
+  if (pfView) { PF_VIEW[pfView.dataset.pf] = pfView.dataset.pfView; renderAccounts(); return; }
   const pfClear = e.target.closest("[data-pf-clear]");
   if (pfClear) {
     const clrPid = pfClear.dataset.pfClear;
@@ -6376,6 +6862,12 @@ document.addEventListener("click", async (e) => {
   }
   if (e.target.id === "modal-login") { closeLogin(); return; }
 
+  if (e.target.id === "traec-close" || e.target.id === "modal-trae-checkin") { closeTraeCheckinModal(); return; }
+  if (e.target.id === "traec-refresh") { loadTraeCheckinModal(); return; }
+  if (e.target.id === "traec-save") { saveTraeCheckinSettings(); return; }
+  if (e.target.id === "traec-run") { runTraeCheckinNow(); return; }
+  if (e.target.id === "traec-clear") { clearTraeCheckinLogs(); return; }
+
   if (e.target.id === "ck-close" || e.target.id === "modal-checkin") { closeCheckinModal(); return; }
   if (e.target.id === "ck-refresh") { ckRefresh(e.target); return; }
   if (e.target.id === "ck-run-all") { ckRunAll(e.target); return; }
@@ -6507,6 +6999,7 @@ document.addEventListener("click", async (e) => {
     if (act === "ro-hide") { hideRoAccount(actBtn); return; }
     if (act === "pf-add") { openLogin(actBtn.dataset.pf); return; }
     if (act === "pf-checkin") { openCheckinModal(actBtn.dataset.pf); return; }
+    if (act === "trae-auto-checkin") { openTraeCheckinModal(actBtn.dataset.pf); return; }
     if (act === "pf-sessions") { openSessionsPage(); return; }
     if (act === "pf-settings") { openPlatformSettings(actBtn.dataset.pf); return; }
     if (act === "xhx-claim") { startXhxClaim(actBtn.dataset.acc, actBtn); return; }
@@ -6596,6 +7089,7 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault(); psAction("save-path");
   }
   if (e.key === "Escape") {
+    if (TRAE_CK_MODAL) { closeTraeCheckinModal(); return; }
     if (LOGS_MODAL) { closeLogsModal(); return; }
     if (PROBE_STATE) { closeProbeModal(); return; }
     if (BATCH_MODAL) { closeBatchModal(); return; }
@@ -6661,7 +7155,23 @@ document.addEventListener("change", async (e) => {
     renderAccounts();
     return;
   }
+  if (e.target.matches && e.target.matches("select[data-pf-plan]")) {
+    PF_TRAE_PLAN[e.target.dataset.pfPlan] = e.target.value;
+    renderAccounts();
+    return;
+  }
+  if (e.target.matches && e.target.matches("select[data-pf-valid]")) {
+    PF_TRAE_VALID[e.target.dataset.pfValid] = e.target.value;
+    renderAccounts();
+    return;
+  }
+  if (e.target.matches && e.target.matches("select[data-pf-group]")) {
+    PF_GROUP[e.target.dataset.pfGroup] = e.target.value;
+    renderAccounts();
+    return;
+  }
   if (e.target.id === "sch-enabled") { const t = $("#sch-enabled-txt"); if (t) t.textContent = e.target.checked ? "已开启" : "已关闭"; return; }
+  if (e.target.id === "traec-enabled") { const t = $("#traec-enabled-state"); if (t) t.textContent = e.target.checked ? "已开启" : "已关闭"; return; }
   if (e.target.id === "export-mask") { renderExportPre(); return; }
   if (e.target.id === "export-all") {
     if (!EXPORT_STATE) return;

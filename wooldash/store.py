@@ -73,6 +73,9 @@ CREATE TABLE IF NOT EXISTS my_accounts (
   email TEXT,
   access_token TEXT,
   refresh_token TEXT,
+  token_type TEXT,
+  expires_at INTEGER DEFAULT 0,
+  refresh_expires_at INTEGER DEFAULT 0,
   device_id TEXT,
   machine_id TEXT,
   device_key TEXT,
@@ -92,6 +95,14 @@ CREATE TABLE IF NOT EXISTS my_accounts (
   last_checkin_status TEXT,
   last_checkin_message TEXT,
   last_error TEXT,
+  last_used INTEGER DEFAULT 0,
+  last_switched_at INTEGER DEFAULT 0,
+  plan_type TEXT,
+  plan_reset_at INTEGER DEFAULT 0,
+  status_reason TEXT,
+  quota_query_last_error TEXT,
+  quota_query_last_error_at INTEGER DEFAULT 0,
+  usage_updated_at INTEGER DEFAULT 0,
   created_at TEXT,
   updated_at TEXT
 );
@@ -123,7 +134,8 @@ CREATE TABLE IF NOT EXISTS checkin_logs (
   action TEXT,
   status TEXT,
   message TEXT,
-  credit INTEGER
+  credit INTEGER,
+  duration_ms INTEGER DEFAULT 0
 );
 """
 
@@ -138,11 +150,25 @@ MIGRATIONS = {
         ("window_end", "INTEGER DEFAULT 630"),
         ("max_retries", "INTEGER DEFAULT 3"),
         ("retry_interval", "INTEGER DEFAULT 15"),
+        ("last_used", "INTEGER DEFAULT 0"),
+        ("last_switched_at", "INTEGER DEFAULT 0"),
+        ("plan_type", "TEXT"),
+        ("plan_reset_at", "INTEGER DEFAULT 0"),
+        ("status_reason", "TEXT"),
+        ("quota_query_last_error", "TEXT"),
+        ("quota_query_last_error_at", "INTEGER DEFAULT 0"),
+        ("usage_updated_at", "INTEGER DEFAULT 0"),
+        ("token_type", "TEXT"),
+        ("expires_at", "INTEGER DEFAULT 0"),
+        ("refresh_expires_at", "INTEGER DEFAULT 0"),
     ],
     "imported_accounts": [
         ("refresh_token", "TEXT"),
         ("refresh_expires_at", "INTEGER DEFAULT 0"),
         ("token_type", "TEXT DEFAULT 'Bearer'"),
+    ],
+    "checkin_logs": [
+        ("duration_ms", "INTEGER DEFAULT 0"),
     ],
 }
 
@@ -157,7 +183,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 _IMPORTED_SECRET_COLS = ("access_token", "refresh_token")
-_IMPORTED_EXTRA_SECRETS = ("auth_raw", "profile_raw")
+_IMPORTED_EXTRA_SECRETS = (
+    "auth_raw", "profile_raw",
+    "trae_auth_raw", "trae_profile_raw", "trae_entitlement_raw",
+    "trae_usage_raw", "trae_server_raw",
+)
 _MANAGED_SECRET_COLS = ("access_token", "refresh_token", "device_key")
 
 
@@ -302,6 +332,15 @@ def encrypt_managed_fields(fields: dict) -> dict:
     for col in _MANAGED_SECRET_COLS:
         if col in out and out[col] is not None:
             out[col] = _encrypt_secret(out[col]) if out[col] else ""
+    if "extra" in out and out["extra"] not in (None, ""):
+        extra = out["extra"]
+        if isinstance(extra, str):
+            try:
+                extra = json.loads(extra)
+            except (TypeError, ValueError):
+                extra = None
+        if isinstance(extra, dict):
+            out["extra"] = json.dumps(_encrypt_extra(extra), ensure_ascii=False)
     return out
 
 
@@ -311,6 +350,13 @@ def decrypt_managed_row(row) -> dict:
     for col in _MANAGED_SECRET_COLS:
         if col in d and d[col]:
             d[col] = _decrypt_secret(d[col])
+    if d.get("extra"):
+        try:
+            extra = json.loads(d["extra"]) if isinstance(d["extra"], str) else d["extra"]
+            if isinstance(extra, dict):
+                d["extra"] = json.dumps(_decrypt_extra(extra), ensure_ascii=False)
+        except (TypeError, ValueError):
+            pass
     return d
 
 
@@ -355,12 +401,20 @@ def _migrate_plaintext_secrets(conn: sqlite3.Connection) -> None:
         secret_cols = [c for c in _MANAGED_SECRET_COLS if c in cols]
         if secret_cols:
             select_cols = ", ".join(["id"] + secret_cols)
+            select_cols += ", extra"
             for row in conn.execute(f"SELECT {select_cols} FROM my_accounts").fetchall():
                 updates = {}
                 for col in secret_cols:
                     val = row[col] or ""
                     if val and not token_vault.is_encrypted(val):
                         updates[col] = _encrypt_secret(val)
+                if not updates:
+                    try:
+                        extra = json.loads(row["extra"] or "{}")
+                    except (TypeError, ValueError):
+                        extra = {}
+                    if isinstance(extra, dict) and _encrypt_extra(_decrypt_extra(extra)) != extra:
+                        updates["extra"] = json.dumps(_encrypt_extra(extra), ensure_ascii=False)
                 if not updates:
                     continue
                 sets = ", ".join(f"{k} = ?" for k in updates)
@@ -1030,6 +1084,24 @@ def touch_account_recency(conn: sqlite3.Connection, platform: str, account_id: s
             item["last_used"] = max(int(item.get("last_used") or 0), now)
         d[key] = item
         meta_set(conn, ACCOUNT_RECENCY_KEY, json.dumps(d, ensure_ascii=False))
+    try:
+        sets: list[str] = []
+        args: list = []
+        if used:
+            sets.append("last_used = MAX(COALESCE(last_used, 0), ?)")
+            args.append(now)
+        if switched:
+            sets.append("last_switched_at = MAX(COALESCE(last_switched_at, 0), ?)")
+            args.append(now)
+        if sets:
+            args.extend((platform, aid))
+            conn.execute(
+                f"UPDATE my_accounts SET {', '.join(sets)} WHERE platform = ? AND id = ?",
+                args,
+            )
+            conn.commit()
+    except sqlite3.Error:
+        pass
     return item
 
 
