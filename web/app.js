@@ -18,15 +18,19 @@ let JSON_IMPORT_STATE = null; // { platform }
 let EXPORT_STATE = null; // { platform, res, doc }
 let LOGIN = { id: null, url: null, timer: null, closeTimer: null, gen: 0, mode: "add", oauth: false, reauth: null };
 const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
+const TRAE_PLATFORMS = ["trae_cn", "trae_solo_cn", "trae", "trae_solo"];
+const TRAE_CN_PLATFORMS = ["trae_cn", "trae_solo_cn"];
+const isTraePlatform = (pid) => TRAE_PLATFORMS.includes(pid);
+const isTraeCnPlatform = (pid) => TRAE_CN_PLATFORMS.includes(pid);
 // 支持从本工具直接写入本机客户端登录态并切换的桌面端平台
-const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", "codebuddy_cn", "codebuddy", "trae_cn"];
+const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", "codebuddy_cn", "codebuddy", "trae_cn", "trae_solo_cn", "trae", "trae_solo"];
 // WorkBuddy 系列（含 WorkBuddy Code 国内 / 国际版）切号时迁移本地会话
 const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 const WB_PROBE_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
-const INSTANCE_PLATFORMS = ["workbuddy", "codebuddy_cn", "codebuddy"];
+const INSTANCE_PLATFORMS = ["workbuddy", "codebuddy_cn", "codebuddy", ...TRAE_PLATFORMS];
 // 可直接读取官方客户端本地登录文件的平台；其它平台的“本机账号导入”走 Cockpit 备份数据。
-const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong"];
-const COCKPIT_IMPORT_PLATFORMS = ["trae_cn", "minimaxcode", ...OAUTH_PLATFORMS];
+const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, ...TRAE_PLATFORMS, "minimaxcode", "xiaohuanxiong"];
+const COCKPIT_IMPORT_PLATFORMS = [...TRAE_PLATFORMS, "minimaxcode", ...OAUTH_PLATFORMS];
 function defaultImportSource(pid) {
   return LOCAL_IMPORT_PLATFORMS.includes(pid) ? "local" : "cockpit";
 }
@@ -106,16 +110,17 @@ function fmtMinute(m) {
 /* ---------------- 看板 ---------------- */
 const LINK_FAMILY_META = {
   trae_cn: { icon: "trae_cn", mono: "T", color: "#2f6bf0" },
+  trae_solo_cn: { icon: "trae_cn", mono: "TS", color: "#2f6bf0" },
+  trae: { icon: "trae", mono: "T", color: "#2f6bf0" },
+  trae_solo: { icon: "trae", mono: "TS", color: "#2f6bf0" },
   workbuddy: { icon: "cbwb", mono: "WB", color: "#0d9488" },
   minimaxcode: { icon: "minimaxcode", mono: "MM", color: "#db2777" },
-  huaweiyundao: { icon: "huaweiyundao", mono: "华", color: "#d6453a" },
   xiaohuanxiong: { icon: "xiaohuanxiong", mono: "浣", color: "#f26b1d" },
 };
 const LINK_FAMILIES = [
-  { id: "trae_cn", label: "TRAE 国内版", platforms: ["trae_cn"] },
+  { id: "trae_cn", label: "TRAE 系列", platforms: ["trae_cn", "trae_solo_cn", "trae", "trae_solo"] },
   { id: "workbuddy", label: "WorkBuddy 系列", platforms: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] },
   { id: "minimaxcode", label: "MiniMax Code", platforms: ["minimaxcode"] },
-  { id: "huaweiyundao", label: "华为云码道", platforms: ["huaweiyundao"] },
   { id: "xiaohuanxiong", label: "商汤小浣熊", platforms: ["xiaohuanxiong"] },
 ];
 function inferCardLink(it) {
@@ -210,10 +215,9 @@ const cardTpl = (it) => {
 function dashLinkedFallback(ov) {
   const groups = Object.fromEntries((ov.accounts || []).map((g) => [g.platform, g]));
   const fams = [
-    { id: "trae_cn", label: "TRAE 国内版", platforms: ["trae_cn"] },
+    { id: "trae_cn", label: "TRAE 系列", platforms: ["trae_cn", "trae_solo_cn", "trae", "trae_solo"] },
     { id: "workbuddy", label: "WorkBuddy 系列", platforms: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] },
     { id: "minimaxcode", label: "MiniMax Code", platforms: ["minimaxcode"] },
-    { id: "huaweiyundao", label: "华为云码道", platforms: ["huaweiyundao"] },
     { id: "xiaohuanxiong", label: "商汤小浣熊", platforms: ["xiaohuanxiong"] },
   ];
   return fams.map((f) => {
@@ -390,9 +394,11 @@ function renderDash() {
 /* ---------------- 账号 ---------------- */
 const PLATFORMS_IN_SCOPE = [
   { id: "trae_cn", label: "TRAE 国内版", short: "TRAE", mono: "T", color: "#2f6bf0", ready: true, desc: "字节 TRAE 编程助手，每日签到领积分。" },
+  { id: "trae_solo_cn", label: "TRAE SOLO 国内版", short: "TRAE SOLO", mono: "TS", color: "#2f6bf0", ready: true, desc: "字节 TRAE SOLO 国内版，支持每日签到。" },
+  { id: "trae", label: "TRAE", short: "TRAE", mono: "T", color: "#2f6bf0", ready: true, desc: "字节 TRAE 国际版，支持 OAuth 登录、切换账号与额度查询。" },
+  { id: "trae_solo", label: "TRAE SOLO", short: "TRAE SOLO", mono: "TS", color: "#2f6bf0", ready: true, desc: "字节 TRAE SOLO 国际版，支持 OAuth 登录、切换账号与额度查询。" },
   { id: "cbwb", label: "WorkBuddy", short: "WorkBuddy", mono: "WB", color: "#0d9488", ready: true, desc: "WorkBuddy / WorkBuddy Code 合并展示，可在分组内切换 WorkBuddy 国内版 / WorkBuddy 国际版 / WorkBuddy Code 国内版 / WorkBuddy Code 国际版。" },
   { id: "minimaxcode", label: "MiniMax Code", short: "MiniMax", mono: "MM", color: "#db2777", ready: true, desc: "MiniMax Code 编程助手，每日签到领积分，支持额度明细查询。" },
-  { id: "huaweiyundao", label: "华为云码道", short: "码道", mono: "华", color: "#d6453a", ready: true, desc: "华为云 CodeArts 码道，读取 CodeArts Agent 本机登录态，支持每日福利领取与积分额度查询。" },
   { id: "xiaohuanxiong", label: "商汤小浣熊", short: "小浣熊", mono: "浣", color: "#f26b1d", ready: true, desc: "商汤小浣熊 AI 办公助手，读取本机客户端登录态，支持积分余额、每日积分状态与登录心跳。" },
   { id: "unisound", label: "云知声", short: "云知声", mono: "云", color: "#7a5af8", ready: false, desc: "云知声山海大模型编程助手。" },
   { id: "phanthywork", label: "PhanthyWork", short: "Phanthy", mono: "P", color: "#0f9d8f", ready: false, desc: "PhanthyWork AI 办公/编程助手。" },
@@ -405,17 +411,19 @@ let PLATFORM_SHOW = null; // null = 全部显示
 // 首页平台明细使用的已接入平台端
 const CONNECTED_ENDPOINTS = [
   { id: "trae_cn", label: "TRAE 国内版", mono: "T", color: "#1a73ff" },
+  { id: "trae_solo_cn", label: "TRAE SOLO 国内版", mono: "TS", color: "#1a73ff" },
+  { id: "trae", label: "TRAE", mono: "T", color: "#1a73ff" },
+  { id: "trae_solo", label: "TRAE SOLO", mono: "TS", color: "#1a73ff" },
   { id: "workbuddy", label: "WorkBuddy 国内版", mono: "WB", color: "#0d9488" },
   { id: "codebuddy_cn", label: "WorkBuddy Code 国内版", mono: "WC", color: "#2563eb" },
   { id: "codebuddy", label: "WorkBuddy Code 国际版", mono: "WC", color: "#7c3aed" },
   { id: "workbuddy_ai", label: "WorkBuddy 国际版", mono: "WB", color: "#0f766e" },
   { id: "minimaxcode", label: "MiniMax Code", mono: "MM", color: "#db2777" },
-  { id: "huaweiyundao", label: "华为云码道", mono: "华", color: "#d6453a" },
   { id: "xiaohuanxiong", label: "商汤小浣熊", mono: "浣", color: "#f26b1d" },
 ];
 // 合并展示的平台家族：侧栏一个入口，分组内用 tab 切换
 const PLATFORM_FAMILY = { cbwb: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] };
-const FAMILY_TAB_LABEL = { codebuddy_cn: "WorkBuddy Code 国内版", workbuddy: "WorkBuddy 国内版", codebuddy: "WorkBuddy Code 国际版", workbuddy_ai: "WorkBuddy 国际版" };
+const FAMILY_TAB_LABEL = { codebuddy_cn: "WorkBuddy Code 国内版", workbuddy: "WorkBuddy 国内版", codebuddy: "WorkBuddy Code 国际版", workbuddy_ai: "WorkBuddy 国际版", trae_cn: "TRAE 国内版", trae_solo_cn: "TRAE SOLO 国内版", trae: "TRAE", trae_solo: "TRAE SOLO" };
 const WB_CHECKIN_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 let CBWB_TAB = "";
 try { CBWB_TAB = localStorage.getItem("wool-cbwb-tab") || ""; } catch (e) {}
@@ -424,12 +432,12 @@ function familyTabsOf(id) { return PLATFORM_FAMILY[id] || null; }
 // 真实平台图标（取自 Cockpit Tools 安装包 Resources/native-menu-icons，压缩后放在 web/icons）
 const PLATFORM_ICON = {
   all: "icons/all.svg",
-  trae_cn: "icons/trae_cn.png", trae: "icons/trae.png", trae_solo_cn: "icons/trae_cn.png",
+  trae_cn: "icons/trae_cn.png", trae: "icons/trae.png", trae_solo_cn: "icons/trae_cn.png", trae_solo: "icons/trae.png",
   cbwb: "icons/workbuddy.png",
   codebuddy_cn: "icons/codebuddy.png", codebuddy: "icons/codebuddy.png",
   workbuddy: "icons/workbuddy.png", workbuddy_ai: "icons/workbuddy.png",
   minimaxcode: "icons/minimaxcode.png", qoder: "icons/qoder.png", qoder_cn: "icons/qoder_cn.png",
-  huaweiyundao: "icons/codearts.svg", xiaohuanxiong: "icons/xiaohuanxiong.png",
+  xiaohuanxiong: "icons/xiaohuanxiong.png",
   unisound: "icons/unisound.png", phanthywork: "icons/phanthywork.png",
   haimian: "icons/haimian.png", meoo: "icons/meoo.png", modelscope: "icons/modelscope.png",
 };
@@ -757,11 +765,10 @@ const PF_SORT_OPTS = [
 const PLATFORM_SITE = {
   codebuddy_cn: "https://www.codebuddy.cn/", codebuddy: "https://www.codebuddy.ai/",
   workbuddy: "https://www.workbuddy.cn/", workbuddy_ai: "https://www.workbuddy.ai/",
-  trae_cn: "https://www.trae.cn/", trae: "https://www.trae.ai/",
+  trae_cn: "https://www.trae.cn/", trae_solo_cn: "https://www.trae.cn/", trae: "https://www.trae.ai/", trae_solo: "https://www.trae.ai/",
   qoder: "https://qoder.com/", qoder_cn: "https://qoder.cn/",
   claude_manager: "https://claude.ai/", codex: "https://chatgpt.com/codex",
   minimaxcode: "https://agent.minimax.cn/",
-  huaweiyundao: "https://codearts.huaweicloud.com/",
   xiaohuanxiong: "https://xiaohuanxiong.com/work",
 };
 const RO_DETAIL_SVG = `<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>`;
@@ -794,7 +801,7 @@ function roCheckinAction(pid, a) {
   const ck = a.checkin || {};
   if (ck.status === "success" || ck.status === "already_checked") return { act: "checkin-history", cls: "done", disabled: false, title: "今日已签到 · 查看签到记录" };
   if (!a.checkin_supported) return { act: "checkin-history", cls: "muted", disabled: false, title: "查看签到记录（该平台暂无签到）" };
-  if (ck.status === "inactive" && pid !== "huaweiyundao") return { act: "checkin-history", cls: "muted", disabled: false, title: "今日不可签到 · 查看签到记录" };
+  if (ck.status === "inactive") return { act: "checkin-history", cls: "muted", disabled: false, title: "今日不可签到 · 查看签到记录" };
   return { act: "checkin-history", cls: "", disabled: false, title: "查看签到记录 / 立即签到" };
 }
 
@@ -902,7 +909,7 @@ async function refreshPlatform(pid, btn, act) {
   const label = platformMetaOf(pid).label;
   try {
     let n = 0, authN = 0, failN = 0;
-    if (act !== "ro-refresh" && pid === "trae_cn") {
+    if (act !== "ro-refresh" && isTraePlatform(pid)) {
       const r = await api("/api/accounts/credits/refresh", { platform: pid });
       const vals = Object.values(r.results || {});
       n = vals.filter((x) => x.ok).length;
@@ -913,7 +920,7 @@ async function refreshPlatform(pid, btn, act) {
       if (r1 && r1.ok === false) throw new Error(r1.error || "刷新签到状态失败");
       const r2 = await api("/api/platform-refresh/run", { platform: pid, kind: "quota" });
       if (r2 && r2.ok === false) throw new Error(r2.error || "刷新额度失败");
-    } else if (pid === "minimaxcode" || pid === "huaweiyundao" || pid === "xiaohuanxiong") {
+    } else if (pid === "minimaxcode" || pid === "xiaohuanxiong") {
       const r = await api("/api/platform-refresh/run", { platform: pid, kind: "quota" });
       if (r && r.ok === false) throw new Error(r.error || "刷新失败");
     } else {
@@ -924,8 +931,8 @@ async function refreshPlatform(pid, btn, act) {
     ACC = await api("/api/accounts");
     renderDash(); renderAccounts(); renderPlatformNav(); renderCreditModal();
     const extra = `${authN ? `，${authN} 个需重新登录` : ""}${failN ? `，${failN} 个刷新失败` : ""}`;
-    toast(pid === "trae_cn" ? `已刷新 ${label} 的 ${n} 个账号积分与额度${extra}`
-      : (WB_CHECKIN_PLATFORMS.includes(pid) || pid === "minimaxcode" || pid === "huaweiyundao" || pid === "xiaohuanxiong") ? `已刷新 ${label} 的额度与签到状态` : `已刷新 ${label} 额度`);
+    toast(isTraePlatform(pid) ? `已刷新 ${label} 的 ${n} 个账号积分与额度${extra}`
+      : (WB_CHECKIN_PLATFORMS.includes(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong") ? `已刷新 ${label} 的额度与签到状态` : `已刷新 ${label} 额度`);
   } catch (err) {
     toast("刷新失败：" + err.message);
     try {
@@ -1376,7 +1383,7 @@ function renderAccounts() {
         </div>
         ${invalid ? `<span class="status-pill bad"><i></i>登录失效</span>` : failed ? `<span class="status-pill bad"><i></i>查询失败</span>` : pct != null ? `<span class="q-pct ${pctCls}">${pct}%</span>` : (!hasNum ? `<span class="status-pill gray"><i></i>无余额数据</span>` : "")}
       </div>
-      ${invalid || failed ? `<div class="q-nodata q-ro-err">${invalid ? (pid === "huaweiyundao" ? "该账号登录已失效，请打开 CodeArts Agent 重新登录后刷新" : "该账号登录已失效，请重新授权后恢复额度查询") : "额度查询失败，请稍后重试"}</div>` : ""}
+      ${invalid || failed ? `<div class="q-nodata q-ro-err">${invalid ? "该账号登录已失效，请重新授权后恢复额度查询" : "额度查询失败，请稍后重试"}</div>` : ""}
       ${canReauth ? `<div class="q-reauth-row"><button class="btn primary q-reauth-btn" type="button" data-act="reauth" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(dispName)}">${KEY_SVG}<span>重新授权</span></button><span class="q-reauth-tip">使用原账号完成官方授权</span></div>` : ""}
       ${hasNum ? `<div class="q-amount"><b>${fmtNum(a.remaining)}</b>${total != null ? `<span>/ ${fmtNum(total)}</span>` : `<span class="q-amount-sub">可用额度</span>`}</div>
       ${pct != null ? `<div class="bar"><div class="fill ${pctCls}" style="width:${pct}%"></div></div>` : ""}` : (canReauth ? "" : `<div class="q-nodata">${invalid || failed ? "暂时拿不到额度信息" : "该平台暂不返回积分余额"}</div>`)}
@@ -1457,7 +1464,7 @@ function renderAccounts() {
       + cOk.reduce((s, a) => s + (a.remaining != null ? a.remaining : 0), 0);
     const expireToday = mAll.reduce((s, a) => s + creditExpireToday(a.credit_detail), 0)
       + cOk.reduce((s, a) => s + roExpireToday(a), 0);
-    const isTrae = pid === "trae_cn";
+    const isTrae = isTraePlatform(pid);
     const wbPlat = WB_CHECKIN_PLATFORMS.includes(pid);
     const platformLabel = cg?.label || meta.label;
     let gridInner;
@@ -1483,7 +1490,7 @@ function renderAccounts() {
       : mmPlat ? (mmDone ? "今日已全部签到" : "一键签到该平台账号（直接调用官方签到接口）")
       : "查看该平台签到情况";
     const pfActs = `<div class="pf-acts">
-      <button class="pf-act primary" type="button" data-act="pf-add" data-pf="${esc(pid)}" title="${pid === "huaweiyundao" ? "添加账号：读取本机登录态导入或 JSON 导入" : "添加账号：登录、本机 / Cockpit 导入或 JSON 导入"}">${PLUS_SVG}</button>
+      <button class="pf-act primary" type="button" data-act="pf-add" data-pf="${esc(pid)}" title="添加账号：登录、本机 / Cockpit 导入或 JSON 导入">${PLUS_SVG}</button>
       <button class="pf-act ${(allDone || wbDone || mmDone) ? "done" : ""}" type="button" data-act="pf-checkin" data-pf="${esc(pid)}" title="${esc(ckTitle)}">${CAL_SVG}</button>
       <button class="pf-act" type="button" data-act="pf-refresh" data-pf="${esc(pid)}" title="${isTrae ? "刷新积分与额度" : "刷新额度与签到状态"}">${REFRESH_SVG}</button>
       <button class="pf-act" type="button" data-act="pf-settings" data-pf="${esc(pid)}" title="平台设置（应用路径检测等）">${GEAR_SVG}</button>
@@ -1789,7 +1796,7 @@ async function openExportModal(pid) {
 }
 
 function exportAccountOptions(pid) {
-  if (pid === "trae_cn") {
+  if (isTraePlatform(pid)) {
     return (ACC?.managed || []).map((a) => ({
       id: String(a.id || ""), name: a.alias || a.name || a.id || "账号",
     })).filter((a) => a.id);
@@ -1910,7 +1917,7 @@ async function saveExport() {
 
 let BATCH_MODAL = null;
 function batchRowsFor(pid) {
-  if (pid === "trae_cn") {
+  if (isTraePlatform(pid)) {
     return (ACC?.managed || []).map((a) => ({ id: String(a.id || ""), name: a.alias || a.name || a.id || "账号" }));
   }
   const g = (OV?.accounts || []).find((x) => x.platform === pid);
@@ -1944,7 +1951,7 @@ async function confirmBatchRemove() {
     const r = await api("/api/accounts/delete", { platform: st.platform, ids });
     const missing = Array.isArray(r.missing) ? r.missing : [];
     let hiddenN = 0;
-    if (st.platform !== "trae_cn") {
+    if (!isTraePlatform(st.platform)) {
       for (const aid of missing) {
         try { await api("/api/ro/hide", { platform: st.platform, account_id: aid, hidden: true }); hiddenN += 1; } catch (_) {}
       }
@@ -2609,10 +2616,9 @@ const CK_HISTORY_DAYS = 14;
 const CK_DEFAULT_CFG = { enabled: true, window_start: 510, window_end: 630, max_retries: 0, retry_interval: 5, xhx_claim_auto_open: true };
 
 function ckModeOf(pid) {
-  if (pid === "trae_cn") return "managed";
+  if (isTraePlatform(pid)) return isTraeCnPlatform(pid) ? "managed" : "none";
   if (WB_CHECKIN_PLATFORMS.includes(pid)) return "wb";
   if (pid === "minimaxcode") return "mm";
-  if (pid === "huaweiyundao") return "hyd";
   if (pid === "xiaohuanxiong") return "xhx";
   return "none";
 }
@@ -2655,10 +2661,9 @@ function ckAccountsFor(pid) {
     const invalid = a.status === "invalid" || a.quota_status === "invalid" || ck.status === "invalid";
     const failed = !invalid && ["failed", "error"].includes(ck.status);
     const supported = !!a.checkin_supported;
-    const canDirect = WB_CHECKIN_PLATFORMS.includes(pid) || pid === "trae_cn" || pid === "minimaxcode" || pid === "huaweiyundao" || pid === "xiaohuanxiong";
+    const canDirect = WB_CHECKIN_PLATFORMS.includes(pid) || isTraeCnPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong";
     const total = a.credit_detail?.total != null ? a.credit_detail.total : (a.remaining != null ? a.remaining : null);
     const inactive = ck.status === "inactive";
-    const canRetry = inactive && pid === "huaweiyundao";
     let cls, statusTxt, statusIco;
     if (invalid) { cls = "bad"; statusTxt = "登录失效"; statusIco = IC.ban; }
     else if (ckOk) { cls = "ok"; statusTxt = "已签到"; statusIco = IC.check; }
@@ -2667,20 +2672,20 @@ function ckAccountsFor(pid) {
     else { cls = "todo"; statusTxt = "未签到"; statusIco = IC.x; }
     let actionHtml;
     if (invalid && isReauthPlatform(pid)) actionHtml = `<button class="btn primary small" type="button" data-act="reauth" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.alias || a.name || "")}">重新授权</button>`;
-    else if (invalid) actionHtml = `<button class="btn small warn" type="button" disabled>${pid === "huaweiyundao" ? "请打开 CodeArts Agent 重新登录" : "请重新登录"}</button>`;
+    else if (invalid) actionHtml = `<button class="btn small warn" type="button" disabled>请重新登录</button>`;
     else if (ckOk) actionHtml = `<button class="btn small ck-claimed" type="button" disabled>${IC.check} 已领取</button>`;
-    else if (inactive && !canRetry) actionHtml = (pid === "xiaohuanxiong" && /手动/.test(ck.message || ""))
+    else if (inactive) actionHtml = (pid === "xiaohuanxiong" && /手动/.test(ck.message || ""))
       ? `<button class="btn primary small" type="button" data-act="xhx-claim" data-pf="xiaohuanxiong" data-acc="${esc(a.id || "")}" data-name="${esc(a.alias || a.name || "")}">${IC.gift} 领取每日积分</button>`
       : `<button class="btn small" type="button" disabled>${IC.ban} ${/手动/.test(ck.message || "") ? "需手动领取" : "今日不可签到"}</button>`;
-    else if (canDirect && supported) actionHtml = `<button class="btn primary small" type="button" data-mck-act="row-checkin" data-kind="ro" data-acc="${esc(a.id || "")}">${IC.gift} ${canRetry ? "重试签到" : "签到"}</button>`;
+    else if (canDirect && supported) actionHtml = `<button class="btn primary small" type="button" data-mck-act="row-checkin" data-kind="ro" data-acc="${esc(a.id || "")}">${IC.gift} 签到</button>`;
     else actionHtml = `<button class="btn small" type="button" disabled>暂不支持签到</button>`;
     const subParts = [label];
     const sch = TASKS?.schedules?.[`${pid}::${a.id}`];
     if (sch && sch.minute != null) subParts.push(`计划 ${fmtMinute(sch.minute)}`);
     if (ck.at && ckOk) subParts.push(`签到于 ${String(ck.at).slice(0, 5)}`);
     rows.push({
-      id: a.id, name: a.alias || a.name || "—", kind: "ro", ok: ckOk && !invalid, invalid, canCheckin: canDirect && supported && !invalid && (!inactive || canRetry),
-      cls, statusTxt, statusIco, total, message: invalid ? (isReauthPlatform(pid) ? "账号登录已失效，请点击重新授权" : (pid === "huaweiyundao" ? "账号登录已失效，请打开 CodeArts Agent 重新登录后刷新" : "账号登录已失效，请重新登录对应客户端")) : (ck.message || ""), sub: subParts.join(" · "), actionHtml,
+      id: a.id, name: a.alias || a.name || "—", kind: "ro", ok: ckOk && !invalid, invalid, canCheckin: canDirect && supported && !invalid && !inactive,
+      cls, statusTxt, statusIco, total, message: invalid ? (isReauthPlatform(pid) ? "账号登录已失效，请点击重新授权" : "账号登录已失效，请重新登录对应客户端") : (ck.message || ""), sub: subParts.join(" · "), actionHtml,
     });
   });
   return rows;
@@ -2802,7 +2807,7 @@ async function ckRefresh(btn) {
   const label = FAMILY_TAB_LABEL[pid] || platformMetaOf(pid).label;
   if (btn) { btn.disabled = true; btn.classList.add("is-loading"); }
   try {
-    if (pid === "trae_cn") {
+    if (isTraeCnPlatform(pid)) {
       const r = await api("/api/checkin/refresh-status", {});
       toast(traeStatusSummary(r.results));
     } else if (WB_CHECKIN_PLATFORMS.includes(pid)) {
@@ -2811,7 +2816,7 @@ async function ckRefresh(btn) {
       const r2 = await api("/api/platform-refresh/run", { platform: pid, kind: "quota" });
       if (r2 && r2.ok === false) throw new Error(r2.error || "刷新额度失败");
       toast(`已刷新 ${label} 的签到状态与额度`);
-    } else if (pid === "minimaxcode" || pid === "huaweiyundao" || pid === "xiaohuanxiong") {
+    } else if (pid === "minimaxcode" || pid === "xiaohuanxiong") {
       const r = await api("/api/platform-refresh/run", { platform: pid, kind: "quota" });
       if (r && r.ok === false) throw new Error(r.error || "刷新失败");
       toast(`已刷新 ${label} 的签到状态与额度`);
@@ -2941,12 +2946,12 @@ function ckhAccountInfo() {
   const failed = !invalid && ["failed", "error"].includes(ck.status);
   const inactive = !invalid && ck.status === "inactive";
   const supported = !!a.checkin_supported;
-  const canDirect = (WB_CHECKIN_PLATFORMS.includes(pid) || pid === "trae_cn" || pid === "minimaxcode" || pid === "huaweiyundao" || pid === "xiaohuanxiong") && supported && !invalid && (!inactive || pid === "huaweiyundao");
+  const canDirect = (WB_CHECKIN_PLATFORMS.includes(pid) || isTraeCnPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong") && supported && !invalid && !inactive;
   return {
     name: a.alias || a.name || CKH_MODAL.name || "—", sub: `${label}${cleanPlanText(a.plan) ? ` · ${cleanPlanText(a.plan)}` : ""}${a.alias && a.name ? ` · 原名称 ${a.name}` : ""}`,
     meta, ckOk: ckOk && !invalid, invalid, failed, inactive, supported, canDirect,
     total: invalid ? null : (a.credit_detail?.total != null ? a.credit_detail.total : (a.remaining != null ? a.remaining : null)),
-    message: invalid ? (isReauthPlatform(pid) ? "账号登录已失效，请点击重新授权" : (pid === "huaweiyundao" ? "账号登录已失效，请打开 CodeArts Agent 重新登录后刷新" : "账号登录已失效，请重新登录对应客户端")) : (ck.message || ""),
+    message: invalid ? (isReauthPlatform(pid) ? "账号登录已失效，请点击重新授权" : "账号登录已失效，请重新登录对应客户端") : (ck.message || ""),
   };
 }
 
@@ -2984,7 +2989,7 @@ function renderAccountCheckinModal() {
 
   let btnHtml;
   if (info.invalid) btnHtml = `<button class="btn primary small" type="button" data-ckh-act="relogin">${isReauthPlatform(pid) ? "重新授权" : "重新登录"}</button>`;
-  else if (info.inactive && pid !== "huaweiyundao") btnHtml = (pid === "xiaohuanxiong" && /手动/.test(info.message || ""))
+  else if (info.inactive) btnHtml = (pid === "xiaohuanxiong" && /手动/.test(info.message || ""))
     ? `<button class="btn primary small" type="button" data-ckh-act="xhx-claim">${IC.gift} 领取每日积分</button>`
     : `<button class="btn small" type="button" disabled>${IC.ban} 今日不可签到</button>`;
   else if (!info.canDirect) btnHtml = `<button class="btn small" type="button" disabled>暂不支持签到</button>`;
@@ -3076,7 +3081,7 @@ let PS_RF_SAVING = false;
 let PS_RF_PENDING = null;
 let PS_MODAL_GEN = 0;
 let PS_CK_SEQ = 0, PS_SYNC_SEQ = 0, PS_REFRESH_SEQ = 0, PS_HIDDEN_SEQ = 0, PS_INFO_SEQ = 0, PS_APPS_SEQ = 0;
-const PS_REFRESH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong"];
+const PS_REFRESH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", ...TRAE_PLATFORMS, "minimaxcode", "xiaohuanxiong"];
 const PS_REFRESH_PRESETS = {
   quota: [0, 1, 2, 5, 10, 15, 30, 60, 120, 360],
   account: [0, 1, 2, 5, 10, 15, 30, 60, 120, 360, 1440],
@@ -3432,10 +3437,12 @@ function psAccountCount(pid) {
 function platformModeInfo(pid) {
   const meta = platformMetaOf(pid);
   const pf = PLATFORMS_IN_SCOPE.find((p) => p.id === pid);
-  if (pid === "trae_cn") return { mode: "账号直连 · 签到 / 额度", checkin: "支持每日签到，可设置自动签到时间段", badge: "已适配", ok: true };
+  if (isTraePlatform(pid)) {
+    if (isTraeCnPlatform(pid)) return { mode: "账号直连 · 签到 / 额度", checkin: "支持每日签到，可设置自动签到时间段", badge: "已适配", ok: true };
+    return { mode: "账号直连 · 额度", checkin: "仅国内版支持每日签到", badge: "已适配", ok: true };
+  }
   if (WB_CHECKIN_PLATFORMS.includes(pid)) return { mode: "本地账号 · 直连（签到 / 额度）", checkin: "支持每日签到与自动签到时间段设置", badge: "已适配", ok: true };
   if (pid === "minimaxcode") return { mode: "账号直连 · 签到 / 额度", checkin: "支持每日签到、自动签到时间段设置与额度明细查询", badge: "已适配", ok: true };
-  if (pid === "huaweiyundao") return { mode: "本机登录态 · 直连（签到 / 额度）", checkin: "读取 CodeArts Agent 登录态，支持每日福利领取、自动签到时间段设置与积分额度查询", badge: "已适配", ok: true };
   if (pid === "xiaohuanxiong") return { mode: "本机登录态 · 积分 / 签到状态", checkin: "读取小浣熊客户端登录态，支持积分余额、每日积分状态查询与登录心跳；每日积分需在官方客户端/网页完成验证领取", badge: "已适配", ok: true };
   if (pf && pf.ready) return { mode: "本地账号 · 仅额度", checkin: "暂未接入签到", badge: "已适配", ok: true };
   return { mode: "待适配（仅展示）", checkin: "暂未接入签到", badge: "待适配", ok: false };
@@ -3703,7 +3710,7 @@ function renderPlatformSettings() {
         <button class="btn" type="button" data-ps-act="open" ${busy ? "disabled" : ""}><svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>${info?.app ? "打开应用" : "打开官网"}</button>
         ${info?.url ? `<button class="btn" type="button" data-ps-act="site" ${busy ? "disabled" : ""}>官网</button>` : ""}
         ${ckModeOf(pid) !== "none" ? `<button class="btn" type="button" data-ps-act="open-checkin">每日签到</button>` : ""}
-        ${WB_CHECKIN_PLATFORMS.includes(pid) ? `<button class="btn" type="button" data-ps-act="refresh-tokens" ${busy ? "disabled" : ""} title="手动刷新该平台全部账号的登录凭据">刷新全部凭据</button>` : ""}
+        ${(WB_CHECKIN_PLATFORMS.includes(pid) || isTraePlatform(pid)) ? `<button class="btn" type="button" data-ps-act="refresh-tokens" ${busy ? "disabled" : ""} title="手动刷新该平台全部账号的登录凭据">刷新全部凭据</button>` : ""}
       </div>
     </div>
     ${hiddenCard}
@@ -3951,11 +3958,13 @@ const QUOTA_PF = {
   workbuddy: { mono: "WB", color: "#0d9488" },
   workbuddy_ai: { mono: "WB", color: "#0f766e" },
   trae_cn: { mono: "T", color: "#1a73ff" },
+  trae_solo_cn: { mono: "TS", color: "#1a73ff" },
+  trae: { mono: "T", color: "#1a73ff" },
+  trae_solo: { mono: "TS", color: "#1a73ff" },
   claude_manager: { mono: "C", color: "#d97706" },
   codebuddy: { mono: "WC", color: "#7c3aed" },
   codex: { mono: "CX", color: "#0f9d8f" },
   minimaxcode: { mono: "MM", color: "#db2777" },
-  huaweiyundao: { mono: "华", color: "#d6453a" },
   xiaohuanxiong: { mono: "浣", color: "#f26b1d" },
 };
 const fmtNum = (n) => n == null ? "—" : Math.round(n).toLocaleString("en-US");
@@ -5602,7 +5611,7 @@ function openLogin(pid) {
   LOGIN.mode = "add";
   const meta = platformMetaOf(addPid);
   const label = meta.label;
-  const isTrae = addPid === "trae_cn";
+  const isTrae = isTraePlatform(addPid);
   const isOAuth = isOAuthPlatform(addPid);
   const appName = appDisplayName(addPid) || label;
   $("#modal-login").hidden = false;
@@ -5616,6 +5625,7 @@ function openLogin(pid) {
   $("#login-steps").hidden = true;
   $("#login-done").hidden = true;
   $("#login-done").textContent = "✓ 已添加，正在刷新列表…";
+  const _cbRow = $("#trae-callback-row"); if (_cbRow) { _cbRow.hidden = true; const _cbInp = $("#trae-callback-url"); if (_cbInp) _cbInp.value = ""; }
   $("#login-desc").hidden = false;
   $("#btn-start-login").hidden = false;
   $("#btn-start-login").disabled = false;
@@ -5631,7 +5641,7 @@ function openLogin(pid) {
   if (isMm && $("#mm-region")) $("#mm-region").value = "cn";
   const supportsLocal = LOCAL_IMPORT_PLATFORMS.includes(addPid);
   const supportsCockpit = COCKPIT_IMPORT_PLATFORMS.includes(addPid);
-  const supportsLogin = isTrae || isOAuth || isMm || addPid === "huaweiyundao" || addPid === "xiaohuanxiong";
+  const supportsLogin = isTrae || isOAuth || isMm || addPid === "xiaohuanxiong";
   if ($("#add-m-login")) $("#add-m-login").hidden = !supportsLogin;
   if ($("#add-m-local")) $("#add-m-local").hidden = !supportsLocal;
   if ($("#add-m-cockpit")) $("#add-m-cockpit").hidden = !supportsCockpit;
@@ -5671,13 +5681,6 @@ function openLogin(pid) {
     $("#add-m-local-desc").textContent = `读取官方客户端当前登录的 ${label}账号，按 UID 去重后选择导入`;
     if ($("#add-m-cockpit-desc")) $("#add-m-cockpit-desc").textContent = "读取 Cockpit 中保存的账号，选择后导入到本工具账号库";
     $("#add-m-json-desc").textContent = "输入或上传之前从 TokenDeck 导出的账号 JSON";
-  } else if (addPid === "huaweiyundao") {
-    $("#login-desc").textContent = "在浏览器中打开华为云码道官方授权页，登录后自动回调并添加账号。";
-    $("#add-callout-title").textContent = `${label}账号接入`;
-    $("#add-callout-text").textContent = "支持华为云官方授权登录、读取本机 CodeArts Agent 登录态导入或 JSON 导入；同一账号按 UID 去重。";
-    $("#add-m-login-desc").textContent = "打开华为云码道官方授权页，用华为账号登录后自动添加";
-    $("#add-m-local-desc").textContent = "读取本机 CodeArts Agent 当前登录的账号，选择后导入到本工具账号库";
-    $("#add-m-json-desc").textContent = "输入或上传之前从 TokenDeck 导出的账号 JSON";
   } else if (addPid === "xiaohuanxiong") {
     $("#login-desc").textContent = "读取本机商汤小浣熊桌面端当前登录的账号，选择后导入。";
     $("#add-callout-title").textContent = `${label}账号接入`;
@@ -5696,7 +5699,7 @@ function openLogin(pid) {
 }
 
 function isReauthPlatform(pid) {
-  return OAUTH_PLATFORMS.includes(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "huaweiyundao";
+  return OAUTH_PLATFORMS.includes(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong";
 }
 
 function openReauth(pid, accId, name) {
@@ -5713,7 +5716,6 @@ function openReauth(pid, accId, name) {
   const label = meta.label;
   const isMm = pid === "minimaxcode";
   const isXhx = pid === "xiaohuanxiong";
-  const isHw = pid === "huaweiyundao";
   $("#modal-login").hidden = false;
   setAddIcon(pid, meta);
   $("#add-title").textContent = `重新授权「${name || label}」`;
@@ -5721,8 +5723,6 @@ function openReauth(pid, accId, name) {
     ? "通过 MiniMax 官方授权码重新登录，成功后会自动更新该账号并刷新额度。"
     : isXhx
       ? "通过商汤小浣熊官方授权页重新登录，成功后会自动更新该账号并刷新额度。"
-      : isHw
-        ? "通过华为云码道官方授权页重新登录，成功后会自动更新该账号并刷新额度。"
         : "完成官方授权后会自动恢复该账号并刷新额度。";
   $("#login-desc").hidden = false;
   $("#login-err").hidden = true;
@@ -5741,15 +5741,11 @@ function openReauth(pid, accId, name) {
     ? "点击下方按钮获取授权码，并在 MiniMax 官方授权页使用原账号完成授权；成功后会自动更新该账号的登录凭据。"
     : isXhx
       ? "点击下方按钮打开商汤小浣熊官方授权页，使用原账号完成授权；成功后会自动更新该账号的登录凭据。"
-      : isHw
-        ? "点击下方按钮打开华为云码道官方授权页，使用原账号完成授权；成功后会自动更新该账号的登录凭据。"
         : "使用原账号完成官方授权后，本工具会自动更新该账号的登录凭据并刷新额度；不会改动其它账号。";
   if (note) note.textContent = isMm
     ? "授权在浏览器中完成，凭据只保存在本机；授权成功后会自动保存刷新凭据，后续到期可自动续期。"
     : isXhx
       ? "授权在浏览器中完成，凭据只保存在本机；仅更新要重新授权的原账号，不会改动其它账号。"
-      : isHw
-        ? "授权在浏览器中完成，凭据只保存在本机；仅更新要重新授权的原账号，不会改动其它账号。"
         : "授权在浏览器中完成，凭据只保存在本机；同一账号在 WorkBuddy / WorkBuddy Code 的副本也会尝试一并恢复。";
   const rb = $("#btn-reauth-start");
   rb.hidden = false; rb.disabled = false; rb.textContent = isMm ? "获取授权码并授权" : "打开授权页面";
@@ -5768,7 +5764,6 @@ function closeLogin() {
   if (wasOAuth && lid) {
     const cancelUrl = provider === "minimax" ? "/api/accounts/minimax/login/cancel"
       : provider === "xhx" ? "/api/accounts/xiaohuanxiong/login/cancel"
-      : provider === "huawei" ? "/api/accounts/huaweiyundao/login/cancel"
       : "/api/accounts/oauth/cancel";
     api(cancelUrl, { login_id: lid }).catch(() => {});
   }
@@ -5874,58 +5869,10 @@ async function startXhxLogin(reauth) {
   }
 }
 
-async function startHuaweiLogin(reauth) {
-  const btn = reauth ? $("#btn-reauth-start") : $("#btn-start-login");
-  if (btn && btn.disabled) return;
-  if (reauth && (!LOGIN.reauth || !LOGIN.reauth.acc || LOGIN.reauth.pid !== "huaweiyundao")) {
-    $("#login-err").textContent = "缺少要重新授权的账号信息，请关闭后重试";
-    $("#login-err").hidden = false;
-    return;
-  }
-  if (btn) btn.disabled = true;
-  $("#login-err").hidden = true;
-  try {
-    const payload = {};
-    if (reauth) payload.reauth_account_id = LOGIN.reauth.acc;
-    const r = await api("/api/accounts/huaweiyundao/login/start", payload);
-    LOGIN.id = r.login_id;
-    LOGIN.url = r.url || "";
-    LOGIN.pid = "huaweiyundao";
-    LOGIN.provider = "huawei";
-    LOGIN.oauth = true;
-    LOGIN.userCode = "";
-    LOGIN.mode = reauth ? "reauth" : "add";
-    if (reauth) LOGIN.reauth = { ...LOGIN.reauth };
-    $("#login-desc").hidden = true;
-    $("#add-callout").hidden = true;
-    $("#add-methods").hidden = true;
-    $("#reauth-panel").hidden = true;
-    $("#login-done").hidden = true;
-    $("#login-steps").hidden = false;
-    setLoginCodeVisible(false, "");
-    $("#add-wait-text").textContent = reauth ? "等待你在浏览器中完成华为云码道重新授权…" : "等待你在浏览器中完成华为云码道授权…";
-    $("#add-wait-tip").textContent = "在打开的华为云官方授权页登录并确认授权后会自动跳回本机并添加账号；若页面未自动打开，可点「重新打开」或复制链接到浏览器打开。";
-    $("#login-url").textContent = r.url || "";
-    $("#btn-copy-url").hidden = false; $("#btn-copy-url").textContent = "复制链接";
-    $("#btn-reopen").hidden = false; $("#btn-reopen").textContent = "重新打开";
-    $("#btn-wait-sync").hidden = true;
-    clearLoginTimer();
-    const intervalMs = Math.max(1, Number(r.interval_seconds) || 1.5) * 1000;
-    LOGIN.timerMs = intervalMs;
-    LOGIN.timer = setInterval(pollOAuth, intervalMs);
-    if (r.url) openExternalUrl(r.url);
-  } catch (e) {
-    if (btn) btn.disabled = false;
-    $("#login-err").textContent = e.message || "发起华为云码道授权失败，请重试";
-    $("#login-err").hidden = false;
-  }
-}
-
 async function startOAuth(reauth) {
   const pid = reauth ? (LOGIN.reauth?.pid || "") : (ADD_MODAL.pid || "");
   if (pid === "minimaxcode") return startMiniMaxOAuth(reauth);
   if (pid === "xiaohuanxiong") return startXhxLogin(reauth);
-  if (pid === "huaweiyundao") return startHuaweiLogin(reauth);
   const btn = reauth ? $("#btn-reauth-start") : $("#btn-start-login");
   if (btn && btn.disabled) return;
   if (!pid || !isOAuthPlatform(pid)) {
@@ -6005,13 +5952,13 @@ async function startLogin() {
   const btn = $("#btn-start-login");
   if (btn && btn.disabled) return;
   const pid = ADD_MODAL.pid || "trae_cn";
-  if (isOAuthPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "huaweiyundao") { return startOAuth(false); }
+  if (isOAuthPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong") { return startOAuth(false); }
   if (btn) btn.disabled = true;
   $("#login-err").hidden = true;
-  if (pid === "trae_cn") {
+  if (isTraePlatform(pid)) {
     try {
-      const r = await api("/api/accounts/trae/login/start", {});
-      LOGIN.id = r.login_id; LOGIN.url = r.url; LOGIN.pid = "trae_cn";
+      const r = await api("/api/accounts/trae/login/start", { platform: pid });
+      LOGIN.id = r.login_id; LOGIN.url = r.url; LOGIN.pid = pid;
       LOGIN.oauth = false;
       $("#login-desc").hidden = true;
       $("#add-callout").hidden = true;
@@ -6024,7 +5971,9 @@ async function startLogin() {
       $("#btn-copy-url").hidden = false; $("#btn-copy-url").textContent = "复制链接";
       $("#btn-reopen").textContent = "重新打开";
       $("#btn-wait-sync").hidden = true;
-      LOGIN.timer = setInterval(pollLogin, 1500);
+      const cbRow = $("#trae-callback-row");
+      if (cbRow) cbRow.hidden = false;
+      LOGIN.timer = setInterval(pollLogin, 1000);
       openExternalUrl(r.url);
     } catch (e) {
       if (btn) btn.disabled = false;
@@ -6084,8 +6033,6 @@ async function pollOAuth() {
       ? `/api/accounts/minimax/login/poll?id=${encodeURIComponent(lid)}`
       : LOGIN.provider === "xhx"
         ? `/api/accounts/xiaohuanxiong/login/poll?id=${encodeURIComponent(lid)}`
-        : LOGIN.provider === "huawei"
-          ? `/api/accounts/huaweiyundao/login/poll?id=${encodeURIComponent(lid)}`
           : `/api/accounts/oauth/poll?id=${encodeURIComponent(lid)}`;
     const r = await api(pollPath);
     if (LOGIN.id !== lid || LOGIN.gen !== gen) return;
@@ -6397,8 +6344,8 @@ document.addEventListener("click", async (e) => {
       return;
     }
     const pid = ADD_MODAL?.pid || "trae_cn";
-    const txt = pid === "trae_cn" ? (LOGIN.url || "") : ($("#login-url")?.textContent || "");
-    navigator.clipboard?.writeText(txt).then(() => toast(pid === "trae_cn" ? "链接已复制" : "路径已复制")).catch(() => {});
+    const txt = isTraePlatform(pid) ? (LOGIN.url || "") : ($("#login-url")?.textContent || "");
+    navigator.clipboard?.writeText(txt).then(() => toast(isTraePlatform(pid) ? "链接已复制" : "路径已复制")).catch(() => {});
     return;
   }
   if (e.target.id === "btn-reopen") {
@@ -6407,11 +6354,26 @@ document.addEventListener("click", async (e) => {
       return;
     }
     const pid = ADD_MODAL?.pid || "trae_cn";
-    if (pid === "trae_cn") { if (LOGIN.url) openExternalUrl(LOGIN.url); }
+    if (isTraePlatform(pid)) { if (LOGIN.url) openExternalUrl(LOGIN.url); }
     else openPlatform(pid, e.target);
     return;
   }
   if (e.target.id === "btn-wait-sync") { pollPlatformLogin(true); return; }
+  if (e.target.id === "btn-trea-callback") {
+    const inp = $("#trae-callback-url");
+    const url = (inp?.value || "").trim();
+    if (!LOGIN.id) { toast("请先开始登录", 2000); return; }
+    if (!url) { toast("请粘贴完整回调地址", 2000); return; }
+    const pid = LOGIN.pid || ADD_MODAL?.pid || "trae_cn";
+    e.target.disabled = true;
+    try {
+      const r = await api("/api/accounts/trae/login/callback", { login_id: LOGIN.id, callback_url: url, platform: pid });
+      if (r.status === "pending") { toast("回调暂未包含授权码，请确认地址完整", 2600); }
+      else { await pollLogin(); }
+    } catch (err) { toast("提交回调失败：" + (err.message || "未知错误"), 3200); }
+    finally { e.target.disabled = false; }
+    return;
+  }
   if (e.target.id === "modal-login") { closeLogin(); return; }
 
   if (e.target.id === "ck-close" || e.target.id === "modal-checkin") { closeCheckinModal(); return; }
@@ -6951,7 +6913,7 @@ document.documentElement.dataset.theme = localStorage.getItem("wool-theme")
   if (qs.get("ckh")) {
     const [pf, acc, kind] = String(qs.get("ckh")).split(":");
     setTimeout(() => {
-      const nm = (pf === "trae_cn" ? (ACC?.managed || []).find((x) => x.id === acc)?.name : (OV?.accounts || []).find((g) => g.platform === pf)?.accounts?.find((x) => x.id === acc)?.name) || "";
+      const nm = (isTraePlatform(pf) ? (ACC?.managed || []).find((x) => x.id === acc)?.name : (OV?.accounts || []).find((g) => g.platform === pf)?.accounts?.find((x) => x.id === acc)?.name) || "";
       openAccountCheckinModal({ pf, acc, kind: kind || "ro", name: nm });
     }, 900);
   }

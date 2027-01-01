@@ -14,8 +14,10 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import os
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -200,15 +202,20 @@ def http_probe(url: str, opener=None) -> tuple[bool, str]:
 
 def run_selftest(out_path: str | None = None) -> int:
     result: dict = {"ok": False, "python": sys.version, "frozen": bool(getattr(sys, "frozen", False))}
+    prev_data_dir = os.environ.get("WOOL_DATA_DIR")
+    temp_data_dir = None
+    if not prev_data_dir:
+        # 自检不应触碰用户真实数据目录，默认使用一次性临时目录
+        temp_data_dir = tempfile.mkdtemp(prefix="TokenDeckSelftest-")
+        os.environ["WOOL_DATA_DIR"] = temp_data_dir
     try:
         _root, _ddir, log_path = prepare_runtime()
         result["log_path"] = str(log_path)
-        port = DEFAULT_PORT
-        if not server_alive(port):
-            port = free_port()
-            start_backend(port)
-            if not wait_server(port):
-                raise RuntimeError("后端服务启动超时")
+        # 始终启动自带后端自检，避免默认端口已有实例时误测到别的进程
+        port = free_port()
+        start_backend(port)
+        if not wait_server(port):
+            raise RuntimeError("后端服务启动超时")
         result["port"] = port
         checks = {}
         # 先访问首页获取 HttpOnly 会话 Cookie，再验证 /api/overview 等接口
@@ -241,6 +248,13 @@ def run_selftest(out_path: str | None = None) -> int:
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
         result["traceback"] = traceback.format_exc()[-2000:]
+    finally:
+        if temp_data_dir:
+            if prev_data_dir is None:
+                os.environ.pop("WOOL_DATA_DIR", None)
+            else:
+                os.environ["WOOL_DATA_DIR"] = prev_data_dir
+            shutil.rmtree(temp_data_dir, ignore_errors=True)
     text = json.dumps(result, ensure_ascii=False, indent=2)
     print(text)
     if out_path:

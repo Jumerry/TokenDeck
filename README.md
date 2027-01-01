@@ -38,18 +38,17 @@
 
 ## 🔌 已接入平台
 
-当前已接入 **5 个平台家族 / 8 个平台端**：
+当前已接入 **4 个平台家族 / 7 个平台端**：
 
 | 平台家族 | 端 / ID | 账号来源 | 每日签到 | 额度 / 积分 | 会员标识 | 失效重授权 |
 |---|---|---|:---:|:---:|:---:|:---:|
 | **TRAE 国内版** | `trae_cn` | 官方 OAuth / PKCE、本机 `storage.json` 只读导入、Cockpit / JSON 导入 | ✅ | ✅ 分组与月度包 | ✅ | ✅ |
 | **WorkBuddy 系列** | `workbuddy` · `workbuddy_ai` · `codebuddy_cn` · `codebuddy` | 官方客户端共享登录文件（只读，兼容新版加密登录字段）+ OAuth / JSON / 国内版互转 | ✅ | ✅ 逐条资源到期 | ✅ | ✅ |
 | **MiniMax Code** | `minimaxcode` | 官方设备码授权、本机 `auth.json` 只读导入、Cockpit / JSON 导入 | ✅ | ✅ 额度包明细 | ✅ | ✅ |
-| **华为云码道** | `huaweiyundao` | 官方网页授权（IAM OAuth2 + PKCE + DPoP）、CodeArts Agent `state.vscdb` 只读导入 | ✅ 活动福利·每日领取 | ✅ 个人 / 企业积分池 | ✅ | ✅ |
 | **商汤小浣熊** | `xiaohuanxiong` | 官方网页授权（loopback 回调）、桌面端 `auth.json` / 浏览器 Cookie 只读、JSON 导入 | ⚠️ 官方验证码手动领取页（可自动打开） | ✅ 积分余额与时效 | ✅ | ✅ |
 
 - **WorkBuddy 新版客户端兼容**：官方桌面端 5.6+ 会将本地登录字段加密为 `$wbEncrypted` 信封，本工具从已安装客户端只读派生内存密钥（不落盘、不改写官方文件）解密读取；同时兼容嵌套/旧版扁平会话、企业租户请求头、按日切片额度与 `CycleResetTime` 重置时间。
-- **桌面端账号切换**：`workbuddy` / `workbuddy_ai`、`minimaxcode`、`codebuddy_cn` / `codebuddy`、`trae_cn` 的账号卡片没有独立切号按钮——直接点该账号卡片的「打开」按钮，默认先切换本机客户端到该账号再启动（`POST /api/accounts/switch`）；当前使用的账号则直接打开客户端。统一对齐 Cockpit 显式切号流程：先校验目标凭据（过期先续期），关闭并重启客户端、备份后按各客户端加密格式写入登录态（WorkBuddy `$wbEncrypted`、MiniMax `auth.json` 记录与 generation、CodeBuddy `state.vscdb` safeStorage 与共享登录文件、TRAE `iCubeAuthInfo` `tc` 信封加密），写入后回读复核、失败自动回滚；WorkBuddy 四端切换还按设置迁移本地会话。华为云码道（CodeArts Agent 全局存储）与商汤小浣熊（浏览器 Cookie）暂无上游切号实现，接口返回明确提示，「打开」按钮只打开客户端、不执行切号。
+- **桌面端账号切换**：`workbuddy` / `workbuddy_ai`、`minimaxcode`、`codebuddy_cn` / `codebuddy`、`trae_cn` 的账号卡片没有独立切号按钮——直接点该账号卡片的「打开」按钮，默认先切换本机客户端到该账号再启动（`POST /api/accounts/switch`）；当前使用的账号则直接打开客户端。统一对齐 Cockpit 显式切号流程：先校验目标凭据（过期先续期），关闭并重启客户端、备份后按各客户端加密格式写入登录态（WorkBuddy `$wbEncrypted`、MiniMax `auth.json` 记录与 generation、CodeBuddy `state.vscdb` safeStorage 与共享登录文件、TRAE `iCubeAuthInfo` `tc` 信封加密），写入后回读复核、失败自动回滚；WorkBuddy 四端切换还按设置迁移本地会话。商汤小浣熊（浏览器 Cookie）暂无上游切号实现，接口返回明确提示，「打开」按钮只打开客户端、不执行切号。
 
 - **Cockpit Tools（可选）**：仅用于一次性导入账号、补全签到历史；默认运行时不依赖 Cockpit CLI，也不改写其任何文件。
 - 待接入占位（仅保留官网 / 应用入口）：云知声、PhanthyWork、海绵音乐、秒悟、魔搭社区。
@@ -74,13 +73,13 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | 命令 | 说明 |
 |---|---|
 | `./wool sync` | 刷新已接入平台的账号列表 |
-| `./wool sync --quota` | 顺带刷新配额（TRAE / WorkBuddy / MiniMax / 华为云码道 / 商汤小浣熊） |
+| `./wool sync --quota` | 顺带刷新配额（TRAE / WorkBuddy / MiniMax / 商汤小浣熊） |
 | `./wool sync --refresh` | 强制实时刷新配额（较慢，自动包含 `--quota`） |
 | `./wool quota` | 查看各平台账号额度水位 |
 | `./wool digest` | 输出账号与签到文字摘要，适合接入通知机器人 |
 | `./wool serve --port 8765` | 启动本地看板（仅监听 `127.0.0.1`） |
 | `./wool doctor` | 环境与数据自检 |
-| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 8 端、兼容性、桌面自动更新与本机安全，215 个用例） |
+| `python -m unittest discover -s tests -v` | 全量自动化测试（4 平台 / 7 端、兼容性、桌面自动更新与本机安全，367 个用例） |
 | `python scripts/compat_smoke.py` | 跨平台兼容性冒烟测试（macOS / Windows / Linux 通用，零依赖，36 项检查） |
 
 ### 3. 环境变量
@@ -125,7 +124,7 @@ powershell -ExecutionPolicy Bypass -File app\build_windows.ps1
 - **桌面壳**：`app/windows_app.py`（pywebview / EdgeChromium，1360×880），后端进程内启动，数据目录 `%LOCALAPPDATA%\TokenDeck\data`。
 - **WebView2 强校验**：启动时显式指定 EdgeChromium；缺少 WebView2 Runtime 直接回退系统默认浏览器（不会静默退到 IE / MSHTML 内核）。
 - **浏览器兜底**：pywebview 不可用、启动失败或使用 `--browser` / `TOKENDECK_BROWSER=1` 时，打开默认浏览器并用小控制窗口（无 tkinter 时用系统消息框）维持后端进程。
-- **Windows 本机能力适配**：TRAE / MiniMax / WorkBuddy 登录态走 `%APPDATA%`，WorkBuddy 扩展与会话同步走 `%LOCALAPPDATA%`；华为云码道 DPAPI 解密；小浣熊 Chrome / Edge / Firefox Cookie（含 AES-GCM / DPAPI 解密）；会话管理使用 PowerShell 目录选择框与资源管理器；平台设置支持选择 `.exe` / `.lnk`。
+- **Windows 本机能力适配**：TRAE / MiniMax / WorkBuddy 登录态走 `%APPDATA%`，WorkBuddy 扩展与会话同步走 `%LOCALAPPDATA%`；小浣熊 Chrome / Edge / Firefox Cookie（含 AES-GCM / DPAPI 解密）；会话管理使用 PowerShell 目录选择框与资源管理器；平台设置支持选择 `.exe` / `.lnk`。
 - **自检与安装包**：`TokenDeck.exe --selftest report.json` 验证内置后端、静态资源与 pywebview / Edge 组件；安装包由 `app/windows_installer.iss`（Inno Setup）生成；未做代码签名，首次运行可能触发 SmartScreen。
 
 ### CI 与发布流程
@@ -162,7 +161,7 @@ flowchart LR
   subgraph Core["核心层"]
     STORE["SQLite 存储 · store.py<br/>WAL · 首次初始化 · 0600"]
     SCHED["后台调度 · scheduler.py / platform_refresh.py"]
-    PLAT["平台适配器<br/>trae · wb · mm · huaweiyundao · xiaohuanxiong"]
+    PLAT["平台适配器<br/>trae · wb · mm · xiaohuanxiong"]
     SESS["会话管理 · sessions.py / wb_session_sync.py"]
   end
 
@@ -184,7 +183,7 @@ flowchart LR
 **设计要点**
 
 - **纯标准库后端**：`wooldash/` 不依赖任何第三方运行时包，安装包轻量、在受限环境也能运行。
-- **凭据分层**：TRAE 托管账号存 `my_accounts`；WorkBuddy / MiniMax / 华为云码道 / 小浣熊的导入与续期副本存 `imported_accounts`，按 `(platform, dedupe_key)` 去重。
+- **凭据分层**：TRAE 托管账号存 `my_accounts`；WorkBuddy / MiniMax / 小浣熊的导入与续期副本存 `imported_accounts`，按 `(platform, dedupe_key)` 去重。
 - **跨平台工具层**：`ospaths.py` 统一数据目录与跨平台 SQLite 只读 URI；`winapi.py` 封装 Windows DPAPI 与 PowerShell 对话框（UTF-8 临时文件传递结果）。
 - **双端外壳同一协议**：macOS / Windows 壳只负责窗口与拉起后端，所有业务逻辑与界面复用同一份 `web/` + `wooldash/`。
 
@@ -207,7 +206,7 @@ TokenDeck/
 │   ├── store.py · report.py · accounts.py · logs.py · cli.py · version.py · updater.py
 │   ├── scheduler.py · platform_refresh.py
 │   ├── trae.py · wb.py · wb_desktop_crypto.py · oauth_login.py · mm.py · mm_oauth.py
-│   ├── huaweiyundao.py · codearts_crypto.py · xiaohuanxiong.py
+│   ├── local_crypto.py · xiaohuanxiong.py
 │   ├── transfer.py · convert.py · cockpit.py · apps.py
 │   ├── sessions.py · wb_session_sync.py · backup_retention.py
 │   └── ospaths.py · sslctx.py · winapi.py · aesgcm.py
@@ -215,7 +214,7 @@ TokenDeck/
 ├── tests/                   全量自动化测试（unittest，零依赖，多系统 CI）
 │   ├── test_platforms.py    5 平台家族 / 8 平台端功能解析与签到、额度
 │   ├── test_compat_paths.py · test_compat_winapi.py  跨系统路径 / URI / DPAPI / PowerShell
-│   ├── test_server_security.py · test_api_integration.py  本地服务安全与 8 端导入导出
+│   ├── test_server_security.py · test_api_integration.py  本地服务安全与 7 端导入导出
 │   ├── test_registry_store.py · test_current_account.py  存储、总览与「当前使用」识别
 │   ├── test_sessions_infra.py · test_windows_shell.py    会话重绑、备份、调度、自动更新与 Windows 壳
 │   └── test_sslctx.py       跨平台 HTTPS 信任库回退（打包版 CA 路径失效修复）
@@ -241,13 +240,12 @@ TokenDeck/
 | [docs/平台对接与签到方法汇总.md](docs/平台对接与签到方法汇总.md) | 各平台账号来源、鉴权与续期、签到 / 领取逻辑、额度解析、会员判定、接口映射、跨平台约定与完整变更记录 |
 | [docs/TokenDeck-三平台全量功能测试报告-20261225.md](docs/TokenDeck-三平台全量功能测试报告-20261225.md) | v0.3.0 时点 TRAE / WorkBuddy 四端 / MiniMax Code 全量功能复测快照（82 项检查点） |
 | [assets/icons/README.md](assets/icons/README.md) | 应用图标源文件、icns / ico 与导出尺寸说明 |
-| [docs/TokenDeck-五平台全量测试与多系统兼容报告-20261230.md](docs/TokenDeck-五平台全量测试与多系统兼容报告-20261230.md) | v0.4.4 五平台家族 / 8 平台端全量测试、跨系统兼容验证与多系统 CI 说明 |
+| [docs/TokenDeck-五平台全量测试与多系统兼容报告-20261230.md](docs/TokenDeck-五平台全量测试与多系统兼容报告-20261230.md) | v0.4.4 历史测试快照（含当时的多系统兼容验证与 CI 说明） |
 
 ## 🧭 已知边界
 
-- **自动签到**覆盖 5 个平台家族（TRAE 国内版、WorkBuddy 四端、MiniMax Code、华为云码道、商汤小浣熊）；商汤小浣熊每日积分受官方验证码保护，自动任务只如实提示手动领取，并在检测到可领取时自动打开本机验证领取页（每账号每天至多一次，可在签到设置中关闭）；周 / 月类目只做提醒、手动标记或跳转。
+- **自动签到**覆盖 4 个平台家族（TRAE 国内版、WorkBuddy 四端、MiniMax Code、商汤小浣熊）；商汤小浣熊每日积分受官方验证码保护，自动任务只如实提示手动领取，并在检测到可领取时自动打开本机验证领取页（每账号每天至多一次，可在签到设置中关闭）；周 / 月类目只做提醒、手动标记或跳转。
 - **每日已领判定**：本工具签到成功记录或 Cockpit 只读历史（`success` / `already_checked`）；周 / 月类目仅支持手动勾选。
-- **华为云码道**：支持官方网页授权登录 / 重新授权与本机登录态导入；邀请链接、对话任务、活动已读等客户端其他福利能力暂未接入。
 - **商汤小浣熊**：不伪造验证码、不代答；积分账单上游只保留近 3 个月，更早奖励积分按注册日估算并标注「预计到期」；仅接入积分查询与每日领取，不调用模型对话接口。
 - **WorkBuddy Code 国际版**会话支持浏览与删除，暂不支持更换工作区目录；重绑前会检测并拒绝在客户端运行时执行（请先退出客户端）。
 - **WorkBuddy 与 WorkBuddy Code 国内版互转**通过本工具凭据覆盖层实现，不改写客户端或 Cockpit 文件，互转账号跟随来源平台最新凭据。
@@ -255,7 +253,7 @@ TokenDeck/
 - **运行日志**：日志弹窗「运行日志」读取 `app-backend.log` 末尾内容（macOS 与 Windows 壳均追加写入）。
 - **自动更新**：桌面版从 0.4.6 起默认在启动后检查更新，运行期间每小时复查。0.4.5 及更早版本没有自动安装能力，必须手动安装 0.4.6 或更高版本一次，之后才能自动下载、静默安装并重新打开应用。macOS 会替换原应用，Windows 安装版会静默运行 Inno Setup，便携版会替换原目录下的运行文件。更新保留本地账号数据。安装目录不可写时需先移到可写目录，Windows 全用户安装仍可能出现系统权限提示。源码模式可在设置中查看发布页。更新及安装日志保存在数据目录 `updates/`。
 - **签名**：macOS 安装包未做 Apple Developer ID 签名 / 公证；Windows 安装包未做代码签名。
-- **Windows 验证状态**：Windows 路径 / DPAPI / PowerShell 对话框等已通过代码审计与跨平台冒烟脚本覆盖，但尚未在 Windows 实机逐项点测，建议使用前先运行 `python scripts/compat_smoke.py` 与 `TokenDeck.exe --selftest`。
+- **Windows 验证状态**：已在 Windows 11（ARM64，Parallels 虚拟机）实机验证：全量单测 367 项（6 项平台专属跳过，含真实 DPAPI 与 PowerShell 更新助手）、`compat_smoke.py` 42/42、PyInstaller 打包后 `TokenDeck.exe --selftest` 全部通过（frozen、WebView2、后端接口），并在 WebView2 窗口实际点击验证平台总览、账号管理、设置、日志与 WorkBuddy 会话页；`--selftest` 默认使用一次性临时数据目录，不触碰用户真实数据。使用前仍可运行 `python scripts/compat_smoke.py` 与 `TokenDeck.exe --selftest`。
 
 ## 🙏 参考与致谢
 

@@ -103,6 +103,10 @@ def clear_cache() -> None:
     with _LOCK:
         _CACHE.pop(PLATFORM, None)
     try:
+        _LOCAL_CACHE.clear()
+    except Exception:
+        pass
+    try:
         from . import ro_common
         ro_common.invalidate_ro_cache(PLATFORM)
     except Exception:

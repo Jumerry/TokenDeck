@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import sys
 import unittest
 from unittest import mock
 
@@ -181,18 +180,6 @@ class PlatformPathBranchTests(unittest.TestCase):
             cfg_cb = sessions._plat_cfg("codebuddy")
             self.assertIn("CodeBuddy", cfg_cb["vscdb"])
 
-    def test_state_db_path_uses_override_and_windows_default(self) -> None:
-        from wooldash import huaweiyundao
-
-        with mock.patch.dict(os.environ, {"CODEARTS_STATE_DB": "/tmp/custom-state.vscdb"}):
-            self.assertEqual(huaweiyundao._state_db_path(), "/tmp/custom-state.vscdb")
-        if os.name == "nt":
-            self.assertNotIn("Library", huaweiyundao.DEFAULT_STATE_DB)
-        elif sys.platform == "darwin":
-            self.assertIn("Library", huaweiyundao.DEFAULT_STATE_DB)
-        else:
-            # Linux 也不应写死 macOS Library 路径
-            self.assertNotIn("Library", huaweiyundao.DEFAULT_STATE_DB)
 
 
 if __name__ == "__main__":

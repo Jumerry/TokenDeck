@@ -5,34 +5,35 @@ from datetime import date, datetime, timedelta
 import threading
 import time
 
-from . import cockpit, huaweiyundao, mm, store, trae, wb, xiaohuanxiong
+from . import cockpit, mm, store, trae, wb, xiaohuanxiong
 
 # 不纳入本工具的旧平台
-EXCLUDED_PLATFORMS = {"claude_manager", "codex"}
+EXCLUDED_PLATFORMS = {"claude_manager", "codex", "huaweiyundao"}
 
 # 本工具运行时只同步这些自接入平台；其它平台不再通过 Cockpit CLI 读取。
-RUNTIME_PLATFORMS = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", "trae_cn", "minimaxcode", "huaweiyundao", "xiaohuanxiong")
+RUNTIME_PLATFORMS = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
+                     "trae_cn", "trae_solo_cn", "trae", "trae_solo",
+                     "minimaxcode", "xiaohuanxiong")
 
-# 首页平台联动：三个已接入的平台家族（WorkBuddy 四端合并统计）
+# 首页平台联动：已接入的平台家族（WorkBuddy 四端合并统计）
 CONNECTED_FAMILIES = (
-    {"id": "trae_cn", "label": "TRAE 国内版", "short": "TRAE",
-     "platforms": ("trae_cn",)},
+    {"id": "trae_cn", "label": "TRAE 系列", "short": "TRAE",
+     "platforms": ("trae_cn", "trae_solo_cn", "trae", "trae_solo")},
     {"id": "workbuddy", "label": "WorkBuddy 系列", "short": "WorkBuddy",
      "platforms": ("workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai")},
     {"id": "minimaxcode", "label": "MiniMax Code", "short": "MiniMax",
      "platforms": ("minimaxcode",)},
-    {"id": "huaweiyundao", "label": "华为云码道", "short": "码道",
-     "platforms": ("huaweiyundao",)},
     {"id": "xiaohuanxiong", "label": "商汤小浣熊", "short": "小浣熊",
      "platforms": ("xiaohuanxiong",)},
 )
 
 PLATFORM_LABEL = {
     "trae_cn": "TRAE 国内版", "trae": "TRAE", "trae_solo_cn": "TRAE SOLO 国内版",
+    "trae_solo": "TRAE SOLO",
     "workbuddy": "WorkBuddy 国内版", "workbuddy_ai": "WorkBuddy 国际版",
     "codebuddy_cn": "WorkBuddy Code 国内版", "codebuddy": "WorkBuddy Code 国际版",
     "qoder": "Qoder", "qoder_cn": "Qoder 国内版", "zcode": "ZCode", "zed": "Zed",
-    "minimaxcode": "MiniMax Code", "huaweiyundao": "华为云码道", "xiaohuanxiong": "商汤小浣熊", "codex": "Codex", "claude_manager": "Claude",
+    "minimaxcode": "MiniMax Code", "xiaohuanxiong": "商汤小浣熊", "codex": "Codex", "claude_manager": "Claude",
     "github-copilot": "GitHub Copilot", "cursor": "Cursor",
 }
 
@@ -43,7 +44,7 @@ def label(platform: str) -> str:
 
 def _sync_ro_quota_platform(conn, plat: str, mod, label_text: str, info: dict,
                             with_quota: bool, refresh_status: bool) -> dict:
-    """MiniMax / 华为云码道 / 小浣熊 共用同步逻辑（失败时保留旧额度明细）。"""
+    """MiniMax / 小浣熊 共用同步逻辑（失败时保留旧额度明细）。"""
     try:
         ditems = mod.read_accounts(force=True, strict=True)
     except Exception as exc:
@@ -98,7 +99,7 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
                   refresh_status: bool = True) -> dict:
     """刷新单个平台的账号列表与额度缓存，供导入 / 添加账号等待登录使用。"""
     info = {"ok": True, "platform": plat, "accounts": 0, "ids": []}
-    if plat == "trae_cn":
+    if plat in trae.PLATFORMS:
         # TRAE 使用本工具托管账号表；Cockpit 仅在用户显式导入时读取，不做后台同步关联。
         from . import accounts as accounts_mod
         from . import trae as trae_mod
@@ -152,8 +153,6 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
         return info
     if plat == mm.PLATFORM:
         return _sync_ro_quota_platform(conn, plat, mm, " MiniMax ", info, with_quota, refresh_status)
-    if plat == huaweiyundao.PLATFORM:
-        return _sync_ro_quota_platform(conn, plat, huaweiyundao, "华为云码道", info, with_quota, refresh_status)
     if plat == xiaohuanxiong.PLATFORM:
         return _sync_ro_quota_platform(conn, plat, xiaohuanxiong, "商汤小浣熊", info, with_quota, refresh_status)
 
@@ -275,7 +274,7 @@ def sync(conn, with_quota: bool = False, refresh_quota: bool = False) -> dict:
     failed_platforms = []
     for plat in RUNTIME_PLATFORMS:
         try:
-            res = sync_platform(conn, plat, with_quota=(with_quota or plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)),
+            res = sync_platform(conn, plat, with_quota=(with_quota or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM)),
                                 refresh_quota=refresh_quota)
         except Exception as exc:
             # 单个平台异常不影响其余平台继续同步，也不清空该平台已有缓存。
@@ -340,7 +339,7 @@ def _compute_checkin_stats(managed: list[dict], accounts: dict[str, list[dict]],
     uid_map = _wb_account_identity_map()
     groups: dict[tuple[str, str], list[str]] = {}
     for plat, rows in (accounts or {}).items():
-        if plat == "trae_cn" or not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)):
+        if plat in trae.PLATFORMS or not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM)):
             continue
         for r in rows:
             aid = str(r.get("account_id") or r.get("id") or "")
@@ -426,12 +425,12 @@ def _linked_family_summaries(accounts: dict[str, list[dict]], managed: list[dict
                 own = ro_state.get(f"{p}::{aid}") or {}
                 if own.get("date") == today_s and own.get("status"):
                     g["checkin"].append(str(own.get("status")))
-                if p == "trae_cn":
+                if p in trae.PLATFORMS:
                     m = managed_by_id.get(aid)
                     if m and m.get("last_checkin_date") == today_s and m.get("last_checkin_status"):
                         g["checkin"].append(str(m.get("last_checkin_status")))
-            if p == "trae_cn":
-                for m in managed_by_platform.get("trae_cn", []):
+            if p in trae.PLATFORMS:
+                for m in managed_by_platform.get(p, []):
                     mid = str(m.get("id") or "")
                     if not mid or ("acct", p, mid) in groups:
                         continue
@@ -542,8 +541,12 @@ def current_account_uids(force: bool = False) -> dict[str, set[str]]:
     except Exception:
         pass
     try:
-        for uid in trae.current_local_uids():
-            _add("trae_cn", uid)
+        for _tplat in trae.PLATFORMS:
+            try:
+                for uid in trae.current_local_uids(_tplat):
+                    _add(_tplat, uid)
+            except Exception:
+                pass
     except Exception:
         pass
     try:
@@ -551,13 +554,6 @@ def current_account_uids(force: bool = False) -> dict[str, set[str]]:
         if isinstance(a, dict):
             _add(mm.PLATFORM, a.get("uid"))
             _add(mm.PLATFORM, a.get("id"))
-    except Exception:
-        pass
-    try:
-        a = huaweiyundao.read_local_account()
-        if isinstance(a, dict):
-            _add(huaweiyundao.PLATFORM, a.get("uid"))
-            _add(huaweiyundao.PLATFORM, a.get("id"))
     except Exception:
         pass
     try:
@@ -732,7 +728,7 @@ def build_overview(conn) -> dict:
         today_ev = scope_ev if scope_ev and scope_ev.get("date") == today.isoformat() else None
 
         def _ck(r):
-            if plat == "trae_cn":
+            if plat in trae.PLATFORMS:
                 m = managed_by_id.get(r["account_id"]) or {}
                 if m.get("last_checkin_date") == today.isoformat() and \
                         m.get("last_checkin_status") in ("success", "already_checked"):
@@ -755,7 +751,7 @@ def build_overview(conn) -> dict:
                     return {"status": st, "credit": own.get("credit"),
                             "message": own.get("message"), "at": (own.get("at") or "")[11:16]}
             if not scope:
-                return {"status": "pending"} if (plat in wb.SUPPORTED or plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)) else None
+                return {"status": "pending"} if (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM)) else None
             if not today_ev:
                 return {"status": "pending"}
             det = today_ev["accounts"].get(r["account_id"])
@@ -768,7 +764,7 @@ def build_overview(conn) -> dict:
             return {"status": det.get("status"), "credit": det.get("credit"),
                     "message": det.get("message"), "at": det.get("at")}
 
-        direct = plat in wb.SUPPORTED or plat in (mm.PLATFORM, trae.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)
+        direct = plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM) or plat in trae.PLATFORMS
         acct_view.append({
             "platform": plat, "label": label(plat), "count": len(rows),
             "checkin_supported": bool(scope) or direct,

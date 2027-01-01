@@ -1297,7 +1297,7 @@ def summarize_quota(platform: str, raw: dict) -> dict:
                     total += float(p.get("total") or 0)
                 except (TypeError, ValueError):
                     pass
-        # 明确返回 0 的套餐（如华为云码道体验版 0 Credits/月）保留 0，不要当成缺失
+        # 明确返回 0 的套餐（如 0 Credits/月的体验版）保留 0，不要当成缺失
         out["total"] = round(total, 2) if has_total else None
         out["packages"] = len(pkgs)
         monthly = d.get("monthly") if isinstance(d.get("monthly"), dict) else None

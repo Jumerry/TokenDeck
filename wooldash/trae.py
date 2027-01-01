@@ -27,14 +27,18 @@ from . import sslctx
 from .local_http import LoopbackHTTPServer
 
 PLATFORM = "trae_cn"
+PLATFORMS = ("trae_cn", "trae_solo_cn", "trae", "trae_solo")
 CLIENT_ID = "ono9krqynydwx5"
-APP_VERSION = "3.5.54"
+SOLO_CLIENT_ID = "en1oxy7wnw8j9n"
+APP_VERSION = "3.5.66"
 PLUGIN_VERSION = "local"
 AUTH_FROM = "trae"
 LOGIN_HOST_FALLBACK = "https://www.trae.cn"
 UA = "Trae/1.0.0 antigravity-cockpit-tools"
 
-GUIDANCE_URL = "https://api.trae.cn/cloudide/api/v3/trae/GetLoginGuidance"
+GUIDANCE_PATH = "/cloudide/api/v3/trae/GetLoginGuidance"
+CHECK_LOGIN_PATH = "/cloudide/api/v3/trae/CheckLogin"
+GUIDANCE_URL = "https://api.trae.cn" + GUIDANCE_PATH
 AUTH_CODE_EXCHANGE = "/trae/api/v3/oauth/ExchangeToken"
 REFRESH_EXCHANGE = "/cloudide/api/v3/trae/oauth/ExchangeToken"
 USER_INFO_PATH = "/cloudide/api/v3/trae/GetUserInfo"
@@ -42,13 +46,84 @@ CHECKIN_STATUS = "https://api.trae.cn/trae/api/v2/ug/checkin_credits/status"
 CHECKIN_CLAIM = "https://api.trae.cn/trae/api/v2/ug/checkin_credits/claim"
 
 API_ORIGINS_CN = ["https://api.trae.cn", "https://api.trae.com.cn", "https://www.trae.cn"]
+API_ORIGINS_INTL = [
+    "https://grow-normal.trae.ai",
+    "https://growsg-normal.trae.ai",
+    "https://grow-normal.traeapi.us",
+]
+AUTH_ORIGINS_INTL = [
+    "https://api.trae.ai",
+    "https://www.trae.ai",
+    "https://api.marscode.com",
+    "https://www.marscode.com",
+]
+
+PLATFORM_INFO = {
+    "trae_cn": {
+        "label": "TRAE 国内版", "short": "TRAE", "color": "#2f6bf0", "icon": "trae_cn",
+        "cn": True, "solo": False, "auth_from": "trae",
+        "support": "Trae CN", "app_names": ["Trae CN.app", "Trae CN.exe"],
+        "exe_names": ["Trae CN.exe", "Trae.exe", "Electron.exe"],
+        "client_id": CLIENT_ID, "auth_domain": "www.trae.cn",
+        "storage_env": "TRAE_CN_STATE_JSON",
+    },
+    "trae_solo_cn": {
+        "label": "TRAE SOLO 国内版", "short": "TRAE SOLO", "color": "#2f6bf0", "icon": "trae_cn",
+        "cn": True, "solo": True, "auth_from": "solo",
+        "support": "TRAE SOLO CN", "app_names": ["TRAE SOLO CN.app", "Trae Solo CN.app"],
+        "exe_names": ["TRAE SOLO CN.exe", "Trae.exe", "Electron.exe"],
+        "client_id": SOLO_CLIENT_ID, "auth_domain": "www.trae.cn",
+        "storage_env": "TRAE_SOLO_CN_STATE_JSON",
+    },
+    "trae": {
+        "label": "TRAE", "short": "TRAE", "color": "#2f6bf0", "icon": "trae",
+        "cn": False, "solo": False, "auth_from": "trae",
+        "support": "Trae", "app_names": ["Trae.app", "Trae.exe"],
+        "exe_names": ["Trae.exe"],
+        "client_id": CLIENT_ID, "auth_domain": "www.trae.ai",
+        "storage_env": "TRAE_STATE_JSON",
+    },
+    "trae_solo": {
+        "label": "TRAE SOLO", "short": "TRAE SOLO", "color": "#2f6bf0", "icon": "trae",
+        "cn": False, "solo": True, "auth_from": "solo",
+        "support": "TRAE SOLO", "app_names": ["TRAE SOLO.app", "TRAE SOLO.exe"],
+        "exe_names": ["TRAE SOLO.exe", "Trae.exe", "Electron.exe"],
+        "client_id": SOLO_CLIENT_ID, "auth_domain": "www.trae.ai",
+        "storage_env": "TRAE_SOLO_STATE_JSON",
+    },
+}
+CHECKIN_PLATFORMS = ("trae_cn", "trae_solo_cn")
+CN_PLATFORMS = ("trae_cn", "trae_solo_cn")
 
 LOGIN_TTL = 600
+_OAUTH_POLL_INTERVAL_MS = 250
+_PRODUCT_CACHE: dict[str, tuple[float, dict]] = {}
+_PRODUCT_TTL = 60.0
 
 _sessions: dict[str, dict] = {}
 _lock = threading.Lock()
 _token_locks_guard = threading.Lock()
 _token_locks: dict[str, threading.RLock] = {}
+
+
+def platform_of(value=None) -> str:
+    """把平台 ID 或账号对象归一为 TRAE 平台 ID（未知值回退到 trae_cn）。"""
+    if isinstance(value, dict):
+        value = value.get("platform") or PLATFORM
+    raw = str(value or PLATFORM).strip().lower().replace("-", "_")
+    return raw if raw in PLATFORM_INFO else PLATFORM
+
+
+def platform_info(value=None) -> dict:
+    return PLATFORM_INFO[platform_of(value)]
+
+
+def is_cn_platform(value=None) -> bool:
+    return bool(platform_info(value).get("cn"))
+
+
+def is_checkin_platform(value=None) -> bool:
+    return platform_of(value) in CHECKIN_PLATFORMS
 
 
 def _account_token_lock(account_id: str) -> threading.RLock:
@@ -134,8 +209,8 @@ def _device_keypair() -> tuple[str, str]:
     except Exception:
         pass
     try:
-        from . import codearts_crypto
-        return codearts_crypto.generate_p256_keypair_pem()
+        from . import local_crypto
+        return local_crypto.generate_p256_keypair_pem()
     except Exception:
         pass
     priv = subprocess.check_output(
@@ -146,11 +221,17 @@ def _device_keypair() -> tuple[str, str]:
 
 
 def _mac_info() -> tuple[str, str, str, str]:
-    """返回 (设备类型 mac/win, 品牌, 系统版本, 设备型号)。"""
+    """返回 (设备类型 mac/win/linux, 品牌, 系统版本, 设备型号)。"""
     if os.name == "nt":
         osver = f"Windows {platform.release() or platform.version()}".strip()
         model = platform.machine() or "PC"
         return "win", "Microsoft", osver, model
+    if platform.system() == "Linux":
+        try:
+            osver = platform.platform() or "Linux"
+        except Exception:
+            osver = "Linux"
+        return "linux", "Linux", osver, platform.machine() or "PC"
     try:
         ver = subprocess.check_output(["sw_vers", "-productVersion"], text=True, timeout=5).strip()
         osver = f"macOS {ver}"
@@ -163,48 +244,230 @@ def _mac_info() -> tuple[str, str, str, str]:
     return "mac", "Apple", osver or "macOS", model
 
 
-def _guidance_host(trace: str) -> str:
-    status, data = _http_json(GUIDANCE_URL, {"loginTraceID": trace, "login_trace_id": trace})
-    host = _pick(data, [
-        ["Result", "LoginHost"], ["Result", "loginUrl"], ["result", "LoginHost"],
-        ["result", "loginHost"], ["data", "LoginHost"], ["LoginHost"], ["loginHost"],
-    ])
-    if host:
-        host = str(host)
-        return host if host.startswith("http") else "https://" + host.lstrip("/")
-    return LOGIN_HOST_FALLBACK
+def _read_json_file(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _product_candidates(base_path: str) -> list[str]:
+    if not base_path:
+        return []
+    raw = os.path.abspath(os.path.expanduser(str(base_path)))
+    app_idx = raw.find(".app")
+    if app_idx >= 0:
+        root = raw[:app_idx + 4]
+    elif os.path.isdir(raw):
+        root = raw
+    else:
+        root = os.path.dirname(raw) or raw
+    roots = [root]
+    parent = os.path.dirname(root)
+    if parent and parent not in roots:
+        roots.append(parent)
+    out: list[str] = []
+    for base in roots:
+        for rel in (
+            os.path.join("Contents", "Resources", "app", "product.json"),
+            os.path.join("Contents", "Resources", "app", "package.json"),
+            os.path.join("resources", "app", "product.json"),
+            os.path.join("resources", "app", "package.json"),
+            "product.json",
+            "package.json",
+        ):
+            p = os.path.join(base, rel)
+            if p not in out:
+                out.append(p)
+    return out
+
+
+def _client_id_from_product(obj: dict, solo: bool) -> str:
+    icube = obj.get("iCubeApp") if isinstance(obj.get("iCubeApp"), dict) else {}
+    auth_cfg = icube.get("authConfig") if isinstance(icube.get("authConfig"), dict) else {}
+    group = auth_cfg.get("SOLO" if solo else "TRAE")
+    if not isinstance(group, dict):
+        return ""
+    entries = group.get("entries")
+    quality = str(obj.get("quality") or "").strip().lower()
+    if isinstance(entries, dict):
+        candidates = []
+        if quality:
+            candidates.append(entries.get(quality))
+        candidates.append(entries.get("stable"))
+        candidates.extend(entries.values())
+        for value in candidates:
+            if isinstance(value, (str, int, float)) and str(value).strip():
+                return str(value).strip()
+    return ""
+
+
+def client_info(value=None) -> dict:
+    """探测本机安装的 TRAE 客户端 product.json 中的 clientId / 版本信息。"""
+    plat = platform_of(value)
+    info = platform_info(plat)
+    fallback = {
+        "platform": plat,
+        "client_id": info["client_id"],
+        "app_version": APP_VERSION,
+        "plugin_version": PLUGIN_VERSION,
+        "app_type": "stable",
+    }
+    app_path = ""
+    try:
+        from . import apps
+        app_path = apps.detect_app(plat) or ""
+    except Exception:
+        app_path = ""
+    if not app_path:
+        return fallback
+    now = time.time()
+    hit = _PRODUCT_CACHE.get(app_path)
+    if hit and now - hit[0] < _PRODUCT_TTL:
+        cached = hit[1]
+        return {**fallback, **cached}
+    found: dict = {}
+    for path in _product_candidates(app_path):
+        if not os.path.isfile(path):
+            continue
+        obj = _read_json_file(path)
+        if not obj:
+            continue
+        cid = _client_id_from_product(obj, bool(info.get("solo")))
+        if cid:
+            found["client_id"] = cid
+        version = str(
+            obj.get("appVersion") or obj.get("productVersion") or obj.get("version") or ""
+        ).strip()
+        if version:
+            found["app_version"] = version
+        plugin = str(
+            obj.get("tronBuildVersion") or obj.get("buildVersion")
+            or obj.get("productVersion") or obj.get("version") or ""
+        ).strip()
+        if plugin:
+            found["plugin_version"] = plugin
+        app_type = str(obj.get("quality") or obj.get("appType") or "").strip().lower()
+        if app_type:
+            found["app_type"] = app_type
+        if found:
+            break
+    _PRODUCT_CACHE[app_path] = (now, found)
+    return {**fallback, **found}
+
+
+def _generate_device_id(cn: bool) -> str:
+    if cn:
+        return str(random.randint(1, 9)) + "".join(str(random.randint(0, 9)) for _ in range(14))
+    return str(random.randint(1, 9)) + "".join(str(random.randint(0, 9)) for _ in range(18))
+
+
+def _generate_machine_id(cn: bool) -> str:
+    return secrets.token_hex(32 if cn else 16)
+
+
+def _p256_sign_der(private_pem: str, message: bytes) -> str:
+    """用 P-256 私钥对消息做 SHA256 ECDSA 签名，返回 base64 DER 签名。"""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        key = serialization.load_pem_private_key(private_pem.encode("utf-8"), password=None)
+        der = key.sign(message, ec.ECDSA(hashes.SHA256()))
+        return base64.b64encode(der).decode("ascii")
+    except Exception:
+        pass
+    from . import local_crypto
+    der = local_crypto.p256_sign_der_from_private_pem(private_pem, message)
+    return base64.b64encode(der).decode("ascii")
+
+
+def _guidance_host(trace: str, platform_id: str = PLATFORM) -> str:
+    plat = platform_of(platform_id)
+    info = platform_info(plat)
+    origins = list(API_ORIGINS_CN) if is_cn_platform(plat) else list(AUTH_ORIGINS_INTL)
+    body = {"loginTraceID": trace, "login_trace_id": trace}
+    headers = {"User-Agent": UA}
+    for origin in origins:
+        try:
+            status, data = _http_json(origin + GUIDANCE_PATH, body, headers)
+        except Exception:
+            continue
+        if status >= 300:
+            continue
+        host = _pick(data, [
+            ["Result", "LoginHost"], ["Result", "LoginURL"], ["Result", "loginUrl"],
+            ["result", "LoginHost"], ["result", "loginHost"], ["data", "Result", "LoginHost"],
+            ["data", "LoginHost"], ["LoginHost"], ["loginHost"], ["loginUrl"],
+        ])
+        if host:
+            host = str(host)
+            return host if host.startswith("http") else "https://" + host.lstrip("/")
+    return f"https://{info['auth_domain']}"
 
 
 def _build_auth_url(login_host: str, trace: str, callback_url: str, challenge: str,
-                    device_id: str, machine_id: str, brand: str, osver: str, device_type: str = "mac") -> str:
+                    device_id: str, machine_id: str, brand: str, osver: str,
+                    device_type: str = "mac", *, platform_id: str = PLATFORM,
+                    client: dict | None = None) -> str:
+    plat = platform_of(platform_id)
+    info = platform_info(plat)
+    cli = client or client_info(plat)
     params = [
-        ("login_version", "1"), ("auth_from", AUTH_FROM), ("login_channel", "native_ide"),
-        ("plugin_version", PLUGIN_VERSION), ("auth_type", "local"), ("client_id", CLIENT_ID),
-        ("redirect", "0"), ("login_trace_id", trace), ("auth_callback_url", callback_url),
+        ("login_version", "1"), ("auth_from", info.get("auth_from") or AUTH_FROM),
+        ("login_channel", "native_ide"),
+        ("plugin_version", cli.get("plugin_version") or PLUGIN_VERSION),
+        ("auth_type", "local"),
+        ("client_id", cli.get("client_id") or info["client_id"]),
+        ("redirect", "0"),
+        ("login_trace_id", trace), ("auth_callback_url", callback_url),
         ("machine_id", machine_id), ("device_id", device_id),
         ("x_device_id", device_id), ("x_machine_id", machine_id),
         ("x_device_brand", brand), ("x_device_type", device_type), ("x_os_version", osver),
-        ("x_env", ""), ("x_app_version", APP_VERSION), ("x_app_type", "stable"),
+        ("x_env", ""), ("x_app_version", cli.get("app_version") or APP_VERSION),
+        ("x_app_type", cli.get("app_type") or "stable"),
         ("code_challenge", challenge), ("code_challenge_method", "S256"),
     ]
+    if info.get("solo"):
+        params.append(("hide_saas_login", "true"))
     query = "&".join(f"{k}={urllib.parse.quote(str(v), safe='')}" for k, v in params)
     return f"{login_host.rstrip('/')}/authorization?{query}"
 
 
+def _platform_auth_origins(value=None) -> list[str]:
+    return list(API_ORIGINS_CN) if is_cn_platform(value) else list(AUTH_ORIGINS_INTL)
+
+
+def _platform_api_origins(value=None) -> list[str]:
+    return list(API_ORIGINS_CN) if is_cn_platform(value) else list(API_ORIGINS_INTL)
+
+
 def _exchange_by_auth_code(auth_code: str, verifier: str, public_pem: str,
                            device_id: str, machine_id: str, brand: str, osver: str, model: str,
-                           device_type: str = "mac"):
+                           device_type: str = "mac", *, platform_id: str = PLATFORM,
+                           client: dict | None = None):
+    plat = platform_of(platform_id)
+    info = platform_info(plat)
+    cli = client or client_info(plat)
     device_name = os.environ.get("USER") or os.environ.get("USERNAME") or "PC"
     device_info = {
-        "DeviceID": device_id, "MachineID": machine_id, "PlatformCode": "IDE_PC",
+        "DeviceID": device_id, "MachineID": machine_id,
+        "PlatformCode": "SOLO_PC" if info.get("solo") else "IDE_PC",
         "DeviceType": "PC", "DeviceName": device_name,
-        "DeviceModel": model or brand, "ClientVersion": APP_VERSION, "DevicePublicKey": public_pem,
+        "DeviceModel": model or brand,
+        "ClientVersion": cli.get("app_version") or APP_VERSION,
+        "DevicePublicKey": public_pem,
         "DeviceBrand": brand, "DeviceCPU": "", "OSInfo": device_type, "OSVersion": osver,
     }
-    body = {"ClientID": CLIENT_ID, "AuthCode": auth_code, "CodeVerifier": verifier,
-            "DeviceInfo": device_info, "IDEVersion": APP_VERSION}
+    body = {
+        "ClientID": cli.get("client_id") or info["client_id"],
+        "AuthCode": auth_code, "CodeVerifier": verifier,
+        "DeviceInfo": device_info, "IDEVersion": cli.get("app_version") or APP_VERSION,
+    }
     errors = []
-    for origin in API_ORIGINS_CN:
+    for origin in _platform_auth_origins(plat):
         url = origin + AUTH_CODE_EXCHANGE
         status, data = _http_json(url, body, {"x-cloudide-token": ""})
         token = _pick(data, [["Result", "AccessToken"], ["Result", "accessToken"], ["Result", "Token"],
@@ -216,9 +479,14 @@ def _exchange_by_auth_code(auth_code: str, verifier: str, public_pem: str,
     raise RuntimeError("ExchangeToken 失败：" + " | ".join(errors))
 
 
-def _get_user_info(access_token: str, origin: str) -> dict:
-    for base in [origin] + [o for o in API_ORIGINS_CN if o != origin]:
-        status, data = _http_json(base + USER_INFO_PATH, {}, {"x-cloudide-token": access_token})
+def _get_user_info(access_token: str, origin: str = "", platform_id: str = PLATFORM) -> dict:
+    origins = []
+    if origin:
+        origins.append(origin)
+    origins.extend(o for o in _platform_auth_origins(platform_id) if o not in origins)
+    headers = {"x-cloudide-token": access_token, "User-Agent": UA}
+    for base in origins:
+        status, data = _http_json(base + USER_INFO_PATH, {}, headers)
         if status < 300 and isinstance(data, dict) and data:
             return data
     return {}
@@ -245,25 +513,113 @@ def _extract_account_fields(exchange: dict, user_info: dict, callback_params: di
             "email": str(email), "uid": str(uid) if uid else str(email) or str(nick), "name": str(nick or email or "TRAE 账号")}
 
 
-def start_login() -> dict:
-    cleanup_sessions()
-    login_id = uuid.uuid4().hex
-    trace = str(uuid.uuid4())
-    verifier, challenge = _pkce()
-    priv_pem, pub_pem = _device_keypair()
-    # Trae CN 客户端使用 15 位纯数字设备号（国际站为 19 位），hex 形态会被签到风控 9074 拒绝
-    device_id = str(random.randint(1, 9)) + "".join(str(random.randint(0, 9)) for _ in range(14))
-    machine_id = hashlib.sha256(uuid.uuid4().bytes).hexdigest()[:32]
-    device_type, brand, osver, model = _mac_info()
+def _pending_dir() -> str:
+    try:
+        from . import store
+        d = os.path.join(store.DATA_DIR, "oauth_pending")
+    except Exception:
+        d = os.path.join(os.path.expanduser("~"), ".wooldash", "oauth_pending")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return d
 
-    login_host = _guidance_host(trace)
 
-    session: dict = {"id": login_id, "trace": trace, "verifier": verifier, "private_pem": priv_pem,
-                     "public_pem": pub_pem, "device_id": device_id, "machine_id": machine_id,
-                     "brand": brand, "model": model, "device_type": device_type, "osver": osver,
-                     "login_host": login_host,
-                     "created": time.time(), "status": "pending", "error": None, "account": None}
+def _pending_path(platform_id: str) -> str:
+    return os.path.join(_pending_dir(), f"trae_oauth_pending_{platform_of(platform_id)}.json")
 
+
+def _persist_pending(session: dict) -> None:
+    if session.get("status") not in ("pending",):
+        try:
+            os.remove(_pending_path(session.get("platform") or PLATFORM))
+        except OSError:
+            pass
+        return
+    data = {}
+    for key in ("id", "platform", "trace", "verifier", "private_pem", "public_pem",
+                "device_id", "machine_id", "brand", "model", "device_type", "osver",
+                "login_host", "client", "created", "port", "verification_uri",
+                "status", "error", "callback_url"):
+        if key in session:
+            data[key] = session[key]
+    try:
+        path = _pending_path(session.get("platform") or PLATFORM)
+        tmp = f"{path}.tmp-{os.getpid()}-{time.time_ns()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _load_pending_for_platform(platform_id: str) -> dict | None:
+    path = _pending_path(platform_id)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("status") != "pending":
+        return None
+    if time.time() - float(data.get("created") or 0) > LOGIN_TTL:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return None
+    data.setdefault("error", None)
+    data.setdefault("account", None)
+    return data
+
+
+def _find_pending_by_id(login_id: str) -> dict | None:
+    folder = _pending_dir()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    for name in names:
+        if not name.startswith("trae_oauth_pending_") or not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(folder, name), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("id") == login_id and data.get("status") == "pending":
+            if time.time() - float(data.get("created") or 0) > LOGIN_TTL:
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+                return None
+            data.setdefault("error", None)
+            data.setdefault("account", None)
+            return data
+    return None
+
+
+def _merge_query_params(url: str) -> dict:
+    parsed = urllib.parse.urlsplit(url)
+    params: dict[str, str] = {}
+    for part in (parsed.query, parsed.fragment):
+        for k, vals in urllib.parse.parse_qs(part, keep_blank_values=True).items():
+            if k not in params and vals:
+                params[k] = vals[0]
+            elif k not in params:
+                params[k] = ""
+    return params
+
+
+def _start_callback_server(session: dict, port: int = 0) -> int:
     class Callback(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -274,12 +630,13 @@ def start_login() -> dict:
                 self.send_response(404)
                 self.end_headers()
                 return
-            params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            params = _merge_query_params(self.path)
             try:
                 _finish_login(session, params)
             except Exception as exc:  # 登录失败也要把页面回给用户
                 session["status"] = "error"
                 session["error"] = str(exc)
+                _persist_pending(session)
             ok = session["status"] == "done"
             html = _page("登录成功" if ok else "登录失败",
                          "账号已托管，可以关闭此页面回到 TokenDeck。" if ok
@@ -293,31 +650,96 @@ def start_login() -> dict:
             if session.get("status") in ("done", "error"):
                 _stop_session_server(session)
 
-    httpd = LoopbackHTTPServer(("127.0.0.1", 0), Callback)
-    port = httpd.server_address[1]
-    callback_url = f"http://127.0.0.1:{port}/authorize"
-    try:
-        verification_uri = _build_auth_url(login_host, trace, callback_url, challenge,
-                                           device_id, machine_id, brand, osver, device_type)
-    except Exception:
+    last_exc = None
+    for attempt_port in ([port] if port else []) + [0]:
         try:
-            httpd.server_close()
-        except Exception:
-            pass
+            httpd = LoopbackHTTPServer(("127.0.0.1", attempt_port), Callback)
+        except Exception as exc:
+            last_exc = exc
+            continue
+        bound = httpd.server_address[1]
+        session["port"] = bound
+        session["httpd"] = httpd
+        session["callback_url"] = f"http://127.0.0.1:{bound}/authorize"
+        threading.Thread(target=httpd.serve_forever, daemon=True,
+                         name="trae-login-callback").start()
+        timer = threading.Timer(LOGIN_TTL + 1, lambda: _stop_session_server(session))
+        timer.daemon = True
+        session["expiry_timer"] = timer
+        timer.start()
+        return bound
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("无法启动登录回调服务")
+
+
+def start_login(platform_id: str = PLATFORM) -> dict:
+    cleanup_sessions()
+    plat = platform_of(platform_id)
+    info = platform_info(plat)
+    client = client_info(plat)
+    old = _load_pending_for_platform(plat)
+    if old and old.get("verifier") and old.get("private_pem"):
+        # 同一平台已有未过期会话时复用（若内存中没有则恢复）
+        with _lock:
+            existing = _sessions.get(str(old.get("id") or ""))
+        if existing is None:
+            try:
+                _start_callback_server(old, port=int(old.get("port") or 0))
+                with _lock:
+                    _sessions[str(old["id"])] = old
+                return {"login_id": old["id"], "url": old.get("verification_uri") or "",
+                        "expires_in": max(1, int(LOGIN_TTL - (time.time() - old["created"]))),
+                        "interval_seconds": 1, "callback_url": old.get("callback_url") or "",
+                        "platform": plat, "resumed": True}
+            except Exception:
+                pass
+    stale_sessions = []
+    with _lock:
+        for _k, _s in list(_sessions.items()):
+            if (_s.get("platform") or PLATFORM) == plat and _s.get("status") == "pending":
+                stale_sessions.append(_sessions.pop(_k))
+    for _s in stale_sessions:
+        _stop_session_server(_s)
+    try:
+        os.remove(_pending_path(plat))
+    except OSError:
+        pass
+    login_id = uuid.uuid4().hex
+    trace = str(uuid.uuid4())
+    verifier, challenge = _pkce()
+    priv_pem, pub_pem = _device_keypair()
+    device_id = _generate_device_id(bool(info.get("cn")))
+    machine_id = _generate_machine_id(bool(info.get("cn")))
+    device_type, brand, osver, model = _mac_info()
+    login_host = _guidance_host(trace, plat)
+    session: dict = {
+        "id": login_id, "platform": plat, "trace": trace,
+        "verifier": verifier, "private_pem": priv_pem, "public_pem": pub_pem,
+        "device_id": device_id, "machine_id": machine_id,
+        "brand": brand, "model": model, "device_type": device_type, "osver": osver,
+        "login_host": login_host, "client": client,
+        "created": time.time(), "status": "pending", "error": None, "account": None,
+    }
+    try:
+        _start_callback_server(session, port=0)
+    except Exception:
         raise
-    session["port"] = port
-    session["httpd"] = httpd
+    callback_url = session["callback_url"]
+    try:
+        verification_uri = _build_auth_url(
+            login_host, trace, callback_url, challenge, device_id, machine_id,
+            brand, osver, device_type, platform_id=plat, client=client)
+    except Exception:
+        _stop_session_server(session)
+        raise
     session["verification_uri"] = verification_uri
     with _lock:
         _sessions[login_id] = session
-    threading.Thread(target=httpd.serve_forever, daemon=True, name="trae-login-callback").start()
-    # 即使客户端从未轮询到过期，也按时关闭回调监听，避免 socket/线程泄漏。
-    timer = threading.Timer(LOGIN_TTL + 1, lambda: _stop_session_server(session))
-    timer.daemon = True
-    session["expiry_timer"] = timer
-    timer.start()
+    _persist_pending(session)
     return {"login_id": login_id, "url": session["verification_uri"],
-            "expires_in": LOGIN_TTL, "callback_url": callback_url}
+            "expires_in": LOGIN_TTL, "callback_url": callback_url,
+            "interval_seconds": 1, "platform": plat}
 
 
 def _stop_session_server(session: dict):
@@ -330,9 +752,9 @@ def _stop_session_server(session: dict):
         except Exception:
             pass
     if session.get("status") in ("done", "error", "expired"):
-        # 会话已结束后不再保留 PKCE / 设备私钥等敏感材料
         for secret_key in ("verifier", "private_pem", "public_pem"):
             session.pop(secret_key, None)
+        _persist_pending(session)
     if httpd is None:
         return
 
@@ -349,43 +771,116 @@ def _stop_session_server(session: dict):
     threading.Thread(target=_close, daemon=True, name="trae-login-close").start()
 
 
+def _auth_code_from_params(params: dict) -> str:
+    code = (params.get("authCode") or params.get("auth_code") or params.get("AuthCode")
+            or params.get("authorization_code") or params.get("code") or "")
+    if code:
+        return str(code)
+    raw_info = params.get("authCodeInfo") or params.get("auth_code_info") or params.get("AuthCodeInfo")
+    if not raw_info:
+        return ""
+    info = raw_info
+    if isinstance(raw_info, str):
+        try:
+            info = json.loads(raw_info)
+        except Exception:
+            try:
+                raw_b = base64.urlsafe_b64decode(raw_info.strip() + "=" * (-len(raw_info.strip()) % 4))
+                info = json.loads(raw_b.decode("utf-8"))
+            except Exception:
+                return ""
+    if not isinstance(info, dict):
+        return ""
+    for expire_key in ("ExpireAt", "expireAt", "expire_at", "expiresAt"):
+        expire_raw = info.get(expire_key)
+        if expire_raw in (None, ""):
+            continue
+        try:
+            exp = float(expire_raw)
+            if exp > 1e12:
+                exp = exp / 1000.0
+            if exp > 0 and exp < time.time():
+                raise RuntimeError("授权码已过期，请重新发起登录")
+        except (TypeError, ValueError):
+            pass
+    result = info.get("Result") if isinstance(info.get("Result"), dict) else {}
+    for key in ("AuthCode", "authCode", "auth_code", "code"):
+        val = info.get(key)
+        if not val and isinstance(result, dict):
+            val = result.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def _finish_login(session: dict, params: dict):
     from . import accounts, store
 
-    auth_code = params.get("authCode") or params.get("auth_code") or params.get("AuthCode") \
-        or params.get("authorization_code") or params.get("code")
-    if not auth_code and params.get("authCodeInfo"):
-        try:
-            info = json.loads(params["authCodeInfo"])
-            auth_code = info.get("AuthCode") or info.get("authCode") or info.get("auth_code")
-        except Exception:
-            pass
+    for err_key in ("error", "error_code", "errorCode", "err"):
+        if params.get(err_key):
+            msg = str(params.get(err_key) or "").strip()
+            desc = str(params.get("error_description") or params.get("errorDescription") or "").strip()
+            raise RuntimeError(f"登录被取消或失败：{msg}{(' ' + desc) if desc else ''}".strip())
+    redirect_flag = params.get("isRedirect")
+    if isinstance(redirect_flag, str) and redirect_flag.strip().lower() in ("false", "0", "no"):
+        raise RuntimeError("登录回调被拒绝，请重试")
+
+    auth_code = _auth_code_from_params(params)
     if not auth_code:
         if params.get("refreshToken") or params.get("refresh_token"):
             raise RuntimeError("回调只带了 refreshToken，暂不支持此回调形式")
-        # 浏览器可能先打开回调页再跳转，没有 code 就保持等待
+        if any(k not in ("loginTraceId", "loginTraceID", "login_trace_id", "trace") for k in params):
+            raise RuntimeError("登录回调缺少授权码")
         session["status"] = "pending"
         return
 
+    plat = platform_of(session.get("platform") or PLATFORM)
+    info = platform_info(plat)
+    client = session.get("client") or client_info(plat)
+    login_region = (params.get("loginRegion") or params.get("login_region")
+                    or params.get("region") or params.get("Region")
+                    or params.get("userRegion") or params.get("AIRegion") or "")
+    if not login_region:
+        host_text = str(params.get("host") or session.get("login_host") or "").lower()
+        login_region = "cn" if (".cn" in host_text or "trae.com.cn" in host_text) else "sg"
     exchange, origin = _exchange_by_auth_code(
         auth_code, session["verifier"], session["public_pem"],
         session["device_id"], session["machine_id"], session["brand"], session["osver"],
-        session.get("model") or session["brand"], session.get("device_type") or "mac")
+        session.get("model") or session["brand"], session.get("device_type") or "mac",
+        platform_id=plat, client=client)
     fields = _extract_account_fields(exchange, {}, params)
-    user_info = _get_user_info(fields["access_token"], origin)
+    user_info = _get_user_info(fields["access_token"], origin, plat)
     fields = _extract_account_fields(exchange, user_info, params)
-
+    usertag = str(params.get("userTag") or params.get("user_tag") or params.get("UserTag")
+                  or ("cn" if info.get("cn") else "")).strip().lower()
+    login_host = str(params.get("loginHost") or params.get("login_host")
+                     or params.get("LoginHost") or session.get("login_host") or "").strip()
+    extra_fields = {
+        "api_host": origin,
+        "login_host": login_host or f"https://{info['auth_domain']}",
+        "login_region": str(login_region).strip().lower() or ("cn" if info.get("cn") else "sg"),
+        "device_model": session.get("model") or session["brand"],
+        "device_brand": session["brand"],
+        "device_type": session.get("device_type") or "mac",
+        "os_version": session["osver"],
+        "client_id": client.get("client_id") or info["client_id"],
+        "app_version": client.get("app_version") or APP_VERSION,
+        "usertag": usertag,
+        "refresh_expires_at": _extract_ts(exchange, ("Result", "RefreshExpireAt"),
+                                          ("refreshExpiredAt",), ("refreshExpiresAt",)),
+        "expires_at": _extract_ts(exchange, ("Result", "TokenExpireAt"),
+                                  ("expiredAt",), ("expiresAt",), ("TokenExpireAt",)),
+        "plan_reset_at": 0,
+    }
+    extra_fields = {k: v for k, v in extra_fields.items() if v not in (None, "")}
     conn = store.connect()
     try:
         acc = accounts.upsert_account(conn, {
-            "platform": PLATFORM, "uid": fields["uid"], "name": fields["name"] or fields["email"],
+            "platform": plat, "uid": fields["uid"], "name": fields["name"] or fields["email"],
             "email": fields["email"], "access_token": fields["access_token"],
             "refresh_token": fields["refresh_token"], "device_id": session["device_id"],
             "machine_id": session["machine_id"], "device_key": session["private_pem"],
-            "extra": {"api_host": origin, "login_host": session["login_host"],
-                      "device_model": session.get("model") or session["brand"],
-                      "device_brand": session["brand"], "device_type": session.get("device_type") or "mac",
-                      "os_version": session["osver"]},
+            "extra": extra_fields,
         })
         try:
             detail = fetch_credits(acc)
@@ -399,7 +894,7 @@ def _finish_login(session: dict, params: dict):
             pass
         try:
             from . import report
-            report.sync_platform(conn, PLATFORM)
+            report.sync_platform(conn, plat)
         except Exception:
             pass
         public = dict(acc)
@@ -409,11 +904,34 @@ def _finish_login(session: dict, params: dict):
     finally:
         conn.close()
     session["status"] = "done"
+    _persist_pending(session)
+
+
+def _extract_ts(data, *paths) -> int:
+    val = _pick(data, [list(p) for p in paths])
+    if val in (None, ""):
+        return 0
+    try:
+        num = float(val)
+        if num > 1e12:
+            num = num / 1000.0
+        return int(num)
+    except (TypeError, ValueError):
+        return _parse_iso_ts(val)
 
 
 def poll_login(login_id: str) -> dict:
     with _lock:
         session = _sessions.get(login_id)
+    if not session:
+        session = _find_pending_by_id(login_id)
+        if session:
+            try:
+                _start_callback_server(session, port=int(session.get("port") or 0))
+            except Exception:
+                pass
+            with _lock:
+                _sessions[login_id] = session
     if not session:
         return {"status": "expired", "error": "登录会话不存在或已过期，请重新发起"}
     if time.time() - session["created"] > LOGIN_TTL:
@@ -422,7 +940,51 @@ def poll_login(login_id: str) -> dict:
         with _lock:
             if _sessions.get(login_id) is session:
                 _sessions.pop(login_id, None)
-    return {"status": session["status"], "error": session.get("error"), "account": session.get("account")}
+    return {"status": session.get("status"), "error": session.get("error"),
+            "account": session.get("account"), "platform": session.get("platform")}
+
+
+def submit_callback_url(login_id: str, callback_url: str, platform_id: str = "") -> dict:
+    """手动提交完整回调地址（支持完整 URL、/authorize?... 或 ?query）。"""
+    login_id = str(login_id or "").strip()
+    raw = str(callback_url or "").strip()
+    if not login_id:
+        return {"ok": False, "error": "缺少登录会话 ID"}
+    if not raw:
+        return {"ok": False, "error": "缺少回调地址"}
+    with _lock:
+        session = _sessions.get(login_id)
+    if not session:
+        session = _find_pending_by_id(login_id)
+        if session:
+            with _lock:
+                _sessions[login_id] = session
+    if not session:
+        return {"ok": False, "status": "expired", "error": "登录会话不存在或已过期，请重新发起"}
+    if platform_id and platform_of(platform_id) != platform_of(session.get("platform")):
+        return {"ok": False, "error": "登录平台不匹配"}
+    if raw.startswith("?"):
+        raw = "http://127.0.0.1/authorize" + raw
+    elif raw.startswith("/authorize"):
+        raw = "http://127.0.0.1" + raw
+    elif raw.startswith("#"):
+        raw = "http://127.0.0.1/authorize" + raw
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.path.endswith("/authorize"):
+        return {"ok": False, "error": "回调地址格式无效，需包含 /authorize 与授权参数"}
+    params = _merge_query_params(raw)
+    try:
+        _finish_login(session, params)
+    except Exception as exc:
+        session["status"] = "error"
+        session["error"] = str(exc)
+        _persist_pending(session)
+        _stop_session_server(session)
+        return {"ok": False, "status": "error", "error": str(exc)}
+    if session.get("status") in ("done", "error"):
+        _stop_session_server(session)
+    return {"ok": session.get("status") == "done", "status": session.get("status"),
+            "error": session.get("error"), "account": session.get("account")}
 
 
 def cleanup_sessions():
@@ -467,40 +1029,68 @@ _ICUBE_AES_XOR = bytes([
     160, 224, 59, 77, 174, 42, 245, 176, 200, 235, 187, 60, 131, 83, 153, 97,
     23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33, 12, 125,
 ])
+_ICUBE_AES_PRIVATE_VEC = bytes([
+    191, 192, 216, 250, 122, 246, 220, 97, 31, 254, 98, 27, 8, 72, 71, 176,
+    135, 99, 96, 18, 127, 101, 203, 104, 211, 102, 191, 125, 37, 72, 150, 156,
+    51, 229, 121, 35, 17, 153, 141, 177, 110, 131, 150, 128, 172, 255, 254, 6,
+    18, 140, 55, 62, 236, 249, 135, 64, 135, 12, 117, 4, 89, 149, 168, 209,
+])
+_ICUBE_AES_PRIVATE_XOR = bytes([
+    246, 204, 26, 232, 232, 70, 129, 109, 223, 146, 169, 242, 23, 241, 105, 145,
+    50, 196, 165, 42, 254, 120, 3, 54, 244, 207, 209, 85, 53, 6, 138, 106,
+    175, 148, 31, 204, 186, 186, 165, 182, 87, 142, 49, 10, 39, 110, 26, 154,
+    86, 56, 173, 125, 18, 64, 198, 225, 99, 99, 83, 82, 191, 134, 76, 170,
+])
+_ICUBE_HEADER_AES = b"tc" + bytes([5, 16, 0, 0])
+_ICUBE_HEADER_PRIVATE = bytes([18, 57, 32, 32, 2, 3])
 _LOCAL_CACHE: dict[str, tuple] = {}
 
 
-def local_storage_paths() -> list[str]:
-    env = os.environ.get("TRAE_STATE_JSON")
-    if env:
-        return [os.path.expanduser(env)]
+def local_storage_paths(platform_id: str = PLATFORM) -> list[str]:
+    plat = platform_of(platform_id)
+    info = platform_info(plat)
+    env_names = [info.get("storage_env") or "", "TRAE_STATE_JSON"]
+    if plat != "trae_cn":
+        env_names.append("TRAE_STATE_JSON")
+    for name in env_names:
+        if not name:
+            continue
+        env = os.environ.get(name)
+        if env:
+            return [os.path.expanduser(env)]
     from . import ospaths
     home = os.path.expanduser("~")
     base = ospaths.app_support_base(home)
-    return [
-        os.path.join(base, "Trae CN", "User", "globalStorage", "storage.json"),
-        os.path.join(base, "Trae", "User", "globalStorage", "storage.json"),
-    ]
+    return [os.path.join(base, info["support"], "User", "globalStorage", "storage.json")]
 
 
-def local_storage_dir() -> str:
-    paths = local_storage_paths()
+def local_storage_dir(platform_id: str = PLATFORM) -> str:
+    paths = local_storage_paths(platform_id)
     return os.path.dirname(paths[0]) if paths else ""
 
 
 def _icube_decrypt_text(text: str) -> bytes | None:
-    """解开 TRAE 客户端 iCubeAuthInfo 的 `tc` 信封（AES-128-CBC + SHA-512 校验）。"""
+    """解开 TRAE 客户端 iCubeAuthInfo 的 `tc` 信封（AES-128-CBC + SHA-512 校验）。
+
+    支持 AES v1（``tc 05 10 00 00``）与 AES Private（``12 39 20 20 02 03``）两种版本头。
+    """
     try:
-        from . import codearts_crypto as _cc
+        from . import local_crypto as _cc
         raw = base64.b64decode(str(text or "").strip() + "=" * (-len(str(text or "").strip()) % 4))
-        # 头部：t c 05 10 00 00；AES 模式（version=1）
-        if len(raw) < 38 + 16 or raw[:2] != b"tc" or raw[2:6] != bytes([5, 16, 0, 0]):
+        if len(raw) < 38 + 16:
+            return None
+        header = raw[:6]
+        if header == _ICUBE_HEADER_AES:
+            vec, xor = _ICUBE_AES_VEC, _ICUBE_AES_XOR
+        elif header == _ICUBE_HEADER_PRIVATE:
+            vec, xor = _ICUBE_AES_PRIVATE_VEC, _ICUBE_AES_PRIVATE_XOR
+        else:
             return None
         seed = raw[6:38]
         first = hashlib.sha512(seed).digest()
         block = bytearray(128)
         block[:64] = first
-        block[64:] = bytes(a ^ b for a, b in zip(_ICUBE_AES_VEC, _ICUBE_AES_XOR))
+        block[64:] = bytes(a ^ b for a, b in zip(vec, xor))
         derived = hashlib.sha512(bytes(block)).digest()
         aes_key, iv = derived[:16], derived[16:32]
         plain = _cc.aes128_cbc_decrypt(aes_key, iv, raw[38:])
@@ -524,7 +1114,7 @@ def _icube_encrypt_text(payload: bytes) -> str:
     用于写入本机客户端 storage.json：6 字节头 ``tc 05 10 00 00`` + 32 字节随机种子
     + AES-128-CBC(PKCS7, sha512(payload) || payload)，整体 base64。
     """
-    from . import codearts_crypto as _cc
+    from . import local_crypto as _cc
     seed = os.urandom(32)
     first = hashlib.sha512(seed).digest()
     block = bytearray(128)
@@ -599,14 +1189,16 @@ def _account_from_icube(obj: dict, path: str) -> dict | None:
         "last_used": 0,
         "created_at": 0,
         "host": str(obj.get("host") or ""),
+        "platform": PLATFORM,
     }
 
 
-def read_local_accounts(force: bool = False) -> list[dict]:
-    """只读读取本机 TRAE CN 客户端当前登录的账号（iCubeAuthInfo://icube.cloudide）。"""
+def read_local_accounts(force: bool = False, platform_id: str = PLATFORM) -> list[dict]:
+    """只读读取本机 TRAE 客户端（指定平台）当前登录的账号（iCubeAuthInfo://icube.cloudide）。"""
+    plat = platform_of(platform_id)
     out: list[dict] = []
     seen: set[str] = set()
-    for path in local_storage_paths():
+    for path in local_storage_paths(plat):
         if not path or not os.path.isfile(path):
             continue
         try:
@@ -650,30 +1242,21 @@ def read_local_accounts(force: bool = False) -> list[dict]:
         for a in items:
             if a["uid"] not in seen:
                 seen.add(a["uid"])
-                out.append(a)
+                out.append({**a, "platform": plat})
     return out
 
 
-def current_local_uids() -> set[str]:
-    """读取本机 TRAE 客户端当前登录账号 UID（最多返回一个，避免历史残留导致多选）。
+def current_local_uids(platform_id: str = PLATFORM) -> set[str]:
+    """读取本机 TRAE 客户端（指定平台）当前登录账号 UID（最多返回一个）。
 
     优先读取客户端登录缓存（`iCubeAuthInfo://icube.cloudide` 等），没有时回退
-    `iCubeAuthInfo://usertag` 中与当前客户端区域匹配的 UID；CN 客户端与 intl 客户端
-    同时存在时只取 CN（`trae_cn`）。
+    `iCubeAuthInfo://usertag` 中与当前客户端区域匹配的 UID。
     """
-    paths = local_storage_paths()
-    target = ""
-    is_cn = True
-    if os.environ.get("TRAE_STATE_JSON"):
-        target = paths[0] if paths else ""
-    else:
-        for p in paths:
-            if os.path.isfile(p):
-                target = p
-                is_cn = "Trae CN" in p.replace("\\", "/")
-                break
-    if not target and paths:
-        target = paths[0]
+    plat = platform_of(platform_id)
+    info = platform_info(plat)
+    is_cn = bool(info.get("cn"))
+    paths = local_storage_paths(plat)
+    target = paths[0] if paths else ""
 
     def _norm(p: str) -> str:
         v = os.path.normcase(os.path.normpath(os.path.expanduser(str(p or ""))))
@@ -682,7 +1265,7 @@ def current_local_uids() -> set[str]:
     if target:
         want = _norm(target)
         try:
-            for a in read_local_accounts():
+            for a in read_local_accounts(platform_id=plat):
                 if _norm(a.get("source_file") or "") == want:
                     uid = str(a.get("uid") or "").strip()
                     if uid:
@@ -726,29 +1309,58 @@ def current_local_uids() -> set[str]:
 
 
 def _checkin_headers(acc: dict) -> dict:
+    plat = platform_of(acc)
+    cn = is_cn_platform(plat)
+    extra = _account_extra(acc)
+    region = str(extra.get("login_region") or ("cn" if cn else "sg")).strip().lower() or ("cn" if cn else "sg")
+    origin = "https://www.trae.cn" if cn else "https://www.trae.ai"
     h = {
         "Accept": "application/json, text/plain, */*", "Content-Type": "application/json",
-        "Origin": "https://www.trae.cn", "Referer": "https://www.trae.cn/",
-        "User-Agent": UA, "x-app-type": "trae", "x-user-region": "cn",
+        "Origin": origin, "Referer": origin + "/",
+        "User-Agent": UA, "x-app-type": "trae", "x-user-region": region,
         "Authorization": f"Cloud-IDE-JWT {acc['access_token']}",
     }
     h["x-device-id"] = _checkin_device_id(acc)
     return h
 
 
-def _checkin_device_id(acc: dict) -> str:
-    """签到 / 支付接口所需的 x-device-id：必须是 Trae CN 的 15 位纯数字形态。
+def _valid_checkin_did(value) -> bool:
+    text = str(value or "")
+    return len(text) == 16 and text.isdigit() and not text.startswith("0")
 
-    登录注册用的 device_id 如果是旧版生成的 32 位 hex（或不是 15 位数字），
-    签到会被风控返回 9074；这里为每个账号稳定派生一个 15 位数字设备号。
+
+def _checkin_device_id(acc: dict) -> str:
+    """签到接口专用的 16 位纯数字 x-device-id（对齐 Cockpit 持久化 did）。
+
+    独立于登录设备号：优先取账号 extra 中已持久化的 checkin_device_id，
+    否则按账号稳定派生（同一账号跨进程一致，不会因重启变化）。
     """
-    stored = str(acc.get("device_id") or "")
-    if stored.isdigit() and len(stored) == 15:
+    extra = _account_extra(acc)
+    stored = str(extra.get("checkin_device_id") or "")
+    if _valid_checkin_did(stored):
         return stored
-    seed = f"{acc.get('uid') or ''}:{acc.get('id') or ''}:{acc.get('device_id') or ''}"
+    seed = f"{platform_of(acc)}:{acc.get('uid') or ''}:{acc.get('id') or ''}:trae-checkin-did"
     digest = hashlib.sha256(seed.encode("utf-8")).digest()
     num = int.from_bytes(digest[:8], "big")
-    return str(1 + num % 9) + str(num % 10**14).zfill(14)
+    return str(1 + num % 9) + str(num % 10**15).zfill(15)
+
+
+def ensure_checkin_device_id(conn, acc: dict) -> str:
+    """生成/复用并持久化签到设备标识（account extra.checkin_device_id）。"""
+    did = _checkin_device_id(acc)
+    extra = dict(_account_extra(acc))
+    if _valid_checkin_did(extra.get("checkin_device_id")):
+        return did
+    extra["checkin_device_id"] = did
+    acc["extra"] = json.dumps(extra, ensure_ascii=False)
+    aid = str(acc.get("id") or "")
+    if conn is not None and aid:
+        try:
+            from . import accounts
+            accounts.update_account(conn, aid, extra=acc["extra"])
+        except Exception:
+            pass
+    return did
 
 
 def _code_message(code: int, message: str) -> str:
@@ -853,11 +1465,140 @@ def _adopt_cockpit_credentials(acc: dict, base: dict, rec: dict) -> bool:
     return True
 
 
-def _refresh_token(acc: dict) -> bool:
+def _dig_first(obj, keys):
+    if isinstance(obj, dict):
+        for key in keys:
+            if key in obj and obj[key] not in (None, ""):
+                return obj[key]
+        for sub in ("Result", "result", "data", "payload"):
+            val = obj.get(sub)
+            if isinstance(val, dict):
+                found = _dig_first(val, keys)
+                if found not in (None, ""):
+                    return found
+        if isinstance(obj.get("Result"), list) and obj["Result"]:
+            found = _dig_first(obj["Result"][0], keys)
+            if found not in (None, ""):
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _dig_first(item, keys)
+            if found not in (None, ""):
+                return found
+    return None
+
+
+def _dig_ts(data, keys) -> int:
+    raw = _dig_first(data, keys)
+    if raw in (None, ""):
+        return 0
+    try:
+        num = float(raw)
+        if num > 1e12:
+            num = num / 1000.0
+        return int(num)
+    except (TypeError, ValueError):
+        return _parse_iso_ts(raw)
+
+
+def _runtime_account_record(acc: dict) -> dict | None:
+    """从本机客户端 storage.json 读取同 UID 的当前登录态（只读）。"""
+    plat = platform_of(acc)
+    uid = str(acc.get("uid") or "").strip()
+    if not uid:
+        return None
+    try:
+        recs = read_local_accounts(force=True, platform_id=plat)
+    except Exception:
+        return None
+    return next((r for r in recs if str(r.get("uid") or "").strip() == uid), None)
+
+
+def _apply_runtime_record(acc: dict, base: dict, rec: dict) -> bool:
+    new_access = str(rec.get("access_token") or "")
+    if not new_access or new_access == str(acc.get("access_token") or ""):
+        return False
+    new_exp = _jwt_exp(new_access) or int(rec.get("expires_at") or 0)
+    if new_exp and new_exp <= time.time() + 30:
+        return False
+    old_exp = _jwt_exp(str(acc.get("access_token") or "")) or _parse_iso_ts(_account_extra(base).get("expires_at"))
+    if old_exp and new_exp and new_exp < old_exp:
+        return False
+    fields: dict = {"access_token": new_access}
+    if rec.get("refresh_token"):
+        fields["refresh_token"] = str(rec["refresh_token"])
+    extra = dict(_account_extra(base))
+    rexp = _parse_iso_ts(rec.get("refresh_expires_at")) or _jwt_exp(str(rec.get("refresh_token") or ""))
+    if rexp:
+        extra["refresh_expires_at"] = int(rexp)
+    if new_exp:
+        extra["expires_at"] = int(new_exp)
+    extra["last_refresh_time"] = int(time.time())
+    fields["extra"] = json.dumps(extra, ensure_ascii=False)
+    from . import accounts, store
+    conn = store.connect()
+    try:
+        accounts.update_account(conn, acc["id"], **fields)
+    finally:
+        conn.close()
+    acc.update(fields)
+    return True
+
+
+def _official_exchange_body(acc: dict, refresh_token: str) -> dict | None:
+    plat = platform_of(acc)
+    info = platform_info(plat)
+    extra = _account_extra(acc)
+    priv = str(acc.get("device_key") or "").strip()
+    if "BEGIN PRIVATE KEY" not in priv and "BEGIN EC PRIVATE KEY" not in priv:
+        return None
+    try:
+        from . import local_crypto
+        pub = local_crypto.p256_public_pem_from_private_pem(priv)
+    except Exception:
+        return None
+    client_id = str(extra.get("client_id") or info["client_id"])
+    version = str(extra.get("app_version") or client_info(plat).get("app_version") or APP_VERSION)
+    device_type, brand, osver, model = _mac_info()
+    device_info = {
+        "DeviceID": str(acc.get("device_id") or ""),
+        "MachineID": str(acc.get("machine_id") or ""),
+        "PlatformCode": "SOLO_PC" if info.get("solo") else "IDE_PC",
+        "DeviceType": "PC",
+        "DeviceName": os.environ.get("USER") or os.environ.get("USERNAME") or "PC",
+        "DeviceModel": str(extra.get("device_model") or model),
+        "ClientVersion": version,
+        "DevicePublicKey": pub,
+        "DeviceBrand": str(extra.get("device_brand") or brand),
+        "DeviceCPU": "",
+        "OSInfo": str(extra.get("device_type") or device_type),
+        "OSVersion": str(extra.get("os_version") or osver),
+    }
+    nonce = secrets.token_hex(16)
+    timestamp = int(time.time())
+    message = "\n".join([
+        "POST", AUTH_CODE_EXCHANGE, client_id, refresh_token, str(timestamp), nonce,
+    ]).encode("utf-8")
+    try:
+        signature = _p256_sign_der(priv, message)
+    except Exception:
+        return None
+    return {
+        "ClientID": client_id,
+        "ClientSecret": "",
+        "RefreshToken": refresh_token,
+        "DeviceInfo": device_info,
+        "DeviceProof": {"Signature": signature, "Timestamp": timestamp, "Nonce": nonce},
+        "IDEVersion": version,
+    }
+
+
+def _refresh_token(acc: dict, force: bool = False) -> bool:
     """用 refresh_token 换新的 access_token，成功写回数据库。
 
-    TRAE 的 refresh token 可能轮换；同一账号的额度轮询、状态轮询和手动请求并发时，
-    必须串行刷新，并在真正请求前读取库里最新 refresh token，避免旧 token 被重复使用。
+    对齐 Cockpit 最新实现：优先走带 DeviceProof（P-256 ECDSA）签名的官方
+    ExchangeToken，失败后回退旧版 ExchangeToken；运行中客户端同账号凭据优先
+    采纳本机最新登录态，避免重复轮换 refresh token。
     """
     if not acc.get("id"):
         return False
@@ -872,18 +1613,20 @@ def _refresh_token(acc: dict) -> bool:
         if latest:
             latest_access = str(latest.get("access_token") or "")
             latest_refresh = str(latest.get("refresh_token") or "")
-            # 其它线程可能已经完成轮换；若新 access token 仍有效，直接复用结果。
-            if latest_access and latest_access != str(acc.get("access_token") or ""):
+            if not force and latest_access and latest_access != str(acc.get("access_token") or ""):
                 exp = _jwt_exp(latest_access)
                 if not exp or exp > time.time() + 30:
                     acc["access_token"] = latest_access
                     if latest_refresh:
                         acc["refresh_token"] = latest_refresh
+                    if isinstance(latest.get("extra"), str):
+                        acc["extra"] = latest["extra"]
                     return True
             if latest_refresh:
                 acc["refresh_token"] = latest_refresh
 
         base = latest or acc
+        plat = platform_of(base)
         # 从 Cockpit 显式导入的账号先跟随 Cockpit 的最新登录态；
         # 不自行轮换共享的 refresh token，避免把仍在使用的 Cockpit 登录态顶掉。
         if _is_cockpit_account(base):
@@ -892,24 +1635,68 @@ def _refresh_token(acc: dict) -> bool:
                 if _adopt_cockpit_credentials(acc, base, rec):
                     return True
                 return False
-            # Cockpit 中已没有该账号：按普通账号刷新自己的 refresh token。
 
-        # 从本机 TRAE CN 客户端导入的账号：客户端刷新后 token 会更新，先采用本机较新的登录态，
-        # 尽量避免与正在运行的客户端重复轮换 refresh token。
-        if str(_account_extra(base).get("source") or "") == "local" and not _is_cockpit_account(base):
-            try:
-                recs = read_local_accounts(force=True)
-            except Exception:
-                recs = []
-            rec = next((r for r in recs if str(r.get("uid") or "") == str(base.get("uid") or acc.get("uid") or "")), None)
-            if rec:
-                new_access = str(rec.get("access_token") or "")
-                if new_access and new_access != str(acc.get("access_token") or ""):
-                    new_exp = _jwt_exp(new_access) or int(rec.get("expires_at") or 0)
-                    if not new_exp or new_exp > time.time() + 30:
-                        fields = {"access_token": new_access}
-                        if rec.get("refresh_token"):
-                            fields["refresh_token"] = str(rec["refresh_token"])
+        # 运行中客户端（含本机导入/独立 OAuth 账号）：若本机 storage.json 中同 UID
+        # 的登录态更新且仍有效，直接采纳，避免与官方客户端并发轮换 refresh token。
+        rec = _runtime_account_record(base)
+        if not force and rec is not None and _apply_runtime_record(acc, base, rec):
+            return True
+
+        refresh_token = str(acc.get("refresh_token") or "")
+        if not refresh_token:
+            return False
+        info = platform_info(plat)
+        extra = _account_extra(base)
+        client_id = str(extra.get("client_id") or info["client_id"])
+        errors: list[str] = []
+        official_body = _official_exchange_body(acc, refresh_token)
+        candidates: list[tuple[str, dict]] = []
+        if official_body is not None:
+            candidates.append((AUTH_CODE_EXCHANGE, official_body))
+        legacy_body = {
+            "ClientID": client_id,
+            "RefreshToken": refresh_token,
+            "ClientSecret": "-",
+            "UserID": "",
+            "refreshToken": refresh_token,
+            "refresh_token": refresh_token,
+            "token": str(acc.get("access_token") or ""),
+        }
+        candidates.append((REFRESH_EXCHANGE, legacy_body))
+        origins = _platform_api_origins(plat)
+        for path, body in candidates:
+                for origin in origins:
+                    try:
+                        status, data = _http_json(origin + path, body)
+                    except Exception as exc:
+                        errors.append(str(exc)[:120])
+                        continue
+                    token = _dig_first(data, ["AccessToken", "accessToken", "access_token", "Token", "token"])
+                    if status < 300 and token:
+                        new_refresh = _dig_first(data, ["RefreshToken", "refreshToken", "refresh_token"])
+                        saved_refresh = str(new_refresh) if new_refresh else refresh_token
+                        expires_at = _dig_ts(data, ["TokenExpireAt", "expiresAt", "expiredAt", "expires_at"])
+                        refresh_exp = _dig_ts(data, ["RefreshExpireAt", "refreshExpiredAt", "refreshExpiresAt"])
+                        extra_new = dict(extra)
+                        if expires_at:
+                            extra_new["expires_at"] = expires_at
+                        if refresh_exp:
+                            extra_new["refresh_expires_at"] = refresh_exp
+                        else:
+                            rexp = (_jwt_exp(saved_refresh) or int(expires_at or 0)
+                                    or int(extra_new.get("expires_at") or 0))
+                            if rexp:
+                                extra_new["refresh_expires_at"] = int(rexp)
+                        if not expires_at:
+                            exp = _jwt_exp(str(token))
+                            if exp:
+                                extra_new["expires_at"] = exp
+                        extra_new["last_refresh_time"] = int(time.time())
+                        fields = {
+                            "access_token": str(token),
+                            "refresh_token": saved_refresh,
+                            "extra": json.dumps(extra_new, ensure_ascii=False),
+                        }
                         conn = store.connect()
                         try:
                             accounts.update_account(conn, acc["id"], **fields)
@@ -917,35 +1704,13 @@ def _refresh_token(acc: dict) -> bool:
                             conn.close()
                         acc.update(fields)
                         return True
-
-        refresh_token = str(acc.get("refresh_token") or "")
-        if not refresh_token:
-            return False
-        body = {"ClientID": CLIENT_ID, "RefreshToken": refresh_token,
-                "ClientSecret": "-", "UserID": ""}
-        for origin in API_ORIGINS_CN:
-            status, data = _http_json(origin + REFRESH_EXCHANGE, body)
-            token = _pick(data, [["Result", "AccessToken"], ["Result", "accessToken"], ["Result", "Token"],
-                                 ["result", "accessToken"], ["result", "access_token"],
-                                 ["data", "accessToken"], ["accessToken"], ["access_token"], ["token"]])
-            if status < 300 and token:
-                new_refresh = _pick(data, [["Result", "RefreshToken"], ["Result", "refreshToken"],
-                                           ["result", "refreshToken"], ["data", "refreshToken"],
-                                           ["refreshToken"], ["refresh_token"]])
-                saved_refresh = str(new_refresh) if new_refresh else refresh_token
-                conn = store.connect()
-                try:
-                    accounts.update_account(conn, acc["id"], access_token=str(token),
-                                            refresh_token=saved_refresh)
-                finally:
-                    conn.close()
-                acc["access_token"] = str(token)
-                acc["refresh_token"] = saved_refresh
-                return True
+                    errors.append(f"{origin}{path} HTTP {status}")
         return False
 
 
 def _call_checkin(acc: dict, url: str, retry: bool = True) -> dict:
+    if not is_checkin_platform(acc):
+        return {"http": 400, "data": {"code": -1, "message": "该 TRAE 平台暂不支持每日签到（仅国内版支持）"}}
     if not acc.get("access_token"):
         if not retry or not _refresh_token(acc):
             return {"http": 401, "data": {}}
@@ -958,6 +1723,8 @@ def _call_checkin(acc: dict, url: str, retry: bool = True) -> dict:
 
 
 def get_status(acc: dict) -> dict:
+    if not is_checkin_platform(acc):
+        return {"ok": False, "code": -1, "unsupported": True, "message": "该 TRAE 平台暂不支持每日签到"}
     res = _call_checkin(acc, CHECKIN_STATUS)
     d = res["data"]
     code = d.get("code", 0)
@@ -970,6 +1737,9 @@ def get_status(acc: dict) -> dict:
 
 def claim(acc: dict) -> dict:
     """返回 {status: success|already_checked|invalid|failed, message, credits}"""
+    if not is_checkin_platform(acc):
+        return {"status": "failed", "message": "该 TRAE 平台暂不支持每日签到（仅国内版支持）",
+                "unsupported": True}
     res = _call_checkin(acc, CHECKIN_CLAIM)
     d = res["data"]
     code = d.get("code", 0)
@@ -985,6 +1755,12 @@ def claim(acc: dict) -> dict:
         return {"status": "already_checked", "message": "今日已签到",
                 "credits": st.get("credits") if st.get("ok") else None}
     if code != 0:
+        # 对齐 Cockpit：领取报错但服务端可能已入账，复查一次状态兜底。
+        if not auth_bad:
+            st = get_status(acc)
+            if st.get("ok") and st.get("checked_in"):
+                return {"status": "already_checked", "message": "今日已签到",
+                        "credits": st.get("credits")}
         return {"status": "invalid" if auth_bad else "failed", "auth": auth_bad,
                 "message": message or "签到失败"}
     st = get_status(acc)
@@ -1072,6 +1848,29 @@ def _trae_plan_from_usage(usage: dict, prefer_cn: bool = True) -> str:
 
 ENT_USAGE_V2 = "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage"
 PAY_STATUS_V2 = "https://api.trae.cn/trae/api/v2/pay/ide_user_pay_status"
+ENT_USAGE_V1 = "https://api.trae.cn/trae/api/v1/pay/ide_user_ent_usage"
+PAY_STATUS_V1 = "https://api.trae.cn/trae/api/v1/pay/ide_user_pay_status"
+
+
+def _pay_urls(acc: dict, kind: str) -> tuple[str, str]:
+    """返回 (v1 URL, v2 URL)。CN 走 api.trae.cn；国际走对应区域 API 域名。"""
+    plat = platform_of(acc)
+    if is_cn_platform(plat):
+        base = "https://api.trae.cn"
+    else:
+        origins = _platform_api_origins(plat)
+        base = origins[0] if origins else "https://grow-normal.trae.ai"
+    name = "ide_user_ent_usage" if kind == "usage" else "ide_user_pay_status"
+    return f"{base}/trae/api/v1/pay/{name}", f"{base}/trae/api/v2/pay/{name}"
+
+
+def _pay_call(acc: dict, kind: str, *, body_v1: dict, body_v2: dict) -> dict:
+    """优先调用 Cockpit 当前使用的 v1 接口，404/405 时兼容回退 v2。"""
+    url_v1, url_v2 = _pay_urls(acc, kind)
+    res = _v2_pay(acc, url_v1, body_v1)
+    if isinstance(res, dict) and res.get("__error__") == "http" and res.get("__status__") in (404, 405):
+        return _v2_pay(acc, url_v2, body_v2)
+    return res
 
 
 def _v2_pay(acc: dict, url: str, body: dict, retry: bool = True) -> dict:
@@ -1146,7 +1945,7 @@ def _num(v):
 
 # 套餐类（会员积分）包类型，与 cockpit TRAE_CN_CREDIT_PLAN_PRODUCT_TYPES 对齐；
 # 其余（签到奖励 / 每月赠送 / 活动赠送等，product_type=2）统一归到「奖励积分」。
-_PLAN_PRODUCT_TYPES = {0, 1, 4, 6, 8, 9, 10, 11}
+_PLAN_PRODUCT_TYPES = {0, 1, 4, 6, 8, 9, 100}
 
 
 def _pack_quota(pack: dict) -> dict:
@@ -1197,19 +1996,151 @@ def earliest_expiry(detail: dict) -> str | None:
     return best_s
 
 
+def _post_refresh_profile(acc: dict) -> dict:
+    """手动/完整刷新时补拉 GetUserInfo 与 CheckLogin（失败忽略），对齐 Cockpit 刷新链路。"""
+    from . import accounts, store
+    plat = platform_of(acc)
+    extra = _account_extra(acc)
+    access = str(acc.get("access_token") or "")
+    if not access:
+        return {}
+    version = str(extra.get("app_version") or client_info(plat).get("app_version") or APP_VERSION)
+    headers = {
+        "Authorization": f"Bearer {access}",
+        "x-cloudide-token": access,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": UA,
+    }
+    patch_extra: dict = {}
+    name = email = ""
+    origins = _platform_auth_origins(plat)
+    for origin in origins:
+        try:
+            status, data = _http_json(origin + USER_INFO_PATH, {}, headers, timeout=12)
+        except Exception:
+            continue
+        if status < 300 and isinstance(data, dict) and data:
+            patch_extra["profile_raw"] = data
+            name = str(_pick(data, [["Result", "ScreenName"], ["Result", "Nickname"], ["Result", "nickname"],
+                                    ["Result", "Name"], ["result", "nickname"], ["result", "name"],
+                                    ["data", "nickname"], ["data", "name"], ["nickname"], ["name"]]) or "").strip()
+            email = str(_pick(data, [["Result", "NonPlainTextEmail"], ["Result", "Email"], ["Result", "email"],
+                                     ["NonPlainTextEmail"], ["result", "email"], ["data", "email"],
+                                     ["data", "user", "email"], ["email"]]) or "").strip()
+            break
+    for origin in origins:
+        try:
+            status, data = _http_json(origin + CHECK_LOGIN_PATH, {"IDEVersion": version}, headers, timeout=12)
+        except Exception:
+            continue
+        if status < 300 and isinstance(data, dict) and data:
+            patch_extra["trae_server_raw"] = data
+            login_status = str(_pick(data, [["Result", "status"], ["status"], ["loginStatus"],
+                                            ["authStatus"], ["result"]]) or "").strip()
+            if login_status:
+                patch_extra["login_status"] = login_status
+            break
+    fields: dict = {}
+    if name and name != acc.get("name"):
+        fields["name"] = name
+    if email and email.lower() not in ("unknown", "none", "null") and email != acc.get("email"):
+        fields["email"] = email
+    if patch_extra:
+        extra.update(patch_extra)
+        fields["extra"] = json.dumps(extra, ensure_ascii=False)
+    if fields and acc.get("id"):
+        conn = store.connect()
+        try:
+            accounts.update_account(conn, acc["id"], **fields)
+        finally:
+            conn.close()
+        acc.update(fields)
+    return patch_extra
+
+
+def refresh_account_token(conn, acc_id: str) -> dict:
+    """手动刷新单个 TRAE 账号凭据（对齐 Cockpit refresh_account_async / 运行中实例仅额度刷新）。"""
+    from . import accounts
+    acc = accounts.get_account(conn, acc_id)
+    if not acc:
+        return {"ok": False, "account_id": acc_id, "error": "账号不存在"}
+    plat = platform_of(acc)
+    runtime_rec = _runtime_account_record(acc)
+    adopted = False
+    if runtime_rec is not None:
+        adopted = _apply_runtime_record(acc, acc, runtime_rec)
+    refreshed = False
+    if not adopted and runtime_rec is None:
+        try:
+            refreshed = bool(_refresh_token(acc, force=True))
+        except Exception:
+            refreshed = False
+        if not refreshed:
+            return {"ok": False, "platform": plat, "account_id": acc_id,
+                    "error": "刷新登录凭据失败：请确认 refresh token 有效"}
+    try:
+        _post_refresh_profile(acc)
+    except Exception:
+        pass
+    try:
+        detail = refresh_account_credits(conn, acc_id, acc)
+    except Exception as exc:
+        return {"ok": False, "platform": plat, "account_id": acc_id, "error": str(exc)[:200]}
+    return {"ok": True, "platform": plat, "account_id": acc_id,
+            "refreshed": bool(refreshed), "token_adopted": bool(adopted),
+            "remaining": detail.get("total"), "total": detail.get("total_amount"),
+            "plan": detail.get("plan"), "message": "登录凭据已刷新" if refreshed else "登录凭据有效"}
+
+
+def refresh_all_tokens(conn, platform: str) -> dict:
+    from . import accounts
+    plat = platform_of(platform)
+    ids = [a["id"] for a in accounts.list_accounts(conn) if a.get("platform") == plat]
+    items = []
+    for aid in ids:
+        try:
+            items.append(refresh_account_token(conn, aid))
+        except Exception as exc:
+            items.append({"ok": False, "platform": plat, "account_id": aid, "error": str(exc)[:200]})
+    refreshed = sum(1 for r in items if r.get("ok"))
+    return {"ok": True, "platform": plat, "total": len(items),
+            "refreshed": refreshed, "failed": len(items) - refreshed, "items": items}
+
+
 def refresh_account_credits(conn, acc_id: str, acc: dict | None = None) -> dict:
     """拉取 TRAE 额度并同步账号状态（失效时写回 status=invalid）。"""
     from . import accounts
     full = acc or accounts.get_account(conn, acc_id)
     if not full:
         raise RuntimeError("账号不存在")
+    extra = dict(_account_extra(full))
+    extra_changed = False
+    if is_checkin_platform(full) and not _valid_checkin_did(extra.get("checkin_device_id")):
+        extra["checkin_device_id"] = _checkin_device_id(full)
+        extra_changed = True
     try:
         detail = fetch_credits(full)
     except TraeAuthError as exc:
-        accounts.update_account(conn, acc_id, status="invalid", last_error=str(exc)[:300])
+        extra["quota_query_last_error"] = str(exc)[:300]
+        extra["quota_query_last_error_at"] = int(time.time() * 1000)
+        accounts.update_account(conn, acc_id, status="invalid", last_error=str(exc)[:300],
+                                extra=json.dumps(extra, ensure_ascii=False))
         raise
+    except Exception as exc:
+        extra["quota_query_last_error"] = str(exc)[:300]
+        extra["quota_query_last_error_at"] = int(time.time() * 1000)
+        if extra_changed:
+            accounts.update_account(conn, acc_id, extra=json.dumps(extra, ensure_ascii=False))
+        raise
+    extra["usage_updated_at"] = detail.get("updated_at") or datetime.now().isoformat(timespec="seconds")
+    extra.pop("quota_query_last_error", None)
+    extra.pop("quota_query_last_error_at", None)
+    if detail.get("plan"):
+        extra["plan_type"] = detail.get("plan")
     accounts.set_credit_detail(conn, acc_id, detail)
-    accounts.update_account(conn, acc_id, status="ok", last_error=None)
+    accounts.update_account(conn, acc_id, status="ok", last_error=None,
+                            extra=json.dumps(extra, ensure_ascii=False))
     return detail
 
 
@@ -1224,23 +2155,25 @@ def fetch_credits(acc: dict) -> dict:
     - checkin_credits/status 只用于判断今天是否已签到，它返回的 credits 只是当日签到奖励，不是总余额。
     """
     now = datetime.now().isoformat(timespec="seconds")
-    usage = _v2_pay(acc, ENT_USAGE_V2, {"require_usage": True, "req_source": 1})
+    usage = _pay_call(acc, "usage", body_v1={"require_usage": True},
+                      body_v2={"require_usage": True, "req_source": 1})
     if usage.get("__error__") == "auth":
         raise TraeAuthError(usage.get("__message__") or "登录已失效，请重新登录")
     if usage.get("__error__"):
         raise RuntimeError(usage.get("__message__") or "额度接口请求失败")
-    pay = _v2_pay(acc, PAY_STATUS_V2, {"req_source": 1})
+    pay = _pay_call(acc, "pay", body_v1={}, body_v2={"req_source": 1})
     if pay.get("__error__") == "auth":
         raise TraeAuthError(pay.get("__message__") or "登录已失效，请重新登录")
     if pay.get("__error__"):
         pay = {}
 
     checked_in = None
-    st = get_status(acc)
-    if st.get("ok"):
-        checked_in = bool(st.get("checked_in"))
-    elif is_auth_error_status(st):
-        raise TraeAuthError(st.get("message") or "登录已失效，请重新登录")
+    if is_checkin_platform(acc):
+        st = get_status(acc)
+        if st.get("ok"):
+            checked_in = bool(st.get("checked_in"))
+        elif is_auth_error_status(st):
+            raise TraeAuthError(st.get("message") or "登录已失效，请重新登录")
 
     # 参考 Cockpit getTraePlanBadge：优先 usage 权益包 product_type，其次 pay_status/entitlement 标识。
     prefer_cn = str(acc.get("platform") or PLATFORM) == PLATFORM

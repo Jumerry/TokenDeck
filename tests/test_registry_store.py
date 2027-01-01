@@ -1,4 +1,4 @@
-"""五平台注册表、SQLite 存储层、账号与总览视图测试。"""
+"""四平台注册表、SQLite 存储层、账号与总览视图测试。"""
 from __future__ import annotations
 
 import json
@@ -16,26 +16,25 @@ except ImportError:
 from wooldash import accounts, platform_refresh, report, scheduler, store, wb
 
 EXPECTED_PLATFORMS = {
-    "trae_cn",
+    "trae_cn", "trae_solo_cn", "trae", "trae_solo",
     "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
     "minimaxcode",
-    "huaweiyundao",
     "xiaohuanxiong",
 }
-EXPECTED_FAMILIES = ["trae_cn", "workbuddy", "minimaxcode", "huaweiyundao", "xiaohuanxiong"]
+EXPECTED_FAMILIES = ["trae_cn", "workbuddy", "minimaxcode", "xiaohuanxiong"]
 
 
 class PlatformRegistryTests(unittest.TestCase):
-    def test_five_families_eight_platforms(self) -> None:
-        self.assertEqual(len(report.CONNECTED_FAMILIES), 5)
+    def test_four_families_seven_platforms(self) -> None:
+        self.assertEqual(len(report.CONNECTED_FAMILIES), 4)
         self.assertEqual([f["id"] for f in report.CONNECTED_FAMILIES], EXPECTED_FAMILIES)
         family_platforms = {p for f in report.CONNECTED_FAMILIES for p in f["platforms"]}
         self.assertEqual(family_platforms, EXPECTED_PLATFORMS)
         self.assertEqual(set(report.RUNTIME_PLATFORMS), EXPECTED_PLATFORMS)
         self.assertEqual(set(platform_refresh.SUPPORTED), EXPECTED_PLATFORMS)
         self.assertEqual(set(wb.SUPPORTED), {"workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"})
-        self.assertEqual(set(scheduler.RO_PLATFORMS), EXPECTED_PLATFORMS - {"trae_cn"})
-        self.assertEqual(set(scheduler.ADAPTERS), {"trae_cn"})
+        self.assertEqual(set(scheduler.RO_PLATFORMS), EXPECTED_PLATFORMS - {"trae_cn", "trae_solo_cn", "trae", "trae_solo"})
+        self.assertEqual(set(scheduler.ADAPTERS), {"trae_cn", "trae_solo_cn", "trae", "trae_solo"})
         for plat in EXPECTED_PLATFORMS:
             self.assertTrue(report.PLATFORM_LABEL.get(plat))
             self.assertTrue(report.label(plat))
@@ -326,7 +325,7 @@ class StoreTests(_support.IsolatedCase):
         finally:
             conn2.close()
 
-    def test_overview_covers_all_eight_platforms(self) -> None:
+    def test_overview_covers_all_platforms(self) -> None:
         conn = store.connect()
         try:
             for plat in sorted(EXPECTED_PLATFORMS):
@@ -338,7 +337,7 @@ class StoreTests(_support.IsolatedCase):
                            "raw": {"plan": "免费版"}, "updated_at": "2026-12-30 10:00"}},
                 )
             ov = report.build_overview(conn)
-            self.assertEqual(len(ov["accounts"]), 8)
+            self.assertEqual(len(ov["accounts"]), len(EXPECTED_PLATFORMS))
             by_plat = {x["platform"]: x for x in ov["accounts"]}
             self.assertEqual(set(by_plat), EXPECTED_PLATFORMS)
             for plat in EXPECTED_PLATFORMS:

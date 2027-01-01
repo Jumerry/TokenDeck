@@ -242,6 +242,57 @@ def _der_read(data: bytes, pos: int) -> tuple[int, bytes, int]:
     return tag, data[pos:pos + length], pos + length
 
 
+def _p256_private_scalar(pem_text: str) -> int:
+    text = str(pem_text or "").strip()
+    if "-----BEGIN PRIVATE KEY-----" not in text:
+        raise ValueError("仅支持 PKCS#8 私钥 PEM")
+    body = "".join(line.strip() for line in text.splitlines() if not line.startswith("-----"))
+    der = base64.b64decode(body)
+    tag, seq, _ = _der_read(der, 0)
+    if tag != 0x30:
+        raise ValueError("私钥 PEM 结构无效")
+    _t, _version, pos = _der_read(seq, 0)
+    _t, _alg, pos = _der_read(seq, pos)
+    t, ec_der, _ = _der_read(seq, pos)
+    if t != 0x04:
+        raise ValueError("私钥 PEM 缺少 EC 私钥数据")
+    t, ec_seq, _ = _der_read(ec_der, 0)
+    if t != 0x30:
+        raise ValueError("EC 私钥结构无效")
+    _t, _ec_version, p = _der_read(ec_seq, 0)
+    t, key_bytes, _ = _der_read(ec_seq, p)
+    if t != 0x04 or len(key_bytes) != 32:
+        raise ValueError("EC 私钥长度无效")
+    d = int.from_bytes(key_bytes, "big")
+    if not (1 <= d < _N):
+        raise ValueError("P-256 私钥无效")
+    return d
+
+
+def _der_int(value: int) -> bytes:
+    raw = value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return b"\x02" + bytes([len(raw)]) + raw
+
+
+def p256_sign_der_from_private_pem(pem_text: str, message: bytes) -> bytes:
+    """纯 Python ECDSA P-256/SHA-256 签名，返回 ASN.1 DER 编码。"""
+    d = _p256_private_scalar(pem_text)
+    z = int.from_bytes(hashlib.sha256(bytes(message)).digest(), "big")
+    while True:
+        k = secrets.randbelow(_N - 1) + 1
+        rx, _ry = _point_mul(k, _G)
+        r = rx % _N
+        if r == 0:
+            continue
+        s = (pow(k, -1, _N) * (z + r * d)) % _N
+        if s == 0:
+            continue
+        body = _der_int(r) + _der_int(s)
+        return b"\x30" + bytes([len(body)]) + body
+
+
 def p256_public_pem_from_private_pem(pem_text: str) -> str:
     """从 PKCS#8 的 P-256 私钥 PEM 推导 SPKI 公钥 PEM（纯 Python，不依赖 openssl）。"""
     text = str(pem_text or "").strip()

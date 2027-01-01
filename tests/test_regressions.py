@@ -8,13 +8,12 @@ import sqlite3
 import time
 import unittest
 from contextlib import closing
-from datetime import date
 from pathlib import Path
 from unittest import mock
 
 import _support
 from wooldash import (
-    accounts, apps, cockpit, huaweiyundao, mm, platform_refresh, report, ro_common,
+    accounts, apps, cockpit, mm, platform_refresh, report, ro_common,
     scheduler, server, sessions, store, trae, transfer, updater, wb, wb_session_sync,
     xiaohuanxiong,
 )
@@ -67,7 +66,7 @@ class MergeAndQuotaTests(_support.IsolatedCase):
              "quota": {"status": "available", "reset_at": "2027-01-17",
                        "monthly": {"label": "基础体验包", "remaining": 0, "total": 0,
                                    "expire_at": "2027-01-17 00:00"}}},
-            "", True, lambda r: {}, "huaweiyundao")
+            "", True, lambda r: {}, "minimaxcode")
         self.assertEqual(view["reset_at"], "2027-01-17 00:00")
         self.assertEqual(view["monthly"]["expire_at"], "2027-01-17 00:00")
 
@@ -112,11 +111,6 @@ class MergeAndQuotaTests(_support.IsolatedCase):
 
 
 class SecurityAndApiTests(_support.IsolatedCase):
-    def test_huawei_success_html_escapes_untrusted_error(self) -> None:
-        body = huaweiyundao._web_success_html(False, "<script>alert(1)</script>")
-        self.assertNotIn(b"<script>", body)
-        self.assertIn(b"&lt;script&gt;", body)
-
     def test_local_http_server_records_assigned_port(self) -> None:
         from http.server import BaseHTTPRequestHandler
         srv = server._LocalHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
@@ -225,35 +219,6 @@ class ReviewFixTests(_support.IsolatedCase):
         sync.assert_called_once_with("codebuddy_cn", target_uid="uid-b", reason="account_switch",
                                      force=False, source_uids=["uid-a"])
 
-    def test_huawei_retries_partial_and_inactive_checkins(self) -> None:
-        mod = huaweiyundao
-        acc = {"id": "huawei-1", "name": "Test"}
-        first = {"campaignId": "first", "credit": 2}
-        second = {"campaignId": "second", "credit": 3}
-        states = [{"ok": True, "entries": [first, second]}, {"ok": True, "entries": [second]}]
-        responses = [{"ok": True, "status": "success", "credit": 2},
-                     {"ok": False, "status": "failed", "message": "timeout"},
-                     {"ok": True, "status": "success", "credit": 3}]
-        with closing(store.connect()) as conn, \
-                mock.patch.object(mod, "find_account", return_value=acc), \
-                mock.patch.object(mod, "_welfare_state", side_effect=states), \
-                mock.patch.object(mod, "_claim_welfare", side_effect=responses) as claim, \
-                mock.patch.object(scheduler, "_refresh_ro_quota"):
-            for previous_status, message in (("inactive", "暂不可领"),
-                                              ("success", "已领取；另有 1 项领取失败：timeout")):
-                store.set_ro_checkin_state(conn, mod.PLATFORM, acc["id"], date.today().isoformat(),
-                                           previous_status, 2, message)
-                self.assertFalse(scheduler._ro_done_status(conn, mod.PLATFORM, acc["id"]))
-            first_result = scheduler.run_ro_checkin(conn, mod.PLATFORM, acc["id"])
-            self.assertFalse(first_result["ok"])
-            self.assertTrue(first_result["partial"])
-            self.assertEqual(first_result["credit"], 2)
-            self.assertEqual(scheduler._ro_today_state(conn, mod.PLATFORM, acc["id"])["status"], "failed")
-            second_result = scheduler.run_ro_checkin(conn, mod.PLATFORM, acc["id"])
-            self.assertTrue(second_result["ok"])
-            self.assertEqual(scheduler._ro_done_status(conn, mod.PLATFORM, acc["id"]), "success")
-        self.assertEqual([call.args[1] for call in claim.call_args_list], ["first", "second", "second"])
-
     def test_trae_import_iso_and_refresh_only_account(self) -> None:
         seed = {"uid": "trae-1", "refresh_token": "test-refresh", "expires_at": "2035-01-01T00:00:00Z",
                 "refresh_expires_at": "2036-01-01T00:00:00+00:00"}
@@ -329,132 +294,6 @@ class ReviewFixTests(_support.IsolatedCase):
             self.assertEqual(updater._downloaded_info(asset["name"])["size"], 5)
 
 
-class HuaweiWebAuthTests(_support.IsolatedCase):
-    def test_two_hop_callback_redirects_then_exchanges_code(self) -> None:
-        import http.client
-        import urllib.parse
-
-        exchanged: list[str] = []
-        with mock.patch.object(huaweiyundao, "_web_poll_ticket", lambda sess: None), \
-                mock.patch.object(huaweiyundao, "_web_exchange_code", side_effect=lambda sess, code: exchanged.append(code)):
-            started = huaweiyundao.start_login()
-            login_id = started["login_id"]
-            try:
-                parsed = urllib.parse.urlparse(started["url"])
-                qs = urllib.parse.parse_qs(parsed.query)
-                self.assertEqual(parsed.scheme + "://" + parsed.netloc + parsed.path,
-                                 "https://codearts.huaweicloud.com/portal/authorize")
-                self.assertEqual(qs["theme"], ["2"])
-                self.assertEqual(qs["client_id"], ["codearts-agent"])
-                self.assertEqual(qs["code_challenge_method"], ["SHA-256"])
-                self.assertEqual(qs["plugin-name"], ["snap_AIIDE"])
-                self.assertEqual(qs["plugin-version"], ["5.2.0"])
-                self.assertEqual(len(qs["ticket_id"][0]), 32)
-                port = int(qs["port"][0])
-                target = "https://codearts.huaweicloud.com/portal/login?state=ok"
-                def request(method, path, body=None, headers=None):
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                    try:
-                        conn.request(method, path, body=body, headers=headers or {})
-                        resp = conn.getresponse()
-                        return resp.status, resp.getheader("Location"), resp.read()
-                    finally:
-                        conn.close()
-
-                status, location, _ = request("GET", "/oauth/callback?" + urllib.parse.urlencode(
-                    {"secret": "portal-secret", "redirect": target}))
-                self.assertEqual(status, 307)
-                self.assertEqual(location, target)
-                with huaweiyundao._WEB_LOGIN_LOCK:
-                    sess = huaweiyundao._WEB_LOGINS[login_id]
-                    self.assertEqual(sess["portal_secret"], "portal-secret")
-                    self.assertEqual(sess["status"], "pending")
-
-                status, _, _ = request("GET", "/oauth/callback?" + urllib.parse.urlencode(
-                    {"secret": "portal-secret", "redirect": "https://evil.example/steal"}))
-                self.assertEqual(status, 400)
-
-                body = urllib.parse.urlencode({"code": "auth-code-from-portal"})
-                status, _, page = request("POST", "/oauth/callback", body=body,
-                                          headers={"Content-Type": "application/x-www-form-urlencoded"})
-                self.assertEqual(status, 200)
-                self.assertIn("授权成功".encode("utf-8"), page)
-                for _ in range(50):
-                    if exchanged:
-                        break
-                    time.sleep(0.02)
-                self.assertEqual(exchanged, ["auth-code-from-portal"])
-            finally:
-                huaweiyundao.cancel_login(login_id)
-
-    def test_token_response_top_level_identity_and_legacy_credentials(self) -> None:
-        fields = huaweiyundao._web_token_fields({
-            "refresh_token": "rt",
-            "credential": {"access": "ak", "secret": "sk", "securitytoken": "tok", "expires_at": "2099-01-01T00:00:00Z"},
-        })
-        self.assertEqual((fields["access_key"], fields["secret_key"], fields["security_token"]),
-                         ("ak", "sk", "tok"))
-        self.assertGreater(fields["expires_at"], int(time.time()))
-
-        sess = {"dpop": {"privateKeyJwk": {}, "publicKeyJwk": {}},
-                "pkce": {"codeVerifier": "verifier"}, "reauth_account_id": "", "server": None}
-        body = {
-            "user_id": "user-1", "user_name": "Alice", "domain_id": "domain-1",
-            "refresh_token": _support.fake_jwt({"exp": int(time.time()) + 3600, "client_id": "codearts-agent"}),
-            "credentials": {"access_key_id": "ak", "secret_access_key": "sk", "security_token": "tok",
-                            "expiration": "2099-01-01T00:00:00Z"},
-        }
-        with mock.patch.object(huaweiyundao, "_persist_account") as persist, \
-                mock.patch.object(huaweiyundao, "read_accounts", return_value=[]), \
-                mock.patch.object(huaweiyundao, "_web_caller_identity") as caller, \
-                mock.patch.object(huaweiyundao, "_web_close_later"):
-            huaweiyundao._web_apply_token(sess, body)
-        self.assertEqual(sess["status"], "done")
-        self.assertEqual(sess["result"]["account_id"], "user-1")
-        self.assertEqual(sess["result"]["name"], "Alice")
-        saved = persist.call_args.args[0]
-        self.assertEqual(saved["id"], "user-1")
-        self.assertEqual(saved["name"], "Alice")
-        self.assertEqual(saved["domain_id"], "domain-1")
-        self.assertEqual(saved["source"], "web")
-        caller.assert_not_called()
-
-    def test_ticket_poll_uses_portal_secret_and_normalizes_token(self) -> None:
-        import io
-        import urllib.parse
-
-        body = {"user_id": "user-2", "user_name": "Bob", "domain_id": "domain-2",
-                "refresh_token": _support.fake_jwt({"exp": int(time.time()) + 3600}),
-                "credentials": {"access_key_id": "ak", "secret_access_key": "sk", "security_token": "tok",
-                                "expiration": "2099-01-01T00:00:00Z"}}
-        seen = {}
-
-        def fake_urlopen(req, timeout=None, context=None):
-            seen["url"] = req.full_url
-            seen["headers"] = {k.lower(): v for k, v in req.header_items()}
-            stream = io.BytesIO(json.dumps(body).encode("utf-8"))
-            return stream
-
-        sess = {"status": "pending", "created": time.time(), "ticket_id": "ticket-1",
-                "portal_secret": "portal-secret", "secret": "local-secret",
-                "dpop": {"privateKeyJwk": {}, "publicKeyJwk": {}},
-                "pkce": {"codeVerifier": "verifier"}, "reauth_account_id": "", "server": None}
-        with mock.patch.object(huaweiyundao.urllib.request, "urlopen", side_effect=fake_urlopen), \
-                mock.patch.object(huaweiyundao, "_persist_account") as persist, \
-                mock.patch.object(huaweiyundao, "read_accounts", return_value=[]), \
-                mock.patch.object(huaweiyundao, "_web_close_later"):
-            huaweiyundao._web_poll_ticket(sess)
-        parsed = urllib.parse.urlparse(seen["url"])
-        qs = urllib.parse.parse_qs(parsed.query)
-        self.assertEqual(parsed.path, "/snap-manager/v1/login/ticket")
-        self.assertEqual(qs["ticket_id"], ["ticket-1"])
-        self.assertEqual(qs["secret"], ["portal-secret"])
-        self.assertEqual(seen["headers"].get("plugin-name"), "snap_AIIDE")
-        self.assertEqual(seen["headers"].get("plugin-version"), "5.2.0")
-        self.assertEqual(sess["status"], "done")
-        self.assertEqual(sess["result"]["account_id"], "user-2")
-        self.assertEqual(persist.call_args.args[0]["name"], "Bob")
-
 class WindowsCompatibilityTests(_support.IsolatedCase):
     def test_open_url_windows_falls_back_to_rundll32(self) -> None:
         import os
@@ -479,11 +318,11 @@ class WindowsCompatibilityTests(_support.IsolatedCase):
                                   startfile=mock.Mock(side_effect=OSError("blocked")))
         with mock.patch.object(apps, "os", fake_os), \
                 mock.patch.object(apps.subprocess, "Popen", side_effect=fake_popen):
-            result = apps.open_url("https://codearts.huaweicloud.com/portal/authorize?x=1")
+            result = apps.open_url("https://example.com/portal/authorize?x=1")
         self.assertTrue(result["ok"])
         self.assertEqual(calls[0][0], str(exe))
         self.assertEqual(calls[0][1], "url.dll,FileProtocolHandler")
-        self.assertEqual(calls[0][2], "https://codearts.huaweicloud.com/portal/authorize?x=1")
+        self.assertEqual(calls[0][2], "https://example.com/portal/authorize?x=1")
 
     def test_open_url_windows_reports_failure_when_all_browsers_fail(self) -> None:
         import os
@@ -504,7 +343,7 @@ class WindowsCompatibilityTests(_support.IsolatedCase):
         with mock.patch.object(apps, "os", fake_os), \
                 mock.patch.object(apps.subprocess, "Popen", return_value=_Process()), \
                 mock.patch.object(apps.webbrowser, "open", return_value=False):
-            result = apps.open_url("https://codearts.huaweicloud.com/portal/authorize")
+            result = apps.open_url("https://example.com/portal/authorize")
         self.assertFalse(result["ok"])
         self.assertIn("打开网址失败", result["error"])
 

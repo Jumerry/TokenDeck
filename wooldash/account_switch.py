@@ -13,10 +13,9 @@ from __future__ import annotations
 from . import codebuddy_switch, mm_switch, trae_switch, wb_switch
 
 SUPPORTED = (tuple(wb_switch.SWITCH_PLATFORMS) + (mm_switch.PLATFORM,)
-             + tuple(codebuddy_switch.PLATFORMS) + (trae_switch.PLATFORM,))
+             + tuple(codebuddy_switch.PLATFORMS) + tuple(trae_switch.PLATFORMS))
 
 UNSUPPORTED_HINTS = {
-    "huaweiyundao": "华为云码道登录态绑定 CodeArts Agent 全局存储，暂不支持直接切换",
     "xiaohuanxiong": "商汤小浣熊为浏览器 Cookie 登录态，暂不支持直接切换",
 }
 
@@ -30,6 +29,7 @@ def switch_account(platform: str, account_id: str, *, app_override: str | None =
         return mm_switch.switch_account(account_id, app_override=app_override, launch=launch)
     if plat in codebuddy_switch.PLATFORMS:
         return codebuddy_switch.switch_account(plat, account_id, app_override=app_override, launch=launch)
-    if plat == trae_switch.PLATFORM:
-        return trae_switch.switch_account(account_id, app_override=app_override, launch=launch)
+    if plat in trae_switch.PLATFORMS:
+        return trae_switch.switch_account(account_id, app_override=app_override,
+                                          launch=launch, platform=plat)
     return {"ok": False, "error": UNSUPPORTED_HINTS.get(plat, "该平台暂不支持直接切换账号")}

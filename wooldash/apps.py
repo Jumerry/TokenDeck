@@ -18,7 +18,8 @@ PLATFORM_APPS = {
     # 不同区域客户端是独立应用，不能用国际版作为国内版的兜底，否则切号会误关另一端。
     "trae_cn": (["Trae CN.app"], "https://www.trae.cn/"),
     "trae": (["Trae.app"], "https://www.trae.ai/"),
-    "trae_solo_cn": (["Trae Solo CN.app"], "https://www.trae.cn/"),
+    "trae_solo": (["TRAE SOLO.app"], "https://www.trae.ai/"),
+    "trae_solo_cn": (["TRAE SOLO CN.app", "Trae Solo CN.app"], "https://www.trae.cn/"),
     "codebuddy_cn": (["WorkBuddy Code CN.app"], "https://www.codebuddy.cn/"),
     "codebuddy": (["CodeBuddy.app", "WorkBuddy Code.app"], "https://www.codebuddy.ai/"),
     "workbuddy": (["WorkBuddy.app"], "https://www.workbuddy.cn/"),
@@ -26,7 +27,6 @@ PLATFORM_APPS = {
     "qoder": (["Qoder IDE.app", "Qoder.app"], "https://qoder.com/"),
     "qoder_cn": (["Qoder CN.app", "Qoder IDE.app", "Qoder.app"], "https://qoder.cn/"),
     "minimaxcode": (["MiniMax Code.app", "MiniMax.app"], "https://agent.minimax.cn/"),
-    "huaweiyundao": (["CodeArts.app", "Huawei CodeArts.app", "CodeArts Agent.app"], "https://codearts.huaweicloud.com/"),
     "xiaohuanxiong": (["商汤小浣熊.app", "办公小浣熊.app", "小浣熊.app", "Raccoon.app", "RaccoonWork.app"], "https://xiaohuanxiong.com/work"),
     "unisound": (["Unisound.app", "云知声.app"], "https://www.unisound.com/"),
     "phanthywork": (["PhanthyWork.app", "Phanthy.app"], "https://code.phanthy.com/"),

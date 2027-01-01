@@ -22,7 +22,7 @@ import shutil
 import threading
 import time
 
-from . import mm, mm_oauth, report, wb_switch
+from . import mm, mm_oauth, report, store, wb_switch
 from .backup_retention import backup_base_dir
 
 PLATFORM = "minimaxcode"
@@ -152,6 +152,130 @@ def _prune_backups(keep: int = 5) -> None:
             pass
 
 
+def _account_expires_ms(value) -> int:
+    try:
+        num = int(float(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if num <= 0:
+        return 0
+    return num if num >= 10 ** 11 else num * 1000
+
+
+def _record_tokens(record) -> tuple[str, str, str]:
+    if not isinstance(record, dict):
+        return "", "", ""
+    return (_text(record.get("accessToken")), _text(record.get("refreshToken")),
+            _text(record.get("tokenType")) or "Bearer")
+
+
+def _read_target_record(auth_file: str, key: str) -> dict | None:
+    raw = _read_file(auth_file)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    records = parsed.get("records") if isinstance(parsed, dict) else None
+    rec = records.get(key) if isinstance(records, dict) else None
+    return rec if isinstance(rec, dict) else None
+
+
+def _jwt_uid(token: str) -> str:
+    """尽力从 JWT 负载里读取账号 UID（非 JWT 或缺少声明时返回空串）。"""
+    try:
+        parts = str(token or "").split(".")
+        if len(parts) < 2:
+            return ""
+        payload = json.loads(
+            base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)).decode("utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("uid", "user_id", "userID", "realUserID", "real_user_id", "sub"):
+        value = _text(payload.get(key))
+        if value:
+            return value
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    for key in ("uid", "id", "user_id", "userID", "realUserID", "real_user_id"):
+        value = _text(data.get(key))
+        if value:
+            return value
+    return ""
+
+
+def _record_belongs_to_account(account: dict, record: dict, region: str) -> bool:
+    """判断客户端记录是否属于目标账号：优先令牌归属，其次 JWT / 官方接口确认 UID。"""
+    access, refresh, _token_type = _record_tokens(record)
+    cur_access = _text(account.get("access_token"))
+    cur_refresh = _text(account.get("refresh_token"))
+    if (access and access == cur_access) or (refresh and refresh == cur_refresh):
+        return True
+    uid = _text(account.get("uid"))
+    if not uid or not access:
+        return False
+    token_uid = _jwt_uid(access)
+    if token_uid and token_uid == uid:
+        return True
+    try:
+        ident = mm_oauth._identity(access, region, timeout=3)
+    except Exception:
+        return False
+    remote_uid = _text((ident or {}).get("uid"))
+    return bool(remote_uid and remote_uid == uid)
+
+
+def _adopt_fresher_record(account: dict, record: dict | None, region: str) -> bool:
+    """客户端 auth.json 中同一账号的登录态更新时，先采纳并写回账号库。
+
+    MiniMax 每次刷新都会轮换 refresh token；用账号库里的旧凭据覆盖客户端
+    更新过的登录态会让客户端下次刷新时报 invalid_grant。
+    """
+    if not isinstance(record, dict):
+        return False
+    access, refresh, token_type = _record_tokens(record)
+    if not access or not refresh:
+        return False
+    try:
+        rec_exp = int(record.get("expiresAtMs") or 0)
+    except (TypeError, ValueError):
+        rec_exp = 0
+    if rec_exp <= _account_expires_ms(account.get("expires_at")):
+        return False
+    if not _record_belongs_to_account(account, record, region):
+        return False
+    try:
+        orig_exp = int(float(account.get("expires_at") or 0))
+    except (TypeError, ValueError, OverflowError):
+        orig_exp = 0
+    new_exp = rec_exp if orig_exp >= 10 ** 11 else rec_exp // 1000
+    account["access_token"] = access
+    account["refresh_token"] = refresh
+    account["token_type"] = token_type
+    account["expires_at"] = new_exp
+    try:
+        conn = store.connect()
+        try:
+            store.update_imported_token(
+                conn, PLATFORM,
+                {"access_token": access, "refresh_token": refresh,
+                 "token_type": token_type,
+                 "expires_at": new_exp,
+                 "refresh_expires_at": int(account.get("refresh_expires_at") or 0),
+                 "refreshed_at": int(time.time())},
+                dedupe_key=_text(account.get("dedupe_key")) or None,
+                account_id=_text(account.get("account_id") or account.get("id")) or None,
+            )
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    mm.clear_cache()
+    return True
+
+
 def _build_record(account: dict) -> dict:
     refresh = _text(account.get("refresh_token"))
     if not refresh:
@@ -187,7 +311,7 @@ def _same_record(rec: dict, expect: dict) -> bool:
             and rec.get("refreshToken") == expect.get("refreshToken"))
 
 
-def _is_current(auth_file: str, state_file: str, account: dict) -> bool:
+def _is_current(auth_file: str, state_file: str, account: dict, record_key: str) -> bool:
     """目标账号已是客户端唯一登录记录且 auth-state 的 generation 一致时不重复写入。"""
     try:
         auth = json.loads(_read_file(auth_file).decode("utf-8"))
@@ -197,12 +321,16 @@ def _is_current(auth_file: str, state_file: str, account: dict) -> bool:
     if not isinstance(auth, dict) or not isinstance(state, dict):
         return False
     records = auth.get("records")
-    if not isinstance(records, dict) or len(records) != 1:
+    if not isinstance(records, dict) or set(records.keys()) != {record_key}:
         return False
-    rec = next(iter(records.values()))
+    rec = records.get(record_key)
     if not isinstance(rec, dict):
         return False
     if rec.get("clientId") != _CLIENT_ID:
+        return False
+    if rec.get("scopes") != list(_SCOPES) or rec.get("audience") != _AUDIENCE:
+        return False
+    if rec.get("tokenType") != (_text(account.get("token_type")) or "Bearer"):
         return False
     if rec.get("accessToken") != _text(account.get("access_token")):
         return False
@@ -236,15 +364,23 @@ def _switch_locked(account_id: str, *, app_override: str | None,
     if not account:
         return {"ok": False, "error": "未找到该账号的登录凭据，请刷新账号列表后重试"}
 
+    region = _text(account.get("region")) or "cn"
+    auth_file = _resolve_auth_file(region)
+    state_file = os.path.join(os.path.dirname(auth_file), "auth-state.json")
+    auth_home = _auth_home_from_file(auth_file)
+    build_env, path_region = _scope_from_file(auth_file)
+    key = _record_key(auth_home, build_env, path_region)
+    try:
+        current_record = _read_target_record(auth_file, key)
+    except SwitchError as exc:
+        return {"ok": False, "error": str(exc)}
+    _adopt_fresher_record(account, current_record, region)
     try:
         _ensure_token(account)
     except SwitchError as exc:
         return {"ok": False, "error": str(exc)}
 
-    region = _text(account.get("region")) or "cn"
-    auth_file = _resolve_auth_file(region)
-    state_file = os.path.join(os.path.dirname(auth_file), "auth-state.json")
-    if _is_current(auth_file, state_file, account):
+    if _is_current(auth_file, state_file, account, key):
         return {
             "ok": True,
             "platform": PLATFORM,
@@ -257,9 +393,6 @@ def _switch_locked(account_id: str, *, app_override: str | None,
             "warning": "",
             "message": f"「{_text(account.get('name')) or acc_id}」已是当前 MiniMax Code 账号",
         }
-    auth_home = _auth_home_from_file(auth_file)
-    build_env, path_region = _scope_from_file(auth_file)
-    key = _record_key(auth_home, build_env, path_region)
 
     try:
         record = _build_record(account)
@@ -296,6 +429,12 @@ def _switch_locked(account_id: str, *, app_override: str | None,
 
     records = parsed.get("records") if isinstance(parsed.get("records"), dict) else {}
     old = records.get(key) if isinstance(records.get(key), dict) else {}
+    # 客户端退出时可能刷新并轮换登录态；若仍是同一账号且更新，先采纳再落盘。
+    if _adopt_fresher_record(account, old, region):
+        try:
+            record = _build_record(account)
+        except SwitchError as exc:
+            return _abort(str(exc))
     try:
         old_generation = int(old.get("generation") or 1)
     except (TypeError, ValueError):

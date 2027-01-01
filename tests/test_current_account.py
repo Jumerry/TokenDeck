@@ -9,28 +9,24 @@ try:
 except ImportError:
     import _support
 
-from wooldash import huaweiyundao, mm, report, store, trae, wb_session_sync, xiaohuanxiong
+from wooldash import mm, report, store, trae, wb_session_sync, xiaohuanxiong
 
 
 class CurrentAccountTests(_support.IsolatedCase):
     def test_single_current_per_platform_and_cache(self) -> None:
-        calls = {"wb": 0, "trae": 0, "mm": 0, "hw": 0, "xhx": 0}
+        calls = {"wb": 0, "trae": 0, "mm": 0, "xhx": 0}
 
         def fake_wb(plat):
             calls["wb"] += 1
             return {"workbuddy": "u-workbuddy"}.get(plat, "")
 
-        def fake_trae():
+        def fake_trae(platform="trae_cn"):
             calls["trae"] += 1
-            return {"u-trae"}
+            return {"u-trae"} if platform == "trae_cn" else set()
 
         def fake_mm():
             calls["mm"] += 1
             return {"uid": "u-mm", "id": "minimax_code_abc"}
-
-        def fake_hw():
-            calls["hw"] += 1
-            return {"uid": "u-hw", "id": "u-hw"}
 
         def fake_xhx():
             calls["xhx"] += 1
@@ -40,14 +36,12 @@ class CurrentAccountTests(_support.IsolatedCase):
         with mock.patch.object(wb_session_sync, "current_account_uid", side_effect=fake_wb), \
                 mock.patch.object(trae, "current_local_uids", side_effect=fake_trae), \
                 mock.patch.object(mm, "current_local_account", side_effect=fake_mm), \
-                mock.patch.object(huaweiyundao, "read_local_account", side_effect=fake_hw), \
                 mock.patch.object(xiaohuanxiong, "current_local_account", side_effect=fake_xhx):
             out = report.current_account_uids()
             self.assertEqual(out["workbuddy"], {"u-workbuddy"})
             self.assertNotIn("workbuddy_ai", out)
             self.assertEqual(out["trae_cn"], {"u-trae"})
             self.assertEqual(out["minimaxcode"], {"u-mm", "minimax_code_abc"})
-            self.assertEqual(out["huaweiyundao"], {"u-hw"})
             self.assertEqual(out["xiaohuanxiong"], {"u-xhx"})
             self.assertEqual(len(out["minimaxcode"]), 2, "同一账号的 uid + id 别名不应视为多个账号")
 
@@ -91,7 +85,6 @@ class CurrentAccountTests(_support.IsolatedCase):
                     mock.patch.object(trae, "current_local_uids", return_value={"u-trae-b"}), \
                     mock.patch.object(mm, "current_local_account", return_value={
                         "uid": "u-mm-1", "id": "minimax_code_1"}), \
-                    mock.patch.object(huaweiyundao, "read_local_account", return_value=None), \
                     mock.patch.object(xiaohuanxiong, "current_local_account", return_value=None):
                 ov = report.build_overview(conn)
             by_plat = {g["platform"]: g["accounts"] for g in ov["accounts"]}

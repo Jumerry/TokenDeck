@@ -1,4 +1,4 @@
-"""端到端 API 与跨平台 JSON 导入/导出集成测试（5 个平台家族 / 8 个平台端）。"""
+"""端到端 API 与跨平台 JSON 导入/导出集成测试（4 个平台家族 / 7 个平台端）。"""
 from __future__ import annotations
 
 import http.client
@@ -16,8 +16,9 @@ except ImportError:
 from wooldash import accounts, scheduler, server, store, transfer, xiaohuanxiong
 
 PLATFORMS = (
-    "trae_cn", "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
-    "minimaxcode", "huaweiyundao", "xiaohuanxiong",
+    "trae_cn", "trae_solo_cn", "trae", "trae_solo",
+    "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
+    "minimaxcode", "xiaohuanxiong",
 )
 
 
@@ -31,13 +32,25 @@ class ImportExportTests(_support.IsolatedCase):
         )
         return {"refreshed": False, "accounts": len(rows)}
 
-    def test_json_import_export_for_all_eight_platforms(self) -> None:
+    def test_json_import_export_for_all_platforms(self) -> None:
         future = int(time.time()) + 30 * 86400
         xhx_tok = _support.fake_jwt({"sub": "xhx-json-1", "name": "XHX JSON", "exp": future})
         payloads = {
             "trae_cn": {"accounts": [{
                 "uid": "trae-json-1", "name": "Trae JSON", "email": "trae@example.com",
                 "access_token": "at-trae-json", "refresh_token": "rt-trae-json",
+            }]},
+            "trae_solo_cn": {"accounts": [{
+                "uid": "trae-solo-cn-json-1", "name": "Trae Solo CN JSON",
+                "access_token": "at-trae-solo-cn", "refresh_token": "rt-trae-solo-cn",
+            }]},
+            "trae": {"accounts": [{
+                "uid": "trae-intl-json-1", "name": "Trae Intl JSON",
+                "access_token": "at-trae-intl", "refresh_token": "rt-trae-intl",
+            }]},
+            "trae_solo": {"accounts": [{
+                "uid": "trae-solo-json-1", "name": "Trae Solo JSON",
+                "access_token": "at-trae-solo", "refresh_token": "rt-trae-solo",
             }]},
         }
         for plat in ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"):
@@ -50,12 +63,6 @@ class ImportExportTests(_support.IsolatedCase):
             "id": "mm-json-1", "uid": "mm-json-1", "name": "MM JSON",
             "access_token": "at-mm", "refresh_token": "rt-mm",
             "expires_at": future, "region": "cn",
-        }]}
-        payloads["huaweiyundao"] = {"accounts": [{
-            "id": "hw-json-1", "uid": "hw-json-1", "name": "HW JSON",
-            "access_key": "ak-json", "secret_key": "sk-json", "security_token": "st-json",
-            "refresh_token": "rt-json", "login_context": {},
-            "expires_at": future, "refresh_expires_at": future,
         }]}
         payloads["xiaohuanxiong"] = {"accounts": [{
             "id": "xhx-json-1", "uid": "xhx-json-1", "name": "XHX JSON",
@@ -195,7 +202,7 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
             code, raw = self._req("GET", "/api/overview")
             self.assertEqual(code, 200)
             ov = json.loads(raw)
-            self.assertEqual(len(ov["accounts"]), 8)
+            self.assertEqual(len(ov["accounts"]), len(PLATFORMS))
             self.assertEqual({x["platform"] for x in ov["accounts"]}, set(PLATFORMS))
             for grp in ov["accounts"]:
                 self.assertEqual(len(grp["accounts"]), 1)

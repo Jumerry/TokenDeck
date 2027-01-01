@@ -13,10 +13,9 @@ from datetime import date, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 
-from . import (account_switch, accounts, apps, checkin_migration, cockpit, convert, huaweiyundao,
-               instances, logs as logs_mod, mm, mm_oauth, model_probe, oauth_login,
-               platform_refresh, report, scheduler, sessions, store, token_keeper, trae, transfer,
-               updater, wb, xiaohuanxiong)
+from . import (account_switch, accounts, apps, checkin_migration, cockpit, convert, instances,
+               logs as logs_mod, mm, mm_oauth, model_probe, oauth_login, platform_refresh, report,
+               scheduler, sessions, store, token_keeper, trae, transfer, updater, wb, xiaohuanxiong)
 from .local_http import LoopbackHTTPServer
 
 def _resolve_web_dir() -> str:
@@ -292,6 +291,8 @@ class Handler(BaseHTTPRequestHandler):
                 hidden = store.hidden_ro_accounts(conn)
                 cockpit_view = []
                 for plat, rows in store.load_accounts(conn).items():
+                    if plat in report.EXCLUDED_PLATFORMS:
+                        continue
                     if hidden:
                         rows = [r for r in rows if f"{plat}::{r['account_id']}" not in hidden]
                     rows = sorted(rows, key=lambda r: -int(
@@ -437,6 +438,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(trae.poll_login((qs.get("id") or [""])[0]))
             return
 
+        if path == "/api/accounts/trae/login/callback":
+            self._json(trae.submit_callback_url(
+                (qs.get("id") or [""])[0], (qs.get("url") or [""])[0],
+                (qs.get("platform") or [""])[0]))
+            return
+
         if path == "/api/accounts/oauth/poll":
             self._json(oauth_login.poll_login((qs.get("id") or [""])[0]))
             return
@@ -468,10 +475,6 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/accounts/xiaohuanxiong/login/poll":
             self._json(xiaohuanxiong.poll_login((qs.get("id") or [""])[0]))
-            return
-
-        if path == "/api/accounts/huaweiyundao/login/poll":
-            self._json(huaweiyundao.poll_login((qs.get("id") or [""])[0]))
             return
 
         if path == "/api/accounts/oauth/reauth-target":
@@ -519,7 +522,7 @@ class Handler(BaseHTTPRequestHandler):
                         schedules[f"{plat}::{aid}"] = {"minute": minute, "date": today}
                 self._json({"stats": report.checkin_stats(conn),
                             "config": cfg,
-                            "accounts": [a for a in accounts.list_accounts(conn) if a.get("platform") == trae.PLATFORM],
+                            "accounts": [a for a in accounts.list_accounts(conn) if a.get("platform") in trae.PLATFORMS],
                             "schedules": schedules,
                             "logs": accounts.recent_logs(conn, 40)})
             finally:
@@ -610,7 +613,7 @@ class Handler(BaseHTTPRequestHandler):
             extra_ids: list[str] = []
             conn2 = store.connect()
             try:
-                if plat == trae.PLATFORM:
+                if plat in trae.PLATFORMS:
                     m = accounts.get_account(conn2, acc_id)
                     if m:
                         if m.get("name"):
@@ -813,17 +816,6 @@ class Handler(BaseHTTPRequestHandler):
             self._json(xiaohuanxiong.cancel_login(str(payload.get("login_id") or "")))
             return
 
-        if path == "/api/accounts/huaweiyundao/login/start":
-            try:
-                self._json(huaweiyundao.start_login(str(payload.get("reauth_account_id") or "") or None))
-            except Exception as exc:
-                self._json({"ok": False, "error": f"发起华为云码道授权失败：{exc}"}, 400)
-            return
-
-        if path == "/api/accounts/huaweiyundao/login/cancel":
-            self._json(huaweiyundao.cancel_login(str(payload.get("login_id") or "")))
-            return
-
         if path == "/api/sync":
             if not _sync_lock.acquire(blocking=False):
                 self._json({"error": "正在同步中"}, 429)
@@ -847,9 +839,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/accounts/trae/login/start":
             try:
-                self._json(trae.start_login())
+                self._json(trae.start_login(str(payload.get("platform") or trae.PLATFORM)))
             except Exception as exc:
                 self._json({"error": f"发起登录失败：{exc}"}, 500)
+            return
+
+        if path == "/api/accounts/trae/login/callback":
+            res = trae.submit_callback_url(str(payload.get("login_id") or payload.get("id") or ""),
+                                           str(payload.get("callback_url") or payload.get("url") or ""),
+                                           str(payload.get("platform") or ""))
+            self._json(res, 200 if res.get("ok") else 400)
             return
 
         # ---- 平台账号：单账号刷新 / 签到 / 隐藏 ----
@@ -859,10 +858,10 @@ class Handler(BaseHTTPRequestHandler):
             if not plat or not acc_id:
                 self._json({"ok": False, "error": "缺少参数"}, 400)
                 return
-            if plat not in ({trae.PLATFORM, mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM, *wb.SUPPORTED}):
+            if plat not in ({*trae.PLATFORMS, mm.PLATFORM, xiaohuanxiong.PLATFORM, *wb.SUPPORTED}):
                 self._json({"ok": False, "error": "该平台暂不支持刷新额度"}, 400)
                 return
-            if plat == trae.PLATFORM:
+            if plat in trae.PLATFORMS:
                 conn = store.connect()
                 try:
                     acc = accounts.get_account(conn, acc_id)
@@ -886,14 +885,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "remaining": detail.get("total"), "total": detail.get("total_amount"),
                             "next_expiry": trae.earliest_expiry(detail)})
                 return
-            if plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM):
-                mod = mm if plat == mm.PLATFORM else (huaweiyundao if plat == huaweiyundao.PLATFORM else xiaohuanxiong)
+            if plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM):
+                mod = mm if plat == mm.PLATFORM else xiaohuanxiong
                 dacc = mod.find_account(acc_id, force=True)
                 if not dacc:
                     if plat == mm.PLATFORM:
                         msg_missing = "未找到该账号的登录凭据，请点击重新授权"
-                    elif plat == huaweiyundao.PLATFORM:
-                        msg_missing = "未找到该账号的登录凭据，请打开 CodeArts Agent 重新登录"
                     else:
                         msg_missing = "未找到该账号的登录凭据，请打开商汤小浣熊客户端重新登录"
                     self._json({"ok": False, "error": msg_missing}, 400)
@@ -905,8 +902,6 @@ class Handler(BaseHTTPRequestHandler):
                     if raw.get("auth") or sq.get("status") == "invalid" or cockpit.is_auth_error(msg):
                         if plat == mm.PLATFORM:
                             msg = "登录已过期，请点击重新授权"
-                        elif plat == huaweiyundao.PLATFORM:
-                            msg = "华为云码道登录已过期，请打开 CodeArts Agent 重新登录"
                         else:
                             msg = "小浣熊登录已过期，请打开商汤小浣熊客户端重新登录"
                     conn = store.connect()
@@ -982,7 +977,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ro/checkin":
             plat = str(payload.get("platform") or "")
             acc_id = str(payload.get("account_id") or "")
-            if plat in wb.SUPPORTED or plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM):
+            if plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM):
                 conn = store.connect()
                 try:
                     res = scheduler.run_ro_checkin(conn, plat, acc_id, action="manual")
@@ -994,7 +989,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": False, "error": res.get("message") or res.get("error") or "签到失败",
                                 "auth": bool(res.get("auth") or res.get("status") == "invalid")}, 400)
                 return
-            if plat != trae.PLATFORM:
+            if plat not in trae.PLATFORMS:
                 self._json({"ok": False, "error": "该平台暂不支持直接签到"}, 400)
                 return
             conn = store.connect()
@@ -1002,11 +997,11 @@ class Handler(BaseHTTPRequestHandler):
                 managed = accounts.get_account(conn, acc_id)
             finally:
                 conn.close()
-            if managed and managed.get("platform") == trae.PLATFORM:
+            if managed and managed.get("platform") in trae.PLATFORMS:
                 conn = store.connect()
                 try:
                     res = scheduler.run_checkin(conn, acc_id, action="manual")
-                    report.sync_platform(conn, trae.PLATFORM)
+                    report.sync_platform(conn, managed.get("platform") or plat)
                 finally:
                     conn.close()
                 if res.get("ok"):
@@ -1181,7 +1176,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/platform-sync":
             plat = str(payload.get("platform") or "").strip()
-            if not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)):
+            if not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM)):
                 self._json({"ok": False, "error": "该平台暂不支持自动检测账号"}, 400)
                 return
             conn = store.connect()
@@ -1307,14 +1302,18 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/checkin/run-all":
             plat = payload.get("platform") or None
-            if plat is not None and plat not in ({trae.PLATFORM, *wb.SUPPORTED, mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM}):
+            if plat is not None and plat not in ({*trae.PLATFORMS, *wb.SUPPORTED, mm.PLATFORM, xiaohuanxiong.PLATFORM}):
                 self._json({"ok": False, "error": "不支持的签到平台"}, 400)
                 return
             conn = store.connect()
             try:
                 res = scheduler.run_all(conn, only_due=False, platform=plat)
-                if not plat or plat == trae.PLATFORM:
-                    report.sync_platform(conn, trae.PLATFORM)
+                sync_plats = [plat] if plat in trae.PLATFORMS else ([] if plat else list(trae.PLATFORMS))
+                for _sp in sync_plats:
+                    try:
+                        report.sync_platform(conn, _sp)
+                    except Exception:
+                        pass
             finally:
                 conn.close()
             done = sum(1 for x in res if x.get("ok") and not x.get("skipped") and x.get("status") != "inactive")
@@ -1331,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
             today = date.today().isoformat()
             try:
                 for acc in accounts.list_accounts(conn):
-                    if acc.get("platform") != trae.PLATFORM or not acc.get("has_token"):
+                    if acc.get("platform") not in trae.CHECKIN_PLATFORMS or not acc.get("has_token"):
                         continue
                     full = accounts.get_account(conn, acc["id"])
                     try:
@@ -1354,7 +1353,11 @@ class Handler(BaseHTTPRequestHandler):
                         results[acc["id"]] = {"ok": False, "auth": True, "error": str(exc)}
                     except Exception as exc:
                         results[acc["id"]] = {"ok": False, "error": str(exc)}
-                report.sync_platform(conn, trae.PLATFORM)
+                for _sp in trae.CHECKIN_PLATFORMS:
+                    try:
+                        report.sync_platform(conn, _sp)
+                    except Exception:
+                        pass
             finally:
                 conn.close()
             self._json({"ok": True, "results": results})
@@ -1362,16 +1365,18 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/accounts/credits/refresh":
             only_pf = payload.get("platform") or None
-            if only_pf and only_pf != trae.PLATFORM:
+            if only_pf and only_pf not in trae.PLATFORMS:
                 self._json({"ok": False, "error": "该平台暂无积分查询"}, 400)
                 return
             conn = store.connect()
             results = {}
+            touched: set[str] = set()
             try:
                 for acc in accounts.list_accounts(conn):
-                    if acc.get("platform") != trae.PLATFORM or not acc.get("has_token"):
+                    plat_acc = acc.get("platform")
+                    if plat_acc not in trae.PLATFORMS or not acc.get("has_token"):
                         continue
-                    if only_pf and acc.get("platform") != only_pf:
+                    if only_pf and plat_acc != only_pf:
                         continue
                     full = accounts.get_account(conn, acc["id"])
                     try:
@@ -1379,12 +1384,17 @@ class Handler(BaseHTTPRequestHandler):
                         if detail.get("checked_in"):
                             accounts.mark_checked_in(conn, acc["id"])
                         results[acc["id"]] = {"ok": True, "total": detail.get("total")}
+                        touched.add(plat_acc)
                     except trae.TraeAuthError as exc:
                         accounts.update_account(conn, acc["id"], status="invalid", last_error=str(exc)[:300])
                         results[acc["id"]] = {"ok": False, "auth": True, "error": str(exc)}
                     except Exception as exc:
                         results[acc["id"]] = {"ok": False, "error": str(exc)}
-                report.sync_platform(conn, trae.PLATFORM)
+                for _sp in (touched or trae.PLATFORMS):
+                    try:
+                        report.sync_platform(conn, _sp)
+                    except Exception:
+                        pass
             finally:
                 conn.close()
             self._json({"ok": True, "results": results})
@@ -1534,7 +1544,16 @@ class Handler(BaseHTTPRequestHandler):
             plat = str(payload.get("platform") or "").strip()
             aid = str(payload.get("account_id") or "").strip()
             try:
-                if aid:
+                if plat in trae.PLATFORMS:
+                    conn = store.connect()
+                    try:
+                        if aid:
+                            res = trae.refresh_account_token(conn, aid)
+                        else:
+                            res = trae.refresh_all_tokens(conn, plat)
+                    finally:
+                        conn.close()
+                elif aid:
                     res = wb.refresh_account_token(plat, aid)
                 else:
                     res = wb.refresh_all_tokens(plat)
@@ -1800,8 +1819,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 old = accounts.get_account(conn, parts[2])
                 ok = accounts.delete_account(conn, parts[2])
-                if ok and old and old.get("platform") == trae.PLATFORM:
-                    report.sync_platform(conn, trae.PLATFORM)
+                if ok and old and old.get("platform") in trae.PLATFORMS:
+                    report.sync_platform(conn, old.get("platform"))
             finally:
                 conn.close()
             if not ok:
@@ -1889,7 +1908,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if action == "credits":
-                if acc.get("platform") != trae.PLATFORM:
+                if acc.get("platform") not in trae.PLATFORMS:
                     self._json({"error": "该平台暂无积分查询"}, 400)
                     return
                 try:

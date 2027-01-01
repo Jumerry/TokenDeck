@@ -14,7 +14,7 @@ except ImportError:
     import _support
 
 from wooldash import (
-    account_switch, codearts_crypto, codebuddy_switch, store, wb, wb_session_sync, wb_switch,
+    account_switch, local_crypto, codebuddy_switch, store, wb, wb_session_sync, wb_switch,
 )
 
 
@@ -87,7 +87,7 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         conn = sqlite3.connect(path)
         conn.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)")
-        blob = codearts_crypto.electron_safe_storage_encrypt(
+        blob = local_crypto.electron_safe_storage_encrypt(
             json.dumps(session, ensure_ascii=False).encode("utf-8"), self.password)
         conn.execute(
             "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
@@ -206,7 +206,7 @@ class CodeBuddySwitchTests(_support.IsolatedCase):
 
         secret = self._read_secret_value(self._db_path(platform), platform)
         blob = bytes(secret["data"])
-        plain = codearts_crypto.electron_safe_storage_decrypt(blob, [self.password])
+        plain = local_crypto.electron_safe_storage_decrypt(blob, [self.password])
         session = json.loads(plain.decode("utf-8"))
         self.assertEqual(sorted(session.keys()), ["account", "accounts", "auth"])
         self.assertNotIn("converted", session)

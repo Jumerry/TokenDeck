@@ -12,7 +12,7 @@ try:
 except ImportError:
     import _support
 
-from wooldash import account_switch, accounts, codearts_crypto, store, trae, trae_switch, wb_switch
+from wooldash import account_switch, accounts, local_crypto, store, trae, trae_switch, wb_switch
 
 
 class TraeSwitchTests(_support.IsolatedCase):
@@ -54,7 +54,7 @@ class TraeSwitchTests(_support.IsolatedCase):
             },
             "uidFusionInfo": {"businessUid": uid, "oldUid": uid, "newUid": uid, "businessStatus": 3},
         }
-        priv, pub = codearts_crypto.generate_p256_keypair_pem()
+        priv, pub = local_crypto.generate_p256_keypair_pem()
         storage = {
             "iCubeAuthInfo://icube.cloudide": trae._icube_encrypt_text(
                 json.dumps(auth, ensure_ascii=False).encode("utf-8")),
@@ -77,7 +77,7 @@ class TraeSwitchTests(_support.IsolatedCase):
                 "email": "", "access_token": access or self._token(uid),
                 "refresh_token": refresh or f"refresh-{uid}",
                 "device_id": device_id, "machine_id": "machine-1",
-                "device_key": codearts_crypto.generate_p256_keypair_pem()[0],
+                "device_key": local_crypto.generate_p256_keypair_pem()[0],
                 "extra": {"source": "json", "api_host": "https://api.trae.cn"},
             })
         finally:
@@ -93,6 +93,10 @@ class TraeSwitchTests(_support.IsolatedCase):
     def _read_bytes(path: str) -> bytes:
         with open(path, "rb") as fh:
             return fh.read()
+
+    def _decode_storage_auth(self) -> dict:
+        storage = self._read_json(self.storage_path)
+        return json.loads(trae._icube_decrypt_text(storage["iCubeAuthInfo://icube.cloudide"]))
 
     def test_switch_writes_auth_usertag_and_device_key(self) -> None:
         old_uid = "old-trae-uid"
@@ -146,6 +150,43 @@ class TraeSwitchTests(_support.IsolatedCase):
         res = trae_switch.switch_account(acc_id, launch=False)
         self.assertFalse(res.get("ok"))
         self.assertIn("TRAE 国内版客户端数据", res.get("error") or "")
+
+    def test_switch_adopts_newer_same_account_client_token(self) -> None:
+        uid = "same-trae-adopt"
+        fresh = self._token(uid, "client-fresh")
+        self._write_storage(uid, fresh, "client-fresh-refresh")
+        expired = _support.fake_jwt({"data": {"id": uid}, "exp": self.now - 10})
+        acc_id = self._save_account(uid, access=expired, refresh="old-refresh")
+        with mock.patch.object(trae, "_refresh_token",
+                               side_effect=AssertionError("不应刷新")):
+            res = trae_switch.switch_account(acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(res.get("already_current"))
+        conn = store.connect()
+        try:
+            saved = accounts.get_account(conn, acc_id)
+        finally:
+            conn.close()
+        self.assertEqual(saved["access_token"], fresh)
+        self.assertEqual(saved["refresh_token"], "client-fresh-refresh")
+        storage = self._read_json(self.storage_path)
+        auth = json.loads(trae._icube_decrypt_text(storage["iCubeAuthInfo://icube.cloudide"]))
+        self.assertEqual(auth["token"], fresh)
+
+    def test_switch_rewrites_when_store_token_is_newer(self) -> None:
+        uid = "same-trae-store-newer"
+        client_token = _support.fake_jwt({"data": {"id": uid}, "exp": self.future})
+        self._write_storage(uid, client_token, "client-refresh")
+        store_token = _support.fake_jwt({"data": {"id": uid}, "exp": self.future + 500})
+        acc_id = self._save_account(uid, access=store_token, refresh="store-refresh")
+        before = self._decode_storage_auth()
+        res = trae_switch.switch_account(acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        self.assertFalse(res.get("already_current"))
+        after = self._decode_storage_auth()
+        self.assertNotEqual(after["token"], before["token"])
+        self.assertEqual(after["token"], store_token)
+        self.assertEqual(after["refreshToken"], "store-refresh")
 
     def test_expired_token_is_refreshed_before_write(self) -> None:
         old_uid = "old-trae"
@@ -223,11 +264,33 @@ class TraeSwitchTests(_support.IsolatedCase):
         if os.name != "nt":
             self.assertEqual(os.stat(res["backup"]).st_mode & 0o777, 0o700)
 
+    def test_stop_client_flush_is_not_overwritten(self) -> None:
+        old_uid = "old-trae-flush"
+        self._write_storage(old_uid, self._token(old_uid))
+        acc_id = self._save_account("new-trae-flush")
+
+        def fake_stop(*args, **kwargs):
+            data = self._read_json(self.storage_path)
+            data["flushedOnExit"] = {"keep": True}
+            _support.write_json(self.storage_path, data)
+            return True
+
+        with mock.patch.object(wb_switch, "_resolve_app_path",
+                               return_value="/Applications/Trae CN.app"), \
+                mock.patch.object(trae_switch, "_running_pids", return_value=[4242]), \
+                mock.patch.object(wb_switch, "_stop_client", side_effect=fake_stop):
+            res = trae_switch.switch_account(acc_id, launch=False)
+        self.assertTrue(res.get("ok"), res)
+        storage = self._read_json(self.storage_path)
+        self.assertEqual(storage.get("flushedOnExit"), {"keep": True})
+        backup = self._read_json(os.path.join(res["backup"], "storage.json"))
+        self.assertEqual(backup.get("flushedOnExit"), {"keep": True})
+
     def test_account_switch_dispatch_routes_trae(self) -> None:
         with mock.patch.object(trae_switch, "switch_account", return_value={"ok": True}) as fn:
             res = account_switch.switch_account("trae_cn", "acc-1", launch=False)
         self.assertTrue(res["ok"])
-        fn.assert_called_once_with("acc-1", app_override=None, launch=False)
+        fn.assert_called_once_with("acc-1", app_override=None, launch=False, platform="trae_cn")
         self.assertIn("trae_cn", account_switch.SUPPORTED)
 
     def test_icube_encrypt_roundtrip(self) -> None:
@@ -238,8 +301,8 @@ class TraeSwitchTests(_support.IsolatedCase):
         self.assertNotEqual(text, trae._icube_encrypt_text(payload))
 
     def test_p256_public_key_derivation(self) -> None:
-        priv, pub = codearts_crypto.generate_p256_keypair_pem()
-        self.assertEqual(codearts_crypto.p256_public_pem_from_private_pem(priv).strip(), pub.strip())
+        priv, pub = local_crypto.generate_p256_keypair_pem()
+        self.assertEqual(local_crypto.p256_public_pem_from_private_pem(priv).strip(), pub.strip())
 
 
 if __name__ == "__main__":

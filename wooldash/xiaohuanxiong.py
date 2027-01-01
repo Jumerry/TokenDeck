@@ -1,6 +1,6 @@
 """商汤小浣熊（RaccoonWork，xiaohuanxiong.com）积分余额与每日积分状态。
 
-接入方式与 WorkBuddy / TRAE / 华为云码道一致：只读读取本机小浣熊客户端登录态，
+接入方式与 WorkBuddy / TRAE 一致：只读读取本机小浣熊客户端登录态，
 导入后保存在本工具自己的 `imported_accounts` 副本中，不修改客户端文件。
 
 - 本机登录态：`~/.office-raccoon/agent/config/auth.json` 或 `~/.box-agent/config/auth.json`
@@ -523,7 +523,7 @@ def _decrypt_chromium_cookie(blob: bytes, host_key: str, service: str, user_data
     pw = _browser_keychain_password(service)
     if not pw:
         return ""
-    from . import codearts_crypto as _cc
+    from . import local_crypto as _cc
     candidates = [pw.encode("utf-8")]
     try:
         raw_pw = base64.b64decode(pw.strip(), validate=True)

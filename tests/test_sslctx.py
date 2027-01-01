@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from wooldash import (
-    huaweiyundao, mm, mm_oauth, sslctx, trae, updater, wb, xiaohuanxiong,
+    mm, mm_oauth, sslctx, trae, updater, wb, xiaohuanxiong,
 )
 
 DUMMY_CA_PEM = """-----BEGIN CERTIFICATE-----
@@ -98,7 +98,7 @@ class SslctxTests(unittest.TestCase):
             self.assertFalse(sslctx._load_macos_keychain(empty))
 
     def test_all_platform_ssl_helpers_use_fallback_context(self) -> None:
-        mods = (wb, mm, mm_oauth, huaweiyundao, xiaohuanxiong, trae, updater)
+        mods = (wb, mm, mm_oauth, xiaohuanxiong, trae, updater)
         with tempfile.TemporaryDirectory() as d:
             pem = os.path.join(d, "cacert.pem")
             Path(pem).write_text(DUMMY_CA_PEM, encoding="utf-8")

@@ -1,4 +1,4 @@
-"""五平台家族 / 8 个平台端功能测试（TRAE / WorkBuddy 四端 / MiniMax / 华为云码道 / 商汤小浣熊）。
+"""四平台家族 / 7 个平台端功能测试（TRAE / WorkBuddy 四端 / MiniMax / 商汤小浣熊）。
 
 所有网络调用均使用 mock，本机路径均指向临时目录；纯算法与解析逻辑在各系统
 （macOS / Windows / Linux）上结果一致。
@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import unittest
+import urllib.parse
 from datetime import datetime, timedelta
 from unittest import mock
 
@@ -21,7 +22,7 @@ except ImportError:
     import _support
 
 from wooldash import (
-    cockpit, huaweiyundao, mm, oauth_login, store, transfer, wb, wb_desktop_crypto,
+    cockpit, mm, oauth_login, store, transfer, wb, wb_desktop_crypto,
     wb_session_sync, xiaohuanxiong,
 )
 from wooldash import trae
@@ -134,7 +135,7 @@ class TraeTests(_support.IsolatedCase):
         self.assertEqual(h["Authorization"], "Cloud-IDE-JWT tok-demo")
         self.assertEqual(h["Origin"], "https://www.trae.cn")
         self.assertTrue(h["x-device-id"].isdigit())
-        self.assertEqual(len(h["x-device-id"]), 15)
+        self.assertEqual(len(h["x-device-id"]), 16)
         self.assertEqual(trae._checkin_device_id(acc), h["x-device-id"])
 
     def test_mac_info_and_auth_url_device_type(self) -> None:
@@ -181,6 +182,181 @@ class TraeTests(_support.IsolatedCase):
         with mock.patch.object(trae, "_v2_pay", return_value={"__error__": "auth", "__message__": "登录失效"}):
             with self.assertRaises(trae.TraeAuthError):
                 trae.fetch_credits({"id": "a1", "platform": "trae_cn", "access_token": "tok"})
+
+    def test_platform_variants_device_ids_and_auth_url(self) -> None:
+        cn_dev = trae._generate_device_id(True)
+        self.assertEqual(len(cn_dev), 15)
+        self.assertTrue(cn_dev.isdigit() and not cn_dev.startswith("0"))
+        intl_dev = trae._generate_device_id(False)
+        self.assertEqual(len(intl_dev), 19)
+        self.assertTrue(intl_dev.isdigit() and not intl_dev.startswith("0"))
+        cn_mid = trae._generate_machine_id(True)
+        self.assertEqual(len(cn_mid), 64)
+        int(intl_mid := trae._generate_machine_id(False), 16)
+        self.assertEqual(len(intl_mid), 32)
+        url = trae._build_auth_url(
+            "https://www.trae.cn", "trace", "http://127.0.0.1:1/authorize", "ch",
+            "dev", "mach", "Apple", "macOS", "mac", platform_id="trae_solo",
+            client={"client_id": trae.SOLO_CLIENT_ID, "app_version": "9.9.9",
+                    "plugin_version": "p1", "app_type": "quality"})
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        self.assertEqual(q.get("client_id"), trae.SOLO_CLIENT_ID)
+        self.assertEqual(q.get("auth_from"), "solo")
+        self.assertEqual(q.get("hide_saas_login"), "true")
+        self.assertEqual(q.get("x_app_version"), "9.9.9")
+
+    def test_oauth_callback_error_and_manual_param_parsing(self) -> None:
+        params = trae._merge_query_params("/authorize?authCode=abc&x=1#userTag=cn")
+        self.assertEqual(params.get("authCode"), "abc")
+        self.assertEqual(params.get("userTag"), "cn")
+        with self.assertRaises(RuntimeError):
+            trae._finish_login({"platform": "trae_cn"}, {"error": "access_denied"})
+        with self.assertRaises(RuntimeError):
+            trae._finish_login({"platform": "trae_cn"}, {"isRedirect": "false", "authCode": "x"})
+        code_info = base64.urlsafe_b64encode(json.dumps({
+            "AuthCode": "code-1", "ExpireAt": int(time.time() * 1000) + 60000}).encode()).decode()
+        self.assertEqual(trae._auth_code_from_params({"authCodeInfo": code_info}), "code-1")
+        expired = base64.urlsafe_b64encode(json.dumps({
+            "AuthCode": "code-2", "ExpireAt": int(time.time() * 1000) - 1000}).encode()).decode()
+        with self.assertRaises(RuntimeError):
+            trae._auth_code_from_params({"authCodeInfo": expired})
+
+    def test_refresh_token_official_device_proof_with_legacy_fallback(self) -> None:
+        from wooldash import accounts, store
+        priv, _pub = trae._device_keypair()
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "u-ref", "name": "R",
+                "access_token": "old-access", "refresh_token": "old-refresh",
+                "device_id": "1" * 15, "machine_id": "a" * 64, "device_key": priv,
+                "extra": {"client_id": "cid-test", "app_version": "9.9.9"},
+            })
+        finally:
+            conn.close()
+        acc = dict(saved)
+        acc["extra"] = {
+            "client_id": "cid-test", "app_version": "9.9.9",
+        }
+        calls = []
+
+        def fake_http(url, body, headers=None, timeout=20):
+            calls.append((url, body))
+            if url.endswith(trae.AUTH_CODE_EXCHANGE):
+                self.assertIn("DeviceProof", body)
+                return 500, {}
+            if url.endswith(trae.REFRESH_EXCHANGE):
+                return 200, {"Result": {
+                    "AccessToken": "new-access", "RefreshToken": "new-refresh",
+                    "TokenExpireAt": int(time.time()) + 3600}}
+            return 404, {}
+
+        with mock.patch.object(trae, "_http_json", side_effect=fake_http), \
+                mock.patch.object(trae, "read_local_accounts", return_value=[]):
+            ok = trae._refresh_token(acc, force=True)
+        self.assertTrue(ok)
+        self.assertEqual(acc["access_token"], "new-access")
+        self.assertEqual(acc["refresh_token"], "new-refresh")
+        conn = store.connect()
+        try:
+            row = accounts.get_account(conn, saved["id"])
+        finally:
+            conn.close()
+        self.assertEqual(row["access_token"], "new-access")
+        self.assertEqual(row["refresh_token"], "new-refresh")
+        extra = json.loads(row.get("extra") or "{}")
+        self.assertIn("expires_at", extra)
+        self.assertIn("refresh_expires_at", extra)
+        paths = [c[0] for c in calls]
+        self.assertTrue(any(p.endswith(trae.AUTH_CODE_EXCHANGE) for p in paths))
+        official = next(c[1] for c in calls if c[0].endswith(trae.AUTH_CODE_EXCHANGE))
+        self.assertTrue(official["DeviceProof"].get("Signature"))
+        self.assertTrue(any(p.endswith(trae.REFRESH_EXCHANGE) for p in paths))
+
+    def test_checkin_device_id_16_digit_persisted_and_claim_failure_recheck(self) -> None:
+        from wooldash import accounts, store
+        conn = store.connect()
+        try:
+            saved = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "u-did", "name": "D",
+                "access_token": "tok", "refresh_token": "ref",
+            })
+            did = trae.ensure_checkin_device_id(conn, saved)
+            self.assertEqual(len(did), 16)
+            self.assertTrue(did.isdigit() and not did.startswith("0"))
+            row = accounts.get_account(conn, saved["id"])
+            self.assertEqual(json.loads(row.get("extra") or "{}").get("checkin_device_id"), did)
+            self.assertEqual(trae._checkin_device_id(row), did)
+        finally:
+            conn.close()
+        acc = {"id": "a1", "platform": "trae_cn", "access_token": "tok", "uid": "u1"}
+        urls = []
+
+        def fake(url, body, headers=None, timeout=20):
+            urls.append(url)
+            if url == trae.CHECKIN_CLAIM:
+                return 200, {"code": 500, "message": "server busy"}
+            return 200, {"code": 0, "checked_in": True, "credits": 30, "enable": True}
+
+        with mock.patch.object(trae, "_http_json", side_effect=fake):
+            res = trae.claim(acc)
+        self.assertEqual(res.get("status"), "already_checked")
+        self.assertEqual(res.get("credits"), 30)
+        self.assertEqual(urls, [trae.CHECKIN_CLAIM, trae.CHECKIN_STATUS])
+
+    def test_trae_checkin_config_defaults_and_shared_family(self) -> None:
+        from wooldash import accounts, store
+        conn = store.connect()
+        try:
+            cfg = accounts.get_checkin_config(conn, "trae_cn")
+            self.assertFalse(cfg["enabled"])
+            self.assertEqual((cfg["window_start"], cfg["window_end"]), (360, 720))
+            self.assertEqual(accounts.get_checkin_config(conn, "trae_solo_cn"), cfg)
+            new_cfg, err = accounts.set_checkin_config(conn, {"enabled": True, "window_start": 480, "window_end": 600}, "trae_cn")
+            self.assertIsNone(err)
+            self.assertTrue(accounts.get_checkin_config(conn, "trae_solo_cn")["enabled"])
+            self.assertEqual(accounts.get_checkin_config(conn, "trae_solo_cn")["window_start"], 480)
+        finally:
+            conn.close()
+
+    def test_raw_storage_json_import_for_trae_platform(self) -> None:
+        from wooldash import accounts, store, transfer
+        auth_obj = {
+            "token": "at-storage", "refreshToken": "rt-storage",
+            "userId": "u-storage",
+            "account": {"email": "s@example.com", "username": "Storage User"},
+            "deviceInfo": {"DeviceID": "1" * 15, "MachineID": "b" * 64},
+            "deviceKeyPair": {"privateKeyPEM": "-----BEGIN PRIVATE KEY-----\nxx\n-----END PRIVATE KEY-----"},
+            "host": "https://api.trae.cn",
+        }
+        root = {"iCubeAuthInfo://icube.cloudide": trae._icube_encrypt_text(
+            json.dumps(auth_obj).encode())}
+        conn = store.connect()
+        try:
+            with mock.patch.object(transfer, "_refresh_after_import", return_value={}):
+                res = transfer.import_payload(conn, "trae_solo_cn", root)
+            self.assertTrue(res.get("ok"))
+            row = accounts.get_by_uid(conn, "trae_solo_cn", "u-storage")
+            self.assertIsNotNone(row)
+            self.assertEqual(row["email"], "s@example.com")
+            self.assertEqual(row["device_id"], "1" * 15)
+        finally:
+            conn.close()
+
+    def test_trae_cn_sibling_uid_dedupe_representative(self) -> None:
+        from wooldash import scheduler
+        rows = [
+            {"id": "trae_b", "platform": "trae_solo_cn", "uid": "same-uid"},
+            {"id": "trae_a", "platform": "trae_cn", "uid": "same-uid"},
+            {"id": "trae_c", "platform": "trae_cn", "uid": "other-uid"},
+            {"id": "trae_i", "platform": "trae", "uid": "same-uid"},
+        ]
+        reps = scheduler._trae_cn_representatives(rows)
+        self.assertEqual(reps.get("same-uid"), "trae_a")
+        self.assertEqual(reps.get("other-uid"), "trae_c")
+        self.assertFalse(scheduler._is_trae_cn_duplicate(rows[1], reps))
+        self.assertTrue(scheduler._is_trae_cn_duplicate(rows[0], reps))
+        self.assertFalse(scheduler._is_trae_cn_duplicate(rows[3], reps))
 
     def test_checkin_status_and_claim_mocked(self) -> None:
         acc = {"id": "a1", "platform": "trae_cn", "access_token": "tok", "uid": "1160001", "name": "T"}
@@ -528,7 +704,7 @@ class WorkBuddyTests(_support.IsolatedCase):
             "data": data2, "status": "available", "updatedAt": 1}})
         self.assertEqual(sq2["reset_at"], reset_str[:16])
         # 只有日期的 resetDate 不覆盖月度基础包带时间的重置时间
-        sq3 = cockpit.summarize_quota("huaweiyundao", {"quota": {"data": {
+        sq3 = cockpit.summarize_quota("minimaxcode", {"quota": {"data": {
             "resetDate": "2027-01-17",
             "monthly": {"label": "基础体验包", "remaining": 0, "total": 0,
                         "expire_at": "2027-01-17 00:00", "reset_at": "2027-01-17 00:00"},
@@ -1070,122 +1246,6 @@ class MiniMaxTests(_support.IsolatedCase):
         self.assertEqual(data.get("remainingCredits"), 10.0)
         self.assertEqual(data.get("totalCredits"), 50.0)
         self.assertEqual(len(data.get("packages") or []), 1)
-
-
-class HuaweiTests(_support.IsolatedCase):
-    def test_sign_request_headers(self) -> None:
-        headers = huaweiyundao.sign_request(
-            "post", huaweiyundao.BASE_HOST, "/snap-manager/v1/statistics/plugin",
-            {"b": "2", "a": "1"}, '{"x":1}', "ak-demo", "sk-demo", "sts-demo",
-        )
-        auth = headers["authorization"]
-        self.assertTrue(auth.startswith("SDK-HMAC-SHA256 Access=ak-demo, SignedHeaders="))
-        self.assertIn("Signature=", auth)
-        sig = auth.rsplit("Signature=", 1)[1]
-        self.assertEqual(len(sig), 64)
-        int(sig, 16)
-        self.assertEqual(headers["x-security-token"], "sts-demo")
-        self.assertRegex(headers["x-sdk-date"], r"^\d{8}T\d{6}Z$")
-        self.assertEqual(headers["host"], huaweiyundao.BASE_HOST)
-        self.assertEqual(headers["content-type"], "application/json")
-
-    def test_plan_label_and_stats_parsing(self) -> None:
-        cases = [
-            ({"package_name_cn": "体验版"}, "免费版"),
-            ({"package_name_cn": "标准版"}, "标准版"),
-            ({"spec_code": "advanced", "package_name_en": "Advanced"}, "高级版"),
-            ({"spec_code": "flagship"}, "旗舰版"),
-            ({"spec_code": "professional"}, "专业版"),
-            ({}, "免费版"),
-        ]
-        for pkg, expected in cases:
-            self.assertEqual(huaweiyundao._plan_label(pkg), expected)
-        q = huaweiyundao._quota_from_stats({
-            "metrics": [
-                {"name": "usageTotalPackageCredit", "package_credit_amount": 1000,
-                 "package_credit_used": 400, "package_credit_remain": 600},
-                {"name": "usageBasicPackageCredit", "package_credit_amount": 1000,
-                 "package_credit_used": 400, "package_credit_remain": 600},
-            ],
-            "package": {"package_name_cn": "标准版", "spec_code": "standard"},
-            "end_date": "2099-01-01",
-        })
-        self.assertEqual(q["remainingCredits"], 600.0)
-        self.assertEqual(q["totalCredits"], 1000.0)
-        self.assertEqual(q["usedCredits"], 400.0)
-        self.assertEqual(q["plan"], "标准版")
-        self.assertTrue(q["packages"])
-
-        acc = huaweiyundao._account_from_session({
-            "account": {"id": "hw1", "label": "HW User"},
-            "accessKey": "ak", "secretKey": "sk", "securityToken": "st",
-            "expiresAt": "2099-01-01T00:00:00Z",
-        })
-        self.assertEqual(acc["id"], "hw1")
-        self.assertEqual(acc["access_key"], "ak")
-        self.assertEqual(acc["security_token"], "st")
-        self.assertEqual(acc["source"], "local")
-        self.assertIsNone(huaweiyundao._account_from_session({}))
-
-    def test_read_local_account_snapshot_from_state_db(self) -> None:
-        db = os.path.join(self.root, "CodeArts Agent", "state.vscdb")
-        _support.make_sqlite(db, "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);")
-        import sqlite3
-        con = sqlite3.connect(db)
-        try:
-            snap = {
-                "userInfoKey": {"originData": {
-                    "id": "hw-snap-1", "name": "Snap User",
-                    "accessKey": "ak-snap", "secretKey": "sk-snap",
-                    "securityToken": "st-snap", "expiresAt": "2099-01-01T00:00:00Z",
-                }}
-            }
-            con.execute("INSERT INTO ItemTable VALUES (?, ?)",
-                        (huaweiyundao.SNAP_STATE_KEY, __import__("json").dumps(snap)))
-            con.commit()
-        finally:
-            con.close()
-        with mock.patch.dict(os.environ, {"CODEARTS_STATE_DB": db}):
-            acc = huaweiyundao.read_local_account()
-        self.assertIsNotNone(acc)
-        self.assertEqual(acc["id"], "hw-snap-1")
-        self.assertEqual(acc["access_key"], "ak-snap")
-        self.assertEqual(acc["source"], "local-fallback")
-        with mock.patch.dict(os.environ, {"CODEARTS_STATE_DB": os.path.join(self.root, "missing.vscdb")}):
-            self.assertIsNone(huaweiyundao.read_local_account())
-
-    def test_welfare_daily_selection_and_checkin_mocked(self) -> None:
-        items = [
-            {"type": "USER_LOGIN", "title": "每日登录领取", "status": "CLAIMED", "benefitAmount": 50},
-            {"type": "INVITE", "title": "首次邀请好友", "status": "ELIGIBLE", "claimable": True},
-        ]
-        daily = huaweiyundao._daily_items(items)
-        self.assertEqual(len(daily), 1)
-        self.assertEqual(daily[0]["type"], "USER_LOGIN")
-        with mock.patch.object(huaweiyundao, "_delivery", return_value={"ok": True, "items": items}):
-            st = huaweiyundao.status_for({"id": "hw1"})
-            self.assertTrue(st["ok"] and st["today_checked_in"])
-            self.assertEqual(st["today_credit"], 50)
-            chk = huaweiyundao.checkin_account("huaweiyundao", {"id": "hw1"})
-            self.assertEqual(chk["status"], "already_checked")
-            self.assertEqual(chk["credit"], 50)
-        claimable_items = [{"type": "USER_LOGIN", "title": "每日登录领取", "status": "ELIGIBLE",
-                            "claimable": True, "benefitAmount": 50, "campaignId": "c1", "benefitId": "b1"}]
-        with mock.patch.object(huaweiyundao, "_delivery", return_value={"ok": True, "items": claimable_items}):
-            st2 = huaweiyundao.status_for({"id": "hw1"})
-        self.assertTrue(st2["ok"])
-        self.assertFalse(st2["today_checked_in"])
-        self.assertTrue(st2["today_claimable"])
-
-    def test_windows_safe_storage_decrypt_helper(self) -> None:
-        with mock.patch("wooldash.winapi.dpapi_unprotect", return_value=b"plain-json"):
-            self.assertEqual(huaweiyundao._windows_safe_storage_decrypt(b"v10cipher"),
-                             b"plain-json")
-        with mock.patch("wooldash.winapi.dpapi_unprotect", return_value=None):
-            with self.assertRaises(ValueError):
-                huaweiyundao._windows_safe_storage_decrypt(b"v10bad")
-            with self.assertRaises(ValueError):
-                huaweiyundao._windows_safe_storage_decrypt(b"")
 
 
 class XiaohuanxiongTests(_support.IsolatedCase):

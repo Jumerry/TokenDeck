@@ -62,7 +62,7 @@
 
       <div class="stats" id="stats"></div>
 
-      <div class="group-head"><h2>平台汇总 <small>账号 · 今日签到 · 额度状态</small></h2><span class="group-note">TRAE 国内版 / WorkBuddy 系列 / MiniMax Code / 华为云码道 / 商汤小浣熊</span></div>
+      <div class="group-head"><h2>平台汇总 <small>账号 · 今日签到 · 额度状态</small></h2><span class="group-note">TRAE 国内版 / WorkBuddy 系列 / MiniMax Code / 商汤小浣熊</span></div>
       <div class="pf-bridge" id="dash-platforms"></div>
 
       <div class="group-head"><h2>平台明细 <small id="c-platform-detail"></small></h2><span class="group-note">点击按钮直接管理账号或打开每日签到</span></div>
@@ -236,6 +236,10 @@
           <button class="btn small" id="btn-copy-code" type="button">复制授权码</button>
         </div>
         <div class="login-url" id="login-url"></div>
+        <div id="trae-callback-row" hidden style="display:flex;gap:8px;margin-top:8px">
+          <input id="trae-callback-url" type="text" placeholder="手动回调：粘贴 .../authorize?authCode=... 完整地址" style="flex:1;min-width:0" autocomplete="off">
+          <button class="btn small" id="btn-trea-callback" type="button">提交回调</button>
+        </div>
         <div class="row-gap">
           <button class="btn small" id="btn-copy-url">复制链接</button>
           <button class="btn small" id="btn-reopen">重新打开</button>

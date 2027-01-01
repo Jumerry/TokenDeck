@@ -75,14 +75,41 @@ class WindowsShellTests(unittest.TestCase):
                         return SimpleNamespace()
                     return real_import(name, *args, **kwargs)
 
-                with mock.patch.object(windows_app, "os", SimpleNamespace(name="nt")), \
+                with mock.patch.object(windows_app, "os", SimpleNamespace(name="nt", environ=os.environ)), \
                         mock.patch.object(windows_app, "prepare_runtime", return_value=("", "", "")), \
-                        mock.patch.object(windows_app, "server_alive", return_value=True), \
+                        mock.patch.object(windows_app, "free_port", return_value=8790), \
+                        mock.patch.object(windows_app, "start_backend"), \
+                        mock.patch.object(windows_app, "wait_server", return_value=True), \
                         mock.patch.object(windows_app, "http_probe", return_value=(True, "OK")), \
                         mock.patch.object(windows_app, "webview2_runtime_present", return_value=webview2), \
                         mock.patch.object(importlib, "import_module", side_effect=import_module), \
                         redirect_stdout(io.StringIO()):
                     self.assertEqual(windows_app.run_selftest(), expected)
+
+    def test_selftest_uses_temp_data_dir_and_starts_own_backend(self) -> None:
+        seen: dict[str, str] = {}
+
+        def fake_prepare():
+            seen["data_dir"] = os.environ.get("WOOL_DATA_DIR") or ""
+            return ("", "", "")
+
+        saved = os.environ.pop("WOOL_DATA_DIR", None)
+        try:
+            with mock.patch.object(windows_app, "prepare_runtime", side_effect=fake_prepare), \
+                    mock.patch.object(windows_app, "free_port", return_value=8791) as port_pick, \
+                    mock.patch.object(windows_app, "start_backend") as started, \
+                    mock.patch.object(windows_app, "wait_server", return_value=True), \
+                    mock.patch.object(windows_app, "http_probe", return_value=(True, "OK")), \
+                    mock.patch.object(windows_app, "webview2_runtime_present", return_value=True), \
+                    redirect_stdout(io.StringIO()):
+                windows_app.run_selftest()
+            self.assertIn("TokenDeckSelftest-", seen.get("data_dir", ""))
+            self.assertIsNone(os.environ.get("WOOL_DATA_DIR"))
+            port_pick.assert_called_once()
+            self.assertEqual(started.call_args[0][0], 8791)
+        finally:
+            if saved is not None:
+                os.environ["WOOL_DATA_DIR"] = saved
 
     def test_force_exit_watchdog_terminates_process(self) -> None:
         exited = threading.Event()

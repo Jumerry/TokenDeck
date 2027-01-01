@@ -143,6 +143,86 @@ class MiniMaxSwitchTests(_support.IsolatedCase):
         self.assertTrue(second["already_current"])
         writer.assert_not_called()
 
+    def test_switch_repairs_wrong_record_key_instead_of_noop(self) -> None:
+        self._write_initial()
+        self._save_account()
+        wrong_key = "com.minimax.mcode.oauth.prod.cn\0stale-key"
+        _support.write_json(self.auth_file, {
+            "schemaVersion": 1,
+            "records": {
+                wrong_key: {
+                    "schemaVersion": 1, "tokenType": "Bearer", "clientId": "mcode-public",
+                    "scopes": ["agent.default"], "audience": "agent-backend",
+                    "accessToken": "new-access-token-0001",
+                    "refreshToken": "new-refresh-token-0001",
+                    "expiresAtMs": self.future * 1000, "generation": 9,
+                },
+            },
+        })
+        _support.write_json(self.state_file, {
+            "schemaVersion": 2, "status": "authenticated", "storeKind": "file",
+            "clientId": "mcode-public", "scopes": ["agent.default"],
+            "audience": "agent-backend", "buildEnv": "prod", "region": "cn",
+            "generation": 9, "expiresAtMs": self.future * 1000,
+        })
+        res = mm_switch.switch_account("mm-acc", launch=False, stop_client=False)
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["already_current"])
+        auth = self._read_json(self.auth_file)
+        key = _record_key(self.auth_home, "prod", "cn")
+        self.assertEqual(list(auth["records"].keys()), [key])
+
+    def test_switch_adopts_newer_same_account_client_credentials(self) -> None:
+        key = self._write_initial(generation=3)
+        auth = self._read_json(self.auth_file)
+        auth["records"][key].update({
+            "accessToken": "client-access-token-0002",
+            "refreshToken": "client-refresh-token-0002",
+            "expiresAtMs": (self.future + 500) * 1000,
+        })
+        _support.write_json(self.auth_file, auth)
+        self._save_account(access_token="stale-access-token-0001",
+                           refresh_token="stale-refresh-token-0001",
+                           expires_at=self.future)
+        with mock.patch.object(mm_oauth, "_identity",
+                               return_value={"uid": "uid-mm-1"}), \
+             mock.patch.object(mm_oauth, "refresh_account") as refresh:
+            res = mm_switch.switch_account("mm-acc", launch=False, stop_client=False)
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["already_current"])
+        refresh.assert_not_called()
+        rec = self._read_json(self.auth_file)["records"][key]
+        self.assertEqual(rec["accessToken"], "client-access-token-0002")
+        self.assertEqual(rec["refreshToken"], "client-refresh-token-0002")
+        conn = store.connect()
+        try:
+            rows = store.imported_accounts(conn, "minimaxcode")
+        finally:
+            conn.close()
+        saved = next(r for r in rows if r.get("account_id") == "mm-acc")
+        self.assertEqual(saved["access_token"], "client-access-token-0002")
+        self.assertEqual(saved["refresh_token"], "client-refresh-token-0002")
+        self.assertEqual(saved["expires_at"], self.future + 500)
+
+    def test_switch_overwrites_newer_record_of_other_account(self) -> None:
+        key = self._write_initial(generation=3)
+        auth = self._read_json(self.auth_file)
+        auth["records"][key].update({
+            "accessToken": "other-access-token-0002",
+            "refreshToken": "other-refresh-token-0002",
+            "expiresAtMs": (self.future + 500) * 1000,
+        })
+        _support.write_json(self.auth_file, auth)
+        self._save_account()
+        with mock.patch.object(mm_oauth, "_identity",
+                               return_value={"uid": "uid-other-account"}):
+            res = mm_switch.switch_account("mm-acc", launch=False, stop_client=False)
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["already_current"])
+        rec = self._read_json(self.auth_file)["records"][key]
+        self.assertEqual(rec["accessToken"], "new-access-token-0001")
+        self.assertEqual(rec["refreshToken"], "new-refresh-token-0001")
+
     def test_switch_rejects_missing_refresh_token(self) -> None:
         self._write_initial()
         with open(self.auth_file, "rb") as fh:

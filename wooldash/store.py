@@ -147,18 +147,12 @@ MIGRATIONS = {
 }
 
 
-_HUAWEI_PARTIAL_MESSAGE = "项领取失败："
-
-
 def _migrate(conn: sqlite3.Connection) -> None:
     for table, cols in MIGRATIONS.items():
         have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         for name, ddl in cols:
             if name not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
-    # 0.4.4 旧版曾将华为云码道的部分领取记录为全天成功。
-    conn.execute("UPDATE checkin_logs SET status='failed' WHERE platform='huaweiyundao' "
-                 "AND status='success' AND instr(message, ?) > 0", (_HUAWEI_PARTIAL_MESSAGE,))
     conn.commit()
 
 
@@ -798,10 +792,6 @@ def ro_checkin_state(conn: sqlite3.Connection) -> dict:
         d = {}
     if not isinstance(d, dict):
         return {}
-    for key, state in d.items():
-        if (key.startswith("huaweiyundao::") and isinstance(state, dict) and state.get("status") == "success"
-                and _HUAWEI_PARTIAL_MESSAGE in str(state.get("message") or "")):
-            state["status"] = "failed"
     return d
 
 

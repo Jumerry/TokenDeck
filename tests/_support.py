@@ -18,7 +18,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wooldash import (  # noqa: E402
-    apps, cockpit, codebuddy_ext, huaweiyundao, mm, mm_oauth, oauth_login, report,
+    apps, cockpit, codebuddy_ext, mm, mm_oauth, oauth_login, report,
     scheduler, sessions, store, trae, transfer, wb,
     wb_session_sync, xiaohuanxiong,
 )
@@ -31,7 +31,6 @@ _ENV_KEYS = (
     "CODEBUDDY_CONFIG_DIR",
     "MINIMAX_AUTH_JSON",
     "MINIMAX_IDENTITY_JSON",
-    "CODEARTS_STATE_DB",
     "XIAOHUANXIONG_AUTH_JSON",
     "APPDATA",
     "LOCALAPPDATA",
@@ -47,10 +46,10 @@ def clear_caches() -> None:
             pass
     for d in (
         wb._CACHE, getattr(wb, "_FILE_CACHE", {}), mm._LOCAL_CACHE, trae._LOCAL_CACHE,
-        xiaohuanxiong._LOCAL_CACHE, huaweiyundao._CACHE, transfer._CACHE, apps._CACHE,
+        xiaohuanxiong._LOCAL_CACHE, transfer._CACHE, apps._CACHE,
         apps._WIN_INDEX, scheduler._RO_ACC_CACHE, sessions._ACCT_CACHE,
         wb._LAST_FORCE_REFRESH, oauth_login._PENDING, mm_oauth._SESSIONS,
-        trae._sessions, mm._PLAN_CACHE, huaweiyundao._LAST_REFRESH,
+        trae._sessions, mm._PLAN_CACHE,
         xiaohuanxiong._CLAIM_SESSIONS, xiaohuanxiong._LOGIN_SESSIONS,
         cockpit._EVIDENCE_CACHE,
     ):
@@ -140,7 +139,6 @@ class IsolatedCase(unittest.TestCase):
             "CODEBUDDY_CONFIG_DIR": os.path.join(self.root, "codebuddy"),
             "MINIMAX_AUTH_JSON": os.path.join(self.root, "missing-mm.json"),
             "MINIMAX_IDENTITY_JSON": os.path.join(self.root, "missing-mm-id.json"),
-            "CODEARTS_STATE_DB": os.path.join(self.root, "missing-huawei.vscdb"),
             "XIAOHUANXIONG_AUTH_JSON": os.path.join(self.root, "missing-xhx.json"),
             # Windows 下 ospaths 优先读取这两个变量；指向临时目录才能保证用例真正隔离
             "APPDATA": os.path.join(self.root, "appdata-roaming"),

@@ -1,6 +1,7 @@
 """WorkBuddy 系列多实例管理测试。"""
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from unittest import mock
@@ -327,6 +328,43 @@ class WorkbuddyInstanceTests(_support.IsolatedCase):
             instances.delete_instance({"id": a["instance"]["id"], "removeFiles": True,
                                        "forceRemoveFiles": True})
         self.assertTrue(os.path.isdir(inner))
+
+    def test_trae_instance_bind_injects_storage(self) -> None:
+        from wooldash import accounts, store, trae, trae_switch
+        conn = store.connect()
+        try:
+            acc = accounts.upsert_account(conn, {
+                "platform": "trae_cn", "uid": "u-inst", "name": "T Inst",
+                "email": "ti@example.com", "access_token": "at-inst", "refresh_token": "rt-inst",
+                "device_id": "1" * 15, "machine_id": "c" * 64,
+                "extra": {"api_host": "https://api.trae.cn"},
+            })
+        finally:
+            conn.close()
+        target = os.path.join(self.root, "trae-inst")
+        os.makedirs(target, exist_ok=True)
+        created = instances.create_instance(
+            {"name": "TI", "userDataDir": target, "initMode": "empty",
+             "bindAccountId": acc["id"]}, "trae_cn")
+        self.assertEqual(created["instance"]["platform"], "trae_cn")
+        ok, current, _warn = instances._bind_instance_account("trae_cn", acc["id"], target)
+        self.assertTrue(ok)
+        self.assertFalse(current)
+        storage = os.path.join(target, "User", "globalStorage", "storage.json")
+        self.assertTrue(os.path.isfile(storage))
+        with open(storage, "r", encoding="utf-8") as fh:
+            root = json.load(fh)
+        auth = json.loads(trae._icube_decrypt_text(root["iCubeAuthInfo://icube.cloudide"]))
+        self.assertEqual(auth.get("userId"), "u-inst")
+        self.assertEqual(auth.get("token"), "at-inst")
+        listed = instances.list_instances("trae_cn")
+        self.assertTrue(any(x.get("id") == created["instance"]["id"] for x in listed["instances"]))
+        # 默认实例绑定
+        instances.bind_default_account("trae_cn", acc["id"])
+        ds = instances.list_instances("trae_cn")["defaultSettings"]
+        self.assertEqual(ds.get("bindAccountId"), acc["id"])
+        self.assertFalse(ds.get("followLocalAccount"))
+        del trae_switch
 
     def test_default_follow_local_strict_bool(self) -> None:
         instances.update_instance({"id": instances.DEFAULT_INSTANCE_ID, "followLocalAccount": "false"})

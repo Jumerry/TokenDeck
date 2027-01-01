@@ -5,19 +5,45 @@ import threading
 import time
 from datetime import date, datetime
 
-from . import accounts, huaweiyundao, mm, ro_common, store, trae, wb, xiaohuanxiong
+from . import accounts, mm, ro_common, store, trae, wb, xiaohuanxiong
 
-ADAPTERS = {trae.PLATFORM: trae}
-RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, huaweiyundao.PLATFORM, xiaohuanxiong.PLATFORM)
-_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, huaweiyundao.PLATFORM}
+ADAPTERS = {plat: trae for plat in trae.PLATFORMS}
+RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, xiaohuanxiong.PLATFORM)
+_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED}
 
 _state_lock = threading.Lock()
 _retry_state: dict[str, dict] = {}  # key -> {"date": iso, "attempts": n, "next": ts}
+_CHECKIN_RUN_LOCK = threading.RLock()
 _RO_ACC_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _RO_ACC_TTL = 55.0
 _started = False
 INITIAL_RETRY_DELAY = 5 * 60
 MAX_RETRY_DELAY = 60 * 60
+
+
+def _trae_cn_representatives(rows: list[dict]) -> dict[str, str]:
+    """TRAE 国内版（CN + SOLO CN）同一 UID 只签到代表账号（ID 字典序最小）。"""
+    best: dict[str, str] = {}
+    for acc in rows or []:
+        if str(acc.get("platform") or "") not in trae.CN_PLATFORMS:
+            continue
+        uid = str(acc.get("uid") or "").strip()
+        aid = str(acc.get("id") or "")
+        if not uid or not aid:
+            continue
+        cur = best.get(uid)
+        if cur is None or aid < cur:
+            best[uid] = aid
+    return best
+
+
+def _is_trae_cn_duplicate(acc: dict, reps: dict[str, str]) -> bool:
+    if str(acc.get("platform") or "") not in trae.CN_PLATFORMS:
+        return False
+    uid = str(acc.get("uid") or "").strip()
+    if not uid:
+        return False
+    return bool(reps.get(uid)) and reps.get(uid) != str(acc.get("id") or "")
 
 
 def _adapter(platform: str):
@@ -83,7 +109,7 @@ def _ro_today_state(conn, platform: str, account_id: str) -> dict:
 def _ro_done_status(conn, platform: str, account_id: str) -> str:
     """今日已完成时返回对应状态，否则返回空串。
 
-    WorkBuddy 和华为云码道的活动可能稍后才开放。
+    WorkBuddy 的活动可能稍后才开放。
     """
     status = _ro_today_state(conn, platform, account_id).get("status")
     if status in ("success", "already_checked"):
@@ -231,25 +257,29 @@ def run_checkin(conn, account_id: str, action: str = "manual") -> dict:
     acc = accounts.get_account(conn, account_id)
     if not acc:
         return {"ok": False, "error": "账号不存在"}
+    if str(acc.get("platform") or "") in trae.PLATFORMS and not trae.is_checkin_platform(acc.get("platform")):
+        return {"ok": True, "skipped": True, "status": "unsupported",
+                "message": "该 TRAE 平台暂不支持每日签到"}
     if _checked_today(acc):
         return {"ok": True, "skipped": True, "status": "already_checked",
                 "message": "今日已签到，跳过"}
     adapter = _adapter(acc["platform"])
     if not adapter:
         return {"ok": False, "error": f"{acc['platform']} 暂无签到适配器"}
-    try:
-        result = adapter.claim(acc)
-    except trae.TraeAuthError as exc:
-        result = {"status": "invalid", "message": str(exc) or "登录已失效，请重新登录"}
-    except Exception as exc:  # 网络异常等
-        result = {"status": "error", "message": f"执行异常：{exc}"}
+    with _CHECKIN_RUN_LOCK:
+        try:
+            result = adapter.claim(acc)
+        except trae.TraeAuthError as exc:
+            result = {"status": "invalid", "message": str(exc) or "登录已失效，请重新登录"}
+        except Exception as exc:  # 网络异常等
+            result = {"status": "error", "message": f"执行异常：{exc}"}
     if result.get("auth") and result.get("status") not in ("success", "already_checked"):
         result["status"] = "invalid"
     accounts.record_checkin(conn, acc, result["status"], result.get("message", ""),
                             credit=result.get("credits"), action=action)
     ok = result["status"] in ("success", "already_checked")
     refresh = getattr(adapter, "refresh_account_credits", None)
-    if refresh and ok:
+    if refresh and ok and trae.is_checkin_platform(acc.get("platform")):
         try:
             refresh(conn, acc["id"], acc)
         except Exception:
@@ -267,8 +297,6 @@ def run_ro_checkin(conn, platform: str, account_id: str, action: str = "manual")
     if not acc:
         if platform == mm.PLATFORM:
             msg = "未找到该账号的登录凭据，请点击重新授权"
-        elif platform == huaweiyundao.PLATFORM:
-            msg = "未找到该账号的登录凭据，请打开 CodeArts Agent 重新登录"
         elif platform == xiaohuanxiong.PLATFORM:
             msg = "未找到该账号的登录凭据，请打开商汤小浣熊客户端重新登录"
         else:
@@ -338,10 +366,20 @@ def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[d
     now = datetime.now()
     uid_map = _ro_uid_map()
     family_done = _ro_family_done_uids(conn, uid_map)
-    for acc in accounts.list_accounts(conn):
+    managed_rows = accounts.list_accounts(conn)
+    trae_reps = _trae_cn_representatives(managed_rows)
+    for acc in managed_rows:
         if platform and acc.get("platform") != platform:
             continue
         if not acc.get("enabled"):
+            continue
+        if _is_trae_cn_duplicate(acc, trae_reps):
+            out.append({"account_id": acc["id"], "name": acc.get("name"),
+                        "platform": acc.get("platform"), "ok": True, "skipped": True,
+                        "status": "already_checked",
+                        "message": "同一账号已在其它 TRAE 国内版平台处理，跳过"})
+            continue
+        if str(acc.get("platform") or "") in trae.PLATFORMS and not trae.is_checkin_platform(acc.get("platform")):
             continue
         cfg = accounts.get_checkin_config(conn, acc.get("platform"))
         if only_due and not cfg.get("enabled"):
@@ -478,13 +516,29 @@ def _tick(conn):
     now = datetime.now()
     today = now.date().isoformat()
     cur_min = now.hour * 60 + now.minute
-    # 1) 托管账号（TRAE 国内版）
-    for acc in accounts.list_accounts(conn):
+    # 1) 托管账号（TRAE 四端；仅国内版支持签到）
+    trae_cn_done: set[str] = set()
+    managed_rows = accounts.list_accounts(conn)
+    trae_reps = _trae_cn_representatives(managed_rows)
+    for acc in managed_rows:
+        plat_m = str(acc.get("platform") or "")
+        if plat_m in trae.PLATFORMS and not trae.is_checkin_platform(plat_m):
+            continue
         if not acc.get("enabled"):
             continue
-        cfg = accounts.get_checkin_config(conn, acc.get("platform"))
+        if _is_trae_cn_duplicate(acc, trae_reps):
+            continue
+        cfg = accounts.get_checkin_config(conn, plat_m)
         if not cfg.get("enabled"):
             continue
+        uid_m = str(acc.get("uid") or "").strip()
+        if plat_m in trae.CN_PLATFORMS and uid_m:
+            if (acc.get("last_checkin_date") == today
+                    and acc.get("last_checkin_status") in ("success", "already_checked")):
+                trae_cn_done.add(uid_m)
+                continue
+            if uid_m in trae_cn_done:
+                continue
         max_retries = int(cfg.get("max_retries", 0))
         interval = int(cfg.get("retry_interval", 5)) * 60
         minute = acc.get("schedule_minute")
@@ -498,6 +552,8 @@ def _tick(conn):
         r = run_checkin(conn, acc["id"], action="auto")
         if r.get("ok"):
             _retry_pop(key)  # 已成功，清掉重试状态
+            if plat_m in trae.CN_PLATFORMS and uid_m and r.get("status") in ("success", "already_checked"):
+                trae_cn_done.add(uid_m)
             if not r.get("skipped"):
                 try:
                     from . import report
