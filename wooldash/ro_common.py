@@ -1,6 +1,6 @@
 """只读签到平台的共用调度与状态落库逻辑。
 
-覆盖 WorkBuddy 四端（wb）、MiniMax Code（mm）、商汤小浣熊（xiaohuanxiong）。各平台模块 API 签名略有差异（wb 多一个 platform 参数），
+覆盖 WorkBuddy 四端（wb）、MiniMax Code（mm）、商汤小浣熊（xiaohuanxiong）、豆包（doubao）。各平台模块 API 签名略有差异（wb 多一个 platform 参数），
 这里统一成一份分发层，避免 scheduler / report / transfer / oauth 各自重复 if/elif。
 """
 from __future__ import annotations
@@ -9,7 +9,7 @@ import time
 from datetime import date
 
 # 原生只读平台（read_accounts / find_account / checkin_account 不需要 platform 参数）
-NATIVE_PLATFORMS = ("minimaxcode", "xiaohuanxiong")
+NATIVE_PLATFORMS = ("minimaxcode", "xiaohuanxiong", "doubao")
 
 
 def _wb():
@@ -24,6 +24,9 @@ def _native_mod(platform: str):
     if platform == "xiaohuanxiong":
         from . import xiaohuanxiong
         return xiaohuanxiong
+    if platform == "doubao":
+        from . import doubao
+        return doubao
     return None
 
 

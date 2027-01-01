@@ -18,7 +18,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wooldash import (  # noqa: E402
-    apps, cockpit, codebuddy_ext, mm, mm_oauth, oauth_login, report,
+    apps, cockpit, codebuddy_ext, doubao, mm, mm_oauth, oauth_login, report,
     scheduler, sessions, store, trae, transfer, wb,
     wb_session_sync, xiaohuanxiong,
 )
@@ -36,6 +36,10 @@ _ENV_KEYS = (
     "DATA_DIR",
     "MINIMAX_CLIENT_RUNNING",
     "XIAOHUANXIONG_AUTH_JSON",
+    "DOUBAO_USER_DATA_DIR",
+    "DOUBAO_PROFILE",
+    "DOUBAO_CLIENT_VERSION",
+    "DOUBAO_PC_VERSION",
     "APPDATA",
     "LOCALAPPDATA",
 )
@@ -43,7 +47,7 @@ _ENV_KEYS = (
 
 def clear_caches() -> None:
     """清空各模块的内存缓存，避免测试间互相污染。"""
-    for fn in (wb.clear_cache, mm.clear_cache, xiaohuanxiong.clear_cache):
+    for fn in (wb.clear_cache, mm.clear_cache, xiaohuanxiong.clear_cache, doubao.clear_cache):
         try:
             fn()
         except Exception:
@@ -55,7 +59,8 @@ def clear_caches() -> None:
         wb._LAST_FORCE_REFRESH, oauth_login._PENDING, mm_oauth._SESSIONS,
         trae._sessions,
         xiaohuanxiong._CLAIM_SESSIONS, xiaohuanxiong._LOGIN_SESSIONS,
-        cockpit._EVIDENCE_CACHE,
+        cockpit._EVIDENCE_CACHE, doubao._LOCAL_CACHE, doubao._PROFILE_CACHE,
+        doubao._KEY_PW, doubao._KEY_RETRY, doubao._CHECKIN_LOCKS,
     ):
         try:
             d.clear()
@@ -148,6 +153,10 @@ class IsolatedCase(unittest.TestCase):
             "DATA_DIR": "",
             "MINIMAX_CLIENT_RUNNING": "0",
             "XIAOHUANXIONG_AUTH_JSON": os.path.join(self.root, "missing-xhx.json"),
+            "DOUBAO_USER_DATA_DIR": os.path.join(self.root, "missing-doubao"),
+            "DOUBAO_PROFILE": "",
+            "DOUBAO_CLIENT_VERSION": "",
+            "DOUBAO_PC_VERSION": "",
             # Windows 下 ospaths 优先读取这两个变量；指向临时目录才能保证用例真正隔离
             "APPDATA": os.path.join(self.root, "appdata-roaming"),
             "LOCALAPPDATA": os.path.join(self.root, "appdata-local"),

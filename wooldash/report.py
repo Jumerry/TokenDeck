@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 import threading
 import time
 
-from . import cockpit, mm, store, trae, wb, xiaohuanxiong
+from . import cockpit, doubao, mm, store, trae, wb, xiaohuanxiong
 
 # 不纳入本工具的旧平台
 EXCLUDED_PLATFORMS = {"claude_manager", "codex", "huaweiyundao"}
@@ -13,7 +13,7 @@ EXCLUDED_PLATFORMS = {"claude_manager", "codex", "huaweiyundao"}
 # 本工具运行时只同步这些自接入平台；其它平台不再通过 Cockpit CLI 读取。
 RUNTIME_PLATFORMS = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
                      "trae_cn", "trae_solo_cn", "trae", "trae_solo",
-                     "minimaxcode", "xiaohuanxiong")
+                     "minimaxcode", "xiaohuanxiong", "doubao")
 
 # 首页平台联动：已接入的平台家族（WorkBuddy 四端合并统计）
 CONNECTED_FAMILIES = (
@@ -25,6 +25,8 @@ CONNECTED_FAMILIES = (
      "platforms": ("minimaxcode",)},
     {"id": "xiaohuanxiong", "label": "商汤小浣熊", "short": "小浣熊",
      "platforms": ("xiaohuanxiong",)},
+    {"id": "doubao", "label": "豆包", "short": "豆包",
+     "platforms": ("doubao",)},
 )
 
 PLATFORM_LABEL = {
@@ -33,7 +35,8 @@ PLATFORM_LABEL = {
     "workbuddy": "WorkBuddy 国内版", "workbuddy_ai": "WorkBuddy 国际版",
     "codebuddy_cn": "WorkBuddy Code 国内版", "codebuddy": "WorkBuddy Code 国际版",
     "qoder": "Qoder", "qoder_cn": "Qoder 国内版", "zcode": "ZCode", "zed": "Zed",
-    "minimaxcode": "MiniMax Code", "xiaohuanxiong": "商汤小浣熊", "codex": "Codex", "claude_manager": "Claude",
+    "minimaxcode": "MiniMax Code", "xiaohuanxiong": "商汤小浣熊", "doubao": "豆包",
+    "codex": "Codex", "claude_manager": "Claude",
     "github-copilot": "GitHub Copilot", "cursor": "Cursor",
 }
 
@@ -155,6 +158,8 @@ def sync_platform(conn, plat: str, with_quota: bool = False, refresh_quota: bool
         return _sync_ro_quota_platform(conn, plat, mm, " MiniMax ", info, with_quota, refresh_status)
     if plat == xiaohuanxiong.PLATFORM:
         return _sync_ro_quota_platform(conn, plat, xiaohuanxiong, "商汤小浣熊", info, with_quota, refresh_status)
+    if plat == doubao.PLATFORM:
+        return _sync_ro_quota_platform(conn, plat, doubao, "豆包", info, with_quota, refresh_status)
 
     if plat in cockpit.WB_RESOURCE_PLATFORMS:
         # WorkBuddy 系列完全脱离 Cockpit：账号只来自官方客户端本地共享登录（只读）
@@ -274,7 +279,7 @@ def sync(conn, with_quota: bool = False, refresh_quota: bool = False) -> dict:
     failed_platforms = []
     for plat in RUNTIME_PLATFORMS:
         try:
-            res = sync_platform(conn, plat, with_quota=(with_quota or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM)),
+            res = sync_platform(conn, plat, with_quota=(with_quota or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM)),
                                 refresh_quota=refresh_quota)
         except Exception as exc:
             # 单个平台异常不影响其余平台继续同步，也不清空该平台已有缓存。
@@ -339,7 +344,7 @@ def _compute_checkin_stats(managed: list[dict], accounts: dict[str, list[dict]],
     uid_map = _wb_account_identity_map()
     groups: dict[tuple[str, str], list[str]] = {}
     for plat, rows in (accounts or {}).items():
-        if plat in trae.PLATFORMS or not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM)):
+        if plat in trae.PLATFORMS or not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM)):
             continue
         for r in rows:
             aid = str(r.get("account_id") or r.get("id") or "")
@@ -569,6 +574,15 @@ def current_account_uids(force: bool = False) -> dict[str, set[str]]:
                     _add(xiaohuanxiong.PLATFORM, aid)
     except Exception:
         pass
+    try:
+        a = doubao.current_local_account()
+        if isinstance(a, dict):
+            for aid in doubao.account_ids_for_local(a):
+                _add(doubao.PLATFORM, aid)
+            _add(doubao.PLATFORM, a.get("uid"))
+            _add(doubao.PLATFORM, a.get("id"))
+    except Exception:
+        pass
     with _CURRENT_LOCK:
         _CURRENT_CACHE["value"] = {k: set(v) for k, v in out.items()}
         _CURRENT_CACHE["ts"] = time.monotonic()
@@ -760,7 +774,7 @@ def build_overview(conn) -> dict:
                     return {"status": st, "credit": own.get("credit"),
                             "message": own.get("message"), "at": (own.get("at") or "")[11:16]}
             if not scope:
-                return {"status": "pending"} if (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM)) else None
+                return {"status": "pending"} if (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM)) else None
             if not today_ev:
                 return {"status": "pending"}
             det = today_ev["accounts"].get(r["account_id"])
@@ -773,7 +787,7 @@ def build_overview(conn) -> dict:
             return {"status": det.get("status"), "credit": det.get("credit"),
                     "message": det.get("message"), "at": det.get("at")}
 
-        direct = plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM) or plat in trae.PLATFORMS
+        direct = plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM) or plat in trae.PLATFORMS
         acct_view.append({
             "platform": plat, "label": label(plat), "count": len(rows),
             "checkin_supported": bool(scope) or direct,

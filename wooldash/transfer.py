@@ -403,12 +403,16 @@ def _match_selected_accounts(platform: str, items: list[dict], ids) -> list[dict
 
 
 def _direct_accounts(platform: str, force: bool = True, source: str = "local") -> list[dict]:
-    """读取 WorkBuddy / WorkBuddy Code / MiniMax Code / 商汤小浣熊的候选导入账号。
+    """读取 WorkBuddy / WorkBuddy Code / MiniMax Code / 商汤小浣熊 / 豆包的候选导入账号。
 
-    WorkBuddy 系与商汤小浣熊默认只读官方客户端本地登录；source="cockpit" 时仅 WorkBuddy / MiniMax
+    WorkBuddy 系与商汤小浣熊、豆包默认只读官方客户端本地登录；source="cockpit" 时仅 WorkBuddy / MiniMax
     按需读取 Cockpit 文件供一次性导入。
     """
-    from . import mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    from . import doubao as doubao_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    if platform == doubao_mod.PLATFORM:
+        if source != "local":
+            return []
+        return doubao_mod.read_local_accounts(force=force)
     if platform == xhx_mod.PLATFORM:
         if source != "local":
             return []
@@ -425,7 +429,9 @@ def _direct_accounts(platform: str, force: bool = True, source: str = "local") -
 
 
 def _direct_dir(platform: str, source: str = "local") -> str:
-    from . import mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    from . import doubao as doubao_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    if platform == doubao_mod.PLATFORM:
+        return doubao_mod.local_auth_dir() if source == "local" else ""
     if platform == xhx_mod.PLATFORM:
         return xhx_mod.local_auth_dir() if source == "local" else ""
     if platform == mm_mod.PLATFORM:
@@ -438,9 +444,9 @@ def _direct_dir(platform: str, source: str = "local") -> str:
 
 
 def _list_importable_direct(conn: sqlite3.Connection, platform: str, info: dict) -> dict:
-    from . import mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod, store
+    from . import doubao as doubao_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod, store
     if not (platform == mm_mod.PLATFORM or platform in wb_mod.SUPPORTED
-            or platform == xhx_mod.PLATFORM):
+            or platform == xhx_mod.PLATFORM or platform == doubao_mod.PLATFORM):
         return info
     now = int(time.time())
     source = info.get("source") or "local"
@@ -448,7 +454,8 @@ def _list_importable_direct(conn: sqlite3.Connection, platform: str, info: dict)
     info["supported"] = (source == "cockpit" and platform in (mm_mod.PLATFORM, *wb_mod.SUPPORTED)) \
         or platform in wb_mod.SUPPORTED \
         or platform == mm_mod.PLATFORM \
-        or (platform == xhx_mod.PLATFORM and source == "local")
+        or (platform == xhx_mod.PLATFORM and source == "local") \
+        or (platform == doubao_mod.PLATFORM and source == "local")
     if not info["supported"]:
         info["dir"] = ""
         info["key_found"] = False
@@ -457,6 +464,8 @@ def _list_importable_direct(conn: sqlite3.Connection, platform: str, info: dict)
     info["dir"] = _direct_dir(platform, source)
     if platform == xhx_mod.PLATFORM:
         info["dir"] = xhx_mod.local_auth_dir()
+    if platform == doubao_mod.PLATFORM:
+        info["dir"] = doubao_mod.local_auth_dir()
     if source == "local" and platform in wb_mod.SUPPORTED:
         dirs = []
         for auth_path in wb_mod._local_auth_paths(platform):
@@ -493,6 +502,17 @@ def _list_importable_direct(conn: sqlite3.Connection, platform: str, info: dict)
                     live_by_uid[wb_mod.identity_dedupe_key(uid, eid)] = a
         except Exception:
             live_by_uid = {}
+    elif platform == doubao_mod.PLATFORM:
+        try:
+            for a in doubao_mod.read_accounts(force=True):
+                uid = str(a.get("uid") or "")
+                keys = [str(a.get("id") or ""), str(a.get("account_id") or ""),
+                        uid, str(a.get("dedupe_key") or "")]
+                for k in keys:
+                    if k and k not in live_by_uid:
+                        live_by_uid[k] = a
+        except Exception:
+            live_by_uid = {}
     elif platform == mm_mod.PLATFORM:
         try:
             for a in mm_mod.read_accounts(force=True):
@@ -525,6 +545,8 @@ def _list_importable_direct(conn: sqlite3.Connection, platform: str, info: dict)
         if platform in wb_mod.SUPPORTED:
             live_key = wb_mod.identity_dedupe_key(uid, wb_mod.account_identity(a)[1])
             ex = existing.get(aid) or live_by_uid.get(live_key)
+        elif platform == doubao_mod.PLATFORM:
+            ex = existing.get(aid) or live_by_uid.get(uid) or live_by_uid.get(aid)
         else:
             ex = existing.get(aid) or live_by_uid.get(uid)
         if platform == xhx_mod.PLATFORM and ex:
@@ -904,12 +926,14 @@ def _direct_cockpit_import(conn: sqlite3.Connection, platform: str, raw: list[di
 
 def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | None = None,
                    source: str = "local") -> dict:
-    from . import mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod, store
+    from . import doubao as doubao_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod, store
     if not (platform == mm_mod.PLATFORM or platform in wb_mod.SUPPORTED
-            or platform == xhx_mod.PLATFORM):
+            or platform == xhx_mod.PLATFORM or platform == doubao_mod.PLATFORM):
         return {"ok": False, "error": "该平台暂不支持导入账号"}
     if platform == xhx_mod.PLATFORM and source != "local":
         return {"ok": False, "error": "商汤小浣熊请从本机读取导入"}
+    if platform == doubao_mod.PLATFORM and source != "local":
+        return {"ok": False, "error": "豆包请从本机豆包电脑版读取导入"}
     if source == "cockpit" and (platform in wb_mod.SUPPORTED or platform == mm_mod.PLATFORM):
         raw = (wb_mod.read_cockpit_accounts(platform, force=True) if platform in wb_mod.SUPPORTED
                else mm_mod.read_cockpit_accounts(force=True))
@@ -1067,7 +1091,7 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
             changed_local = True
         if changed_local:
             wb_mod.clear_cache(platform)
-    if platform in (mm_mod.PLATFORM, xhx_mod.PLATFORM) and source != "cockpit":
+    if platform in (mm_mod.PLATFORM, xhx_mod.PLATFORM, doubao_mod.PLATFORM) and source != "cockpit":
         existing_rows = store.imported_accounts(conn, platform)
         for a in picked:
             uid = str(a.get("uid") or "")
@@ -1087,6 +1111,16 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
                                 if (xhx_mod._jwt_subject(r.get("access_token") or "")
                                     or xhx_mod._jwt_subject(r.get("refresh_token") or "")) == subj),
                                None)
+            if old is None and platform == doubao_mod.PLATFORM:
+                a_extra = a.get("extra") if isinstance(a.get("extra"), dict) else {}
+                ck = str(a_extra.get("cookie_key") or "")
+                cu = str(a_extra.get("cookie_uid") or "")
+                if ck or cu:
+                    old = next((r for r in existing_rows
+                                if isinstance(r.get("extra"), dict)
+                                and ((ck and str(r["extra"].get("cookie_key") or "") == ck)
+                                     or (cu and str(r["extra"].get("cookie_uid") or "") == cu))),
+                               None)
             rexp = int(a.get("refresh_expires_at") or 0)
             if not rexp and old:
                 rexp = int(old.get("refresh_expires_at") or 0)
@@ -1095,6 +1129,13 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
             if src not in ("local", "web", "json", "imported"):
                 src = "local"
             extra.update({"region": a.get("region") or "cn", "source": src})
+            if platform == doubao_mod.PLATFORM:
+                a_extra = a.get("extra") if isinstance(a.get("extra"), dict) else {}
+                for key in ("cookie_key", "cookie_uid", "profile", "profile_label",
+                            "profile_raw", "avatar", "sec_user_id", "uid_tt_hash"):
+                    val = a_extra.get(key)
+                    if val is not None and val != "":
+                        extra[key] = val
             if platform == mm_mod.PLATFORM:
                 incoming_extra = a.get("extra") if isinstance(a.get("extra"), dict) else {}
                 extra.update({k: v for k, v in incoming_extra.items() if v is not None})
@@ -1121,6 +1162,26 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
                     save_aid = t_aid if (t_aid and t_aid != subj) else (aid or t_aid or uid)
                     save_uid = t_uid if (t_uid and t_uid != subj) else (uid or t_uid or save_aid)
                     save_dedupe = str(old.get("dedupe_key") or save_dedupe)
+            if platform == doubao_mod.PLATFORM:
+                old_uid = str((old or {}).get("uid") or (old or {}).get("account_id") or "")
+                if doubao_mod._is_fallback_uid(uid) and old_uid:
+                    save_uid = old_uid
+                    save_aid = str((old or {}).get("account_id") or old_uid)
+                    save_dedupe = str((old or {}).get("dedupe_key") or save_dedupe)
+                elif not doubao_mod._is_fallback_uid(uid) and uid:
+                    save_uid = uid
+                    save_aid = aid or uid
+                    # 已有导入行时保留其 dedupe_key，避免升级为真实 UID 时新增一行而非覆盖原行。
+                    if old is None:
+                        save_dedupe = uid
+                a_name = str(a.get("name") or "")
+                a_label = str((a.get("extra") or {}).get("profile_label") or "") if isinstance(a.get("extra"), dict) else ""
+                old_name = str((old or {}).get("name") or "")
+                old_label = (str((old or {}).get("extra", {}).get("profile_label") or "")
+                             if isinstance((old or {}).get("extra"), dict) else "")
+                if (a_name in ("", uid, aid, old_uid, a_label, "豆包账号")
+                        and old_name and old_name not in ("", old_uid, aid, str(old_label or ""), "豆包账号")):
+                    save_name = old_name
             store.save_imported_account(conn, platform, {
                 "dedupe_key": save_dedupe,
                 "account_id": save_aid,
@@ -1148,6 +1209,8 @@ def _import_direct(conn: sqlite3.Connection, platform: str, ids: list[str] | Non
                                             "uid": uid})
                 except Exception:
                     pass
+        elif platform == doubao_mod.PLATFORM:
+            doubao_mod.clear_cache()
         else:
             xhx_mod.clear_cache()
     before = {r["account_id"] for r in (store.load_accounts(conn).get(platform) or [])}
@@ -1440,7 +1503,17 @@ def _import_payload_direct(conn: sqlite3.Connection, platform: str, items: list)
 def import_payload(conn: sqlite3.Connection, platform: str, obj) -> dict:
     """导入导出的 JSON（支持本工具格式、cockpit 风格账号数组与原始 TRAE storage.json）。"""
     if platform not in trae.PLATFORMS:
-        from . import mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+        from . import doubao as doubao_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+        if platform == doubao_mod.PLATFORM:
+            if isinstance(obj, str):
+                _items = [obj]
+            elif isinstance(obj, dict):
+                _items = obj.get("accounts") if isinstance(obj.get("accounts"), list) else [obj]
+            elif isinstance(obj, list):
+                _items = obj
+            else:
+                _items = []
+            return _import_payload_doubao(conn, _items)
         if isinstance(obj, dict):
             _items = obj.get("accounts") if isinstance(obj.get("accounts"), list) else [obj]
         elif isinstance(obj, list):
@@ -1699,6 +1772,163 @@ def _import_payload_xiaohuanxiong(conn: sqlite3.Connection, items: list) -> dict
             "kept": kept, "skipped": skipped, "results": results, "quota_summary": quota_summary}
 
 
+def _import_payload_doubao(conn: sqlite3.Connection, items: list) -> dict:
+    """JSON 导入豆包 Cookie（支持 TokenDeck 导出、Cookie 数组、Cookie 头字符串）。"""
+    from . import doubao as doubao_mod, store
+    now_ts = int(time.time())
+    results: list[dict] = []
+    imported = updated = kept = skipped = 0
+    after_items: list[dict] = []
+    by_key: dict[str, dict] = {}
+
+    def _index_row(row: dict) -> None:
+        for k in ("dedupe_key", "account_id", "uid"):
+            if row.get(k):
+                by_key.setdefault(str(row[k]), row)
+        extra = row.get("extra")
+        if isinstance(extra, str):
+            try:
+                extra = json.loads(extra or "{}")
+            except (TypeError, ValueError):
+                extra = {}
+        if isinstance(extra, dict):
+            if extra.get("cookie_key"):
+                by_key.setdefault("ck:" + str(extra["cookie_key"]), row)
+            if extra.get("cookie_uid"):
+                by_key.setdefault("cu:" + str(extra["cookie_uid"]), row)
+
+    for row in store.imported_accounts(conn, doubao_mod.PLATFORM):
+        _index_row(row)
+
+    def _rank(acc: dict) -> tuple:
+        cookies = doubao_mod.parse_cookie_header(acc.get("access_token") or "")
+        exp = int(acc.get("expires_at") or 0)
+        live = 1 if (not exp or exp > now_ts) else 0
+        real = 0 if doubao_mod._is_fallback_uid(acc.get("uid")) else 1
+        return (live, real, exp, 1 if cookies.get("sessionid") else 0)
+
+    for raw in items:
+        source = "json"
+        if isinstance(raw, dict):
+            src = str(raw.get("source") or "json")
+            if src in ("local", "web", "json", "imported"):
+                source = src
+        acc = doubao_mod.parse_token_input(raw, source=source)
+        if not acc:
+            skipped += 1
+            results.append({"id": "", "uid": "", "name": "", "action": "skipped",
+                            "error": "缺少可用的豆包 Cookie（需要 sessionid 等登录 Cookie）"})
+            continue
+        if doubao_mod._is_fallback_uid(acc.get("uid")) or not acc.get("name"):
+            try:
+                acc = doubao_mod.enrich_account(acc, timeout=6)
+            except Exception:
+                pass
+        uid = str(acc.get("uid") or "")
+        aid = str(acc.get("account_id") or uid)
+        extra_in = acc.get("extra") if isinstance(acc.get("extra"), dict) else {}
+        ck = str(extra_in.get("cookie_key") or "")
+        cu = str(extra_in.get("cookie_uid") or "")
+        old = (by_key.get(uid) or by_key.get(aid)
+               or (by_key.get("ck:" + ck) if ck else None)
+               or (by_key.get("cu:" + cu) if cu else None))
+        old_extra = (old or {}).get("extra") if isinstance((old or {}).get("extra"), dict) else {}
+        old_uid = str((old or {}).get("uid") or (old or {}).get("account_id") or "")
+        old_header = str((old or {}).get("access_token") or "")
+        if old and old_header == str(acc.get("access_token") or "") and old_uid == uid:
+            kept += 1
+            results.append({"id": str(old.get("account_id") or aid), "uid": old_uid or uid,
+                            "name": (old or {}).get("name") or acc.get("name") or uid,
+                            "action": "kept"})
+            continue
+        if old and _rank(old) > _rank(acc):
+            kept += 1
+            results.append({"id": str(old.get("account_id") or aid), "uid": old_uid or uid,
+                            "name": (old or {}).get("name") or acc.get("name") or uid,
+                            "action": "kept"})
+            continue
+        extra = dict(old_extra)
+        extra.update({k: v for k, v in extra_in.items() if v not in (None, "")})
+        extra.setdefault("region", "cn")
+        extra["source"] = source
+        real_new = not doubao_mod._is_fallback_uid(uid)
+        if real_new:
+            save_uid = uid
+            save_aid = aid or uid
+            # 已有导入行时沿用其 dedupe_key，确保 upsert 覆盖原行而不是新增重复行。
+            save_dedupe = (str(old.get("dedupe_key")) if old and old.get("dedupe_key") else uid)
+        elif old and old_uid:
+            save_uid = old_uid
+            save_aid = str(old.get("account_id") or old_uid)
+            save_dedupe = str(old.get("dedupe_key") or save_aid)
+        else:
+            save_uid = uid
+            save_aid = aid or uid
+            save_dedupe = str((old or {}).get("dedupe_key") or save_aid)
+        acc_name = str(acc.get("name") or "")
+        old_name = str((old or {}).get("name") or "")
+        a_label = str(extra_in.get("profile_label") or "")
+        old_label = str(old_extra.get("profile_label") or "")
+        if (acc_name in ("", uid, aid, a_label, "豆包账号")
+                and old_name and old_name not in ("", old_uid, old_label, "豆包账号")):
+            save_name = old_name
+        else:
+            save_name = acc_name or old_name or a_label or "豆包账号"
+        saved = {
+            "dedupe_key": save_dedupe,
+            "account_id": save_aid,
+            "uid": save_uid,
+            "name": save_name,
+            "email": acc.get("email") or (old or {}).get("email") or "",
+            "access_token": acc.get("access_token") or "",
+            "refresh_token": "",
+            "token_type": "Cookie",
+            "expires_at": int(acc.get("expires_at") or 0),
+            "refresh_expires_at": 0,
+            "extra": extra,
+        }
+        store.save_imported_account(conn, doubao_mod.PLATFORM, saved)
+        row = {"account_id": save_aid, "dedupe_key": save_dedupe, "uid": save_uid,
+               "name": save_name, "email": saved["email"],
+               "access_token": saved["access_token"], "expires_at": saved["expires_at"],
+               "extra": extra}
+        if old:
+            old.update(row)
+            for k in (save_dedupe, save_aid, save_uid):
+                if k:
+                    by_key[k] = old
+            if ck:
+                by_key["ck:" + ck] = old
+            if cu:
+                by_key["cu:" + cu] = old
+            updated += 1
+            action = "updated"
+        else:
+            _index_row(row)
+            for k in (save_dedupe, save_aid, save_uid):
+                if k:
+                    by_key[k] = row
+            imported += 1
+            action = "imported"
+        results.append({"id": save_aid, "uid": save_uid, "name": save_name, "action": action})
+        after_items.append(saved)
+    if not after_items and not kept:
+        return {"ok": False,
+                "error": "没有解析到有效账号：需要包含豆包 Cookie（sessionid 等）或本工具导出的账号 JSON",
+                "results": results, "imported": 0, "updated": 0, "kept": 0,
+                "platform": doubao_mod.PLATFORM}
+    if not after_items:
+        return {"ok": True, "platform": doubao_mod.PLATFORM, "imported": imported,
+                "updated": updated, "kept": kept, "skipped": skipped, "results": results,
+                "quota_summary": {"refreshed": False, "accounts": 0, "available": 0,
+                                  "invalid": 0, "failed": 0}}
+    doubao_mod.clear_cache()
+    quota_summary = _refresh_direct_after_import(conn, doubao_mod.PLATFORM)
+    return {"ok": True, "platform": doubao_mod.PLATFORM, "imported": imported,
+            "updated": updated, "kept": kept, "skipped": skipped, "results": results,
+            "quota_summary": quota_summary}
+
+
 def _export_item_keys(item: dict) -> set[str]:
     return {str(item.get("id") or "").strip(), str(item.get("uid") or "").strip()} - {""}
 
@@ -1812,7 +2042,37 @@ def export_accounts(conn: sqlite3.Connection, platform: str, ids=None) -> dict:
                 "platform": platform, "json": json.dumps(doc, ensure_ascii=False, indent=2),
                 **report}
     # 非托管平台：导出可重新导入的完整账号（含登录凭据）；其它未适配平台导出额度快照
-    from . import mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    from . import doubao as doubao_mod, mm as mm_mod, wb as wb_mod, xiaohuanxiong as xhx_mod
+    if platform == doubao_mod.PLATFORM:
+        accs = doubao_mod.read_accounts(force=True)
+        snap = {r["account_id"]: r for r in (store.load_accounts(conn).get(platform) or [])}
+        items = []
+        for a in accs:
+            aid = a.get("id") or a.get("uid") or ""
+            q = (snap.get(aid) or {}).get("quota") or {}
+            extra = a.get("extra") if isinstance(a.get("extra"), dict) else {}
+            item = {
+                "kind": "doubao", "platform": platform, "id": aid,
+                "uid": a.get("uid") or aid, "name": a.get("name") or aid,
+                "email": a.get("email") or "",
+                "access_token": a.get("access_token") or "",
+                "refresh_token": "",
+                "token_type": "Cookie",
+                "source": a.get("source") or "local",
+                "expires_at": int(a.get("expires_at") or 0),
+                "refresh_expires_at": 0,
+                "remaining": q.get("remaining"), "total": q.get("total"),
+                "next_expiry": q.get("next_expiry") or "",
+            }
+            if isinstance(extra.get("profile_raw"), dict):
+                item["profile_raw"] = extra["profile_raw"]
+            items.append(item)
+        items, report = _filter_export_items(items, ids)
+        doc = {"format": "tokenwool-accounts-v1", "exported_at": now_iso, "platform": platform,
+               "platform_label": "豆包", "count": len(items), "accounts": items}
+        return {"filename": _export_filename(platform), "count": len(items), "sensitive": True,
+                "platform": platform, "json": json.dumps(doc, ensure_ascii=False, indent=2),
+                **report}
     if platform == xhx_mod.PLATFORM:
         accs = xhx_mod.read_accounts(force=True)
         snap = {r["account_id"]: r for r in (store.load_accounts(conn).get(platform) or [])}

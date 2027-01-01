@@ -28,6 +28,7 @@ PLATFORM_APPS = {
     "qoder_cn": (["Qoder CN.app", "Qoder IDE.app", "Qoder.app"], "https://qoder.cn/"),
     "minimaxcode": (["MiniMax Code.app", "MiniMax.app"], "https://agent.minimax.cn/"),
     "xiaohuanxiong": (["商汤小浣熊.app", "办公小浣熊.app", "小浣熊.app", "Raccoon.app", "RaccoonWork.app"], "https://xiaohuanxiong.com/work"),
+    "doubao": (["Doubao.app", "豆包.app"], "https://www.doubao.com/"),
     "unisound": (["Unisound.app", "云知声.app"], "https://www.unisound.com/"),
     "phanthywork": (["PhanthyWork.app", "Phanthy.app"], "https://code.phanthy.com/"),
     "haimian": (["海绵音乐.app", "Haimian.app"], ""),

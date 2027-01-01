@@ -20,13 +20,14 @@ EXPECTED_PLATFORMS = {
     "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
     "minimaxcode",
     "xiaohuanxiong",
+    "doubao",
 }
-EXPECTED_FAMILIES = ["trae_cn", "workbuddy", "minimaxcode", "xiaohuanxiong"]
+EXPECTED_FAMILIES = ["trae_cn", "workbuddy", "minimaxcode", "xiaohuanxiong", "doubao"]
 
 
 class PlatformRegistryTests(unittest.TestCase):
     def test_four_families_seven_platforms(self) -> None:
-        self.assertEqual(len(report.CONNECTED_FAMILIES), 4)
+        self.assertEqual(len(report.CONNECTED_FAMILIES), 5)
         self.assertEqual([f["id"] for f in report.CONNECTED_FAMILIES], EXPECTED_FAMILIES)
         family_platforms = {p for f in report.CONNECTED_FAMILIES for p in f["platforms"]}
         self.assertEqual(family_platforms, EXPECTED_PLATFORMS)

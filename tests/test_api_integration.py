@@ -1,4 +1,4 @@
-"""端到端 API 与跨平台 JSON 导入/导出集成测试（4 个平台家族 / 7 个平台端）。"""
+"""端到端 API 与跨平台 JSON 导入/导出集成测试（5 个平台家族 / 11 个平台端）。"""
 from __future__ import annotations
 
 import http.client
@@ -13,12 +13,12 @@ try:
 except ImportError:
     import _support
 
-from wooldash import accounts, instances, mm_oauth, scheduler, server, store, transfer, xiaohuanxiong
+from wooldash import accounts, doubao, instances, mm_oauth, scheduler, server, store, transfer, xiaohuanxiong
 
 PLATFORMS = (
     "trae_cn", "trae_solo_cn", "trae", "trae_solo",
     "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
-    "minimaxcode", "xiaohuanxiong",
+    "minimaxcode", "xiaohuanxiong", "doubao",
 )
 
 
@@ -67,6 +67,12 @@ class ImportExportTests(_support.IsolatedCase):
         payloads["xiaohuanxiong"] = {"accounts": [{
             "id": "xhx-json-1", "uid": "xhx-json-1", "name": "XHX JSON",
             "access_token": xhx_tok, "refresh_token": "rt-xhx",
+        }]}
+        payloads["doubao"] = {"accounts": [{
+            "id": "doubao-json-1", "uid": "doubao-json-1", "name": "Doubao JSON",
+            "access_token": "sessionid=doubao-json-1; sessionid_ss=doubao-json-1; "
+                            "sid_guard=doubao-json-1|1; uid_tt=uid-doubao-1",
+            "expires_at": future, "source": "json",
         }]}
 
         conn = store.connect()
@@ -447,6 +453,72 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
         status, _ = self._req("POST", "/api/xhx/claim/request",
                               {"key": key, "path": "/api/web/points/v2/daily-claim"}, auth=False)
         self.assertEqual(status, 403)
+
+    def test_doubao_api_endpoints(self) -> None:
+        def fake_refresh(conn, platform):
+            rows = store.imported_accounts(conn, platform)
+            store.save_accounts(
+                conn, platform,
+                [{"id": r["account_id"], "name": r["name"], "plan": "免费体验", "tags": []} for r in rows],
+                {r["account_id"]: {"status": "available", "remaining": 10, "total": 20} for r in rows},
+            )
+            return {"refreshed": False, "accounts": len(rows)}
+
+        cookie = "sessionid=doubao-http; sessionid_ss=doubao-http; sid_guard=doubao-http|1; uid_tt=uid-http"
+        with mock.patch.object(transfer, "_refresh_direct_after_import", side_effect=fake_refresh):
+            code, raw = self._req("POST", "/api/import/json", {
+                "platform": "doubao",
+                "text": json.dumps({"id": "d1", "uid": "d1", "name": "Doubao HTTP",
+                                    "access_token": cookie}),
+            })
+            self.assertEqual(code, 200, raw.decode("utf-8", errors="replace"))
+            self.assertEqual(json.loads(raw).get("imported"), 1)
+            # 直接粘贴 Cookie 字符串也支持（身份解析由豆包资料接口补全）
+            with mock.patch.object(doubao, "enrich_account",
+                                   side_effect=lambda a, **kw: {**a, "uid": "d2", "id": "d2", "name": "Raw"}):
+                code, raw = self._req("POST", "/api/import/json", {
+                    "platform": "doubao",
+                    "text": "sessionid=doubao-raw; uid_tt=uid-raw",
+                })
+            self.assertEqual(code, 200, raw.decode("utf-8", errors="replace"))
+            self.assertEqual(json.loads(raw).get("imported"), 1)
+
+        code, raw = self._req("GET", "/api/checkin/config?platform=doubao")
+        self.assertEqual(code, 200)
+        cfg = json.loads(raw)
+        self.assertFalse(cfg["enabled"])
+        self.assertEqual(cfg["window_start"], 360)
+        self.assertEqual(cfg["window_end"], 720)
+
+        acc = {"id": "d1", "uid": "d1", "name": "Doubao HTTP", "access_token": cookie}
+        quota_raw = {
+            "accountId": "d1", "platform": "doubao",
+            "quota": {"data": {"remainingCredits": 300, "totalCredits": 400, "packages": []},
+                      "status": "available", "updatedAt": int(time.time())},
+        }
+        with mock.patch.object(doubao, "find_account", return_value=acc), \
+                mock.patch.object(doubao, "quota", return_value=quota_raw), \
+                mock.patch.object(doubao, "status_for", return_value={
+                    "ok": True, "active": True, "today_checked_in": False, "status": "active"}):
+            code, raw = self._req("POST", "/api/ro/refresh", {"platform": "doubao", "account_id": "d1"})
+        self.assertEqual(code, 200, raw.decode("utf-8", errors="replace"))
+        self.assertEqual(json.loads(raw).get("remaining"), 300)
+
+        with mock.patch.object(doubao, "checkin_account", return_value={
+                "ok": True, "status": "success", "active": True, "today_checked_in": True,
+                "credit": 200, "message": "签到成功 +200 额度"}) as claim, \
+                mock.patch.object(doubao, "quota", return_value=quota_raw):
+            code, raw = self._req("POST", "/api/ro/checkin", {"platform": "doubao", "account_id": "d1"})
+            self.assertEqual(code, 200, raw.decode("utf-8", errors="replace"))
+            self.assertEqual(json.loads(raw).get("status"), "success")
+            code, raw = self._req("POST", "/api/ro/checkin", {"platform": "doubao", "account_id": "d1"})
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(raw).get("skipped"))
+            self.assertEqual(claim.call_count, 1)
+
+        code, raw = self._req("POST", "/api/accounts/refresh-token", {"platform": "doubao"})
+        self.assertEqual(code, 400)
+        self.assertIn("Cookie", json.loads(raw).get("error", ""))
 
     def test_import_export_via_http(self) -> None:
         with mock.patch.object(transfer, "_refresh_after_import", return_value={}):

@@ -51,6 +51,18 @@ class WindowsShellTests(unittest.TestCase):
         finally:
             sock.close()
 
+    def test_free_port_clamps_high_ephemeral_range(self) -> None:
+        self.assertFalse(windows_app._port_in_use(65536))
+        self.assertFalse(windows_app._port_in_use(-1))
+        with mock.patch.object(windows_app, "_port_in_use", return_value=False), \
+                mock.patch.object(windows_app.socket, "socket") as sock_cls:
+            sock_cls.return_value.__enter__.return_value = mock.MagicMock()
+            self.assertEqual(windows_app.free_port(65530, 10), 65530)
+        with mock.patch.object(windows_app, "_port_in_use", return_value=False), \
+                mock.patch.object(windows_app.socket, "socket") as sock_cls:
+            sock_cls.return_value.__enter__.return_value = mock.MagicMock()
+            self.assertEqual(windows_app.free_port(65536, 10), 65535)
+
     def test_webview2_probe_and_server_alive_false(self) -> None:
         self.assertIsInstance(windows_app.webview2_runtime_present(), bool)
         if os.name != "nt":

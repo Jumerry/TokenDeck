@@ -25,6 +25,8 @@ if ROOT not in sys.path:
 _TMP = tempfile.mkdtemp(prefix="tokendeck-smoke-")
 os.environ["WOOL_DATA_DIR"] = _TMP
 os.environ["WOOL_ALLOW_REBIND_WHILE_RUNNING"] = "1"
+# 隔离本机豆包 Cookie 库，避免冒烟测试触发真实 Keychain / 客户端数据读取
+os.environ["DOUBAO_USER_DATA_DIR"] = os.path.join(_TMP, "missing-doubao")
 
 from wooldash import apps, ospaths, sessions, sslctx, store, trae, wb  # noqa: E402
 

@@ -38,7 +38,7 @@
 
 ## 🔌 已接入平台
 
-当前已接入 **4 个平台家族 / 7 个平台端**：
+当前已接入 **5 个平台家族 / 11 个平台端**：
 
 | 平台家族 | 端 / ID | 账号来源 | 每日签到 | 额度 / 积分 | 会员标识 | 失效重授权 |
 |---|---|---|:---:|:---:|:---:|:---:|
@@ -46,9 +46,10 @@
 | **WorkBuddy 系列** | `workbuddy` · `workbuddy_ai` · `codebuddy_cn` · `codebuddy` | 官方客户端共享登录文件（只读，兼容新版加密登录字段）+ OAuth / JSON / 国内版互转 | ✅ | ✅ 逐条资源到期 | ✅ | ✅ |
 | **MiniMax Code** | `minimaxcode` | 官方设备码授权、粘贴 access token、本机 `auth.json` 只读导入、Cockpit / JSON 导入、多实例 | ✅ | ✅ 额度包明细 / 分页积分包 / 临期积分 | ✅ | ✅ |
 | **商汤小浣熊** | `xiaohuanxiong` | 官方网页授权（loopback 回调）、桌面端 `auth.json` / 浏览器 Cookie 只读、JSON 导入 | ⚠️ 官方验证码手动领取页（可自动打开） | ✅ 积分余额与时效 | ✅ | ✅ |
+| **豆包** | `doubao` | 本机豆包电脑版 Cookie 只读导入、JSON / Cookie 字符串导入 | ✅ 每日签到（体验额度） | ✅ 体验额度与到期明细 | ✅ | ❌（重新登录客户端后重新导入） |
 
 - **WorkBuddy 新版客户端兼容**：官方桌面端 5.6+ 会将本地登录字段加密为 `$wbEncrypted` 信封，本工具从已安装客户端只读派生内存密钥（不落盘、不改写官方文件）解密读取；同时兼容嵌套/旧版扁平会话、企业租户请求头、按日切片额度与 `CycleResetTime` 重置时间。
-- **桌面端账号切换**：`workbuddy` / `workbuddy_ai`、`minimaxcode`、`codebuddy_cn` / `codebuddy`、`trae_cn` 的账号卡片没有独立切号按钮——直接点该账号卡片的「打开」按钮，默认先切换本机客户端到该账号再启动（`POST /api/accounts/switch`）；当前使用的账号则直接打开客户端。统一对齐 Cockpit 显式切号流程：先校验目标凭据（过期先续期），关闭并重启客户端、备份后按各客户端加密格式写入登录态（WorkBuddy `$wbEncrypted`、MiniMax `auth.json` 记录与 generation、CodeBuddy `state.vscdb` safeStorage 与共享登录文件、TRAE `iCubeAuthInfo` `tc` 信封加密），写入后回读复核、失败自动回滚；WorkBuddy 四端切换还按设置迁移本地会话。商汤小浣熊（浏览器 Cookie）暂无上游切号实现，接口返回明确提示，「打开」按钮只打开客户端、不执行切号。
+- **桌面端账号切换**：`workbuddy` / `workbuddy_ai`、`minimaxcode`、`codebuddy_cn` / `codebuddy`、`trae_cn` 的账号卡片没有独立切号按钮——直接点该账号卡片的「打开」按钮，默认先切换本机客户端到该账号再启动（`POST /api/accounts/switch`）；当前使用的账号则直接打开客户端。统一对齐 Cockpit 显式切号流程：先校验目标凭据（过期先续期），关闭并重启客户端、备份后按各客户端加密格式写入登录态（WorkBuddy `$wbEncrypted`、MiniMax `auth.json` 记录与 generation、CodeBuddy `state.vscdb` safeStorage 与共享登录文件、TRAE `iCubeAuthInfo` `tc` 信封加密），写入后回读复核、失败自动回滚；WorkBuddy 四端切换还按设置迁移本地会话。商汤小浣熊（浏览器 Cookie）与豆包（桌面端 Cookie）暂无上游切号实现，接口返回明确提示，「打开」按钮只打开客户端、不执行切号。
 
 - **Cockpit Tools（可选）**：仅用于一次性导入账号、补全签到历史；默认运行时不依赖 Cockpit CLI，也不改写其任何文件。
 - 待接入占位（仅保留官网 / 应用入口）：云知声、PhanthyWork、海绵音乐、秒悟、魔搭社区。
@@ -73,13 +74,13 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | 命令 | 说明 |
 |---|---|
 | `./wool sync` | 刷新已接入平台的账号列表 |
-| `./wool sync --quota` | 顺带刷新配额（TRAE / WorkBuddy / MiniMax / 商汤小浣熊） |
+| `./wool sync --quota` | 顺带刷新配额（TRAE / WorkBuddy / MiniMax / 商汤小浣熊 / 豆包） |
 | `./wool sync --refresh` | 强制实时刷新配额（较慢，自动包含 `--quota`） |
 | `./wool quota` | 查看各平台账号额度水位 |
 | `./wool digest` | 输出账号与签到文字摘要，适合接入通知机器人 |
 | `./wool serve --port 8765` | 启动本地看板（仅监听 `127.0.0.1`） |
 | `./wool doctor` | 环境与数据自检 |
-| `python -m unittest discover -s tests -v` | 全量自动化测试（4 平台 / 7 端、兼容性、桌面自动更新与本机安全，536 个用例） |
+| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 11 端、兼容性、桌面自动更新与本机安全，567 个用例） |
 | `python scripts/compat_smoke.py` | 跨平台兼容性冒烟测试（macOS / Windows / Linux 通用，零依赖，36 项检查） |
 
 ### 3. 环境变量
@@ -94,7 +95,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | `TOKENDECK_BROWSER` | Windows：设为 `1` 强制使用系统浏览器模式 | — |
 | `GITHUB_TOKEN` | 检查更新时可选附带，提升 GitHub API 配额 | — |
 
-> 调试 / 测试覆盖：`TRAE_STATE_JSON`、`CODEBUDDY_CONFIG_DIR`、`MINIMAX_AUTH_JSON`、`MINIMAX_IDENTITY_JSON`、`MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR` / `DATA_DIR`（MiniMax 客户端数据根目录，多实例同样以 `--data-dir` 传入）、`MINIMAX_CLIENT_RUNNING`（`0/1` 覆盖客户端运行探测）、`XIAOHUANXIONG_AUTH_JSON` 可分别覆写对应平台的本机登录态路径，便于隔离测试；`TOKENDECK_NO_BACKGROUND=1` 只启动本地 HTTP 服务、不启动后台调度。
+> 调试 / 测试覆盖：`TRAE_STATE_JSON`、`CODEBUDDY_CONFIG_DIR`、`MINIMAX_AUTH_JSON`、`MINIMAX_IDENTITY_JSON`、`MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR` / `DATA_DIR`（MiniMax 客户端数据根目录，多实例同样以 `--data-dir` 传入）、`MINIMAX_CLIENT_RUNNING`（`0/1` 覆盖客户端运行探测）、`XIAOHUANXIONG_AUTH_JSON`、`DOUBAO_USER_DATA_DIR` / `DOUBAO_PROFILE` / `DOUBAO_CLIENT_VERSION` / `DOUBAO_PC_VERSION` 可分别覆写对应平台的本机登录态路径与豆包请求版本参数，便于隔离测试；`TOKENDECK_NO_BACKGROUND=1` 只启动本地 HTTP 服务、不启动后台调度。
 
 ## 🖥 桌面端与发布
 
@@ -161,7 +162,7 @@ flowchart LR
   subgraph Core["核心层"]
     STORE["SQLite 存储 · store.py<br/>WAL · 首次初始化 · 0600"]
     SCHED["后台调度 · scheduler.py / platform_refresh.py"]
-    PLAT["平台适配器<br/>trae · wb · mm · xiaohuanxiong"]
+    PLAT["平台适配器<br/>trae · wb · mm · xiaohuanxiong · doubao"]
     SESS["会话管理 · sessions.py / wb_session_sync.py"]
   end
 
@@ -206,15 +207,16 @@ TokenDeck/
 │   ├── store.py · report.py · accounts.py · logs.py · cli.py · version.py · updater.py
 │   ├── scheduler.py · platform_refresh.py
 │   ├── trae.py · wb.py · wb_desktop_crypto.py · oauth_login.py · mm.py · mm_oauth.py
-│   ├── local_crypto.py · xiaohuanxiong.py
+│   ├── local_crypto.py · xiaohuanxiong.py · doubao.py
 │   ├── transfer.py · convert.py · cockpit.py · apps.py
 │   ├── sessions.py · wb_session_sync.py · backup_retention.py
 │   └── ospaths.py · sslctx.py · winapi.py · aesgcm.py
 ├── scripts/compat_smoke.py  跨平台兼容性冒烟测试（36 项）
 ├── tests/                   全量自动化测试（unittest，零依赖，多系统 CI）
 │   ├── test_platforms.py    5 平台家族 / 8 平台端功能解析与签到、额度
+│   ├── test_doubao.py       豆包 Cookie 解密、签到、额度、导入导出与集成
 │   ├── test_compat_paths.py · test_compat_winapi.py  跨系统路径 / URI / DPAPI / PowerShell
-│   ├── test_server_security.py · test_api_integration.py  本地服务安全与 7 端导入导出
+│   ├── test_server_security.py · test_api_integration.py  本地服务安全与 11 端导入导出
 │   ├── test_registry_store.py · test_current_account.py  存储、总览与「当前使用」识别
 │   ├── test_sessions_infra.py · test_windows_shell.py    会话重绑、备份、调度、自动更新与 Windows 壳
 │   └── test_sslctx.py       跨平台 HTTPS 信任库回退（打包版 CA 路径失效修复）
@@ -240,14 +242,16 @@ TokenDeck/
 | [docs/平台对接与签到方法汇总.md](docs/平台对接与签到方法汇总.md) | 各平台账号来源、鉴权与续期、签到 / 领取逻辑、额度解析、会员判定、接口映射、跨平台约定与完整变更记录 |
 | [docs/MiniMax系列功能清单与实现说明.md](docs/MiniMax系列功能清单与实现说明.md) | MiniMax Code 账号、token 续期与回写、签到、额度、切号、多实例、前端与 Cockpit 对齐说明 |
 | [docs/商汤小浣熊功能清单与实现说明.md](docs/商汤小浣熊功能清单与实现说明.md) | 商汤小浣熊账号来源（网页授权 / 桌面端 / 浏览器 Cookie）、续期、积分额度与时效、每日积分验证领取页、自动签到与前端口径说明 |
+| [docs/豆包功能清单与实现说明.md](docs/豆包功能清单与实现说明.md) | 豆包（Doubao 电脑版）Cookie 登录态只读与解密、身份与当前账号识别、每日签到、体验额度与到期明细、导入导出、自动签到与边界说明 |
 | [docs/TokenDeck-三平台全量功能测试报告-20261225.md](docs/TokenDeck-三平台全量功能测试报告-20261225.md) | v0.3.0 时点 TRAE / WorkBuddy 四端 / MiniMax Code 全量功能复测快照（82 项检查点） |
 | [assets/icons/README.md](assets/icons/README.md) | 应用图标源文件、icns / ico 与导出尺寸说明 |
 | [docs/TokenDeck-五平台全量测试与多系统兼容报告-20261230.md](docs/TokenDeck-五平台全量测试与多系统兼容报告-20261230.md) | v0.4.4 历史测试快照（含当时的多系统兼容验证与 CI 说明） |
 
 ## 🧭 已知边界
 
-- **自动签到**覆盖 4 个平台家族（TRAE 国内版、WorkBuddy 四端、MiniMax Code、商汤小浣熊）；商汤小浣熊每日积分受官方验证码保护，自动任务只如实提示手动领取，并在检测到可领取时自动打开本机验证领取页（每账号每天至多一次，可在签到设置中关闭）；周 / 月类目只做提醒、手动标记或跳转。
+- **自动签到**覆盖 5 个平台家族（TRAE 国内版、WorkBuddy 四端、MiniMax Code、商汤小浣熊、豆包）；商汤小浣熊每日积分受官方验证码保护，自动任务只如实提示手动领取，并在检测到可领取时自动打开本机验证领取页（每账号每天至多一次，可在签到设置中关闭）；周 / 月类目只做提醒、手动标记或跳转。
 - **每日已领判定**：本工具签到成功记录或 Cockpit 只读历史（`success` / `already_checked`）；周 / 月类目仅支持手动勾选。
+- **豆包**：登录态来自本机豆包电脑版 Cookie（只读，不改写官方客户端文件），暂不支持自动刷新 token，失效后需重新登录客户端再导入；每日签到依赖官方活动 `pc_incentive_task_mvp_v3`，活动未开放/临时关闭（`710010702`）时按 `inactive` 可重试处理并退避；企业/工作账号可能没有每日签到任务；自动签到默认关闭，可在平台签到设置中开启；不提供切号、多实例与会话同步；不会通过浏览器自动化伪造签到请求。
 - **商汤小浣熊**：不伪造验证码、不代答；积分账单上游只保留近 3 个月，更早奖励积分按注册日估算并标注「预计到期」；仅接入积分查询与每日领取，不调用模型对话接口。
 - **WorkBuddy Code 国际版**会话支持浏览与删除，暂不支持更换工作区目录；重绑前会检测并拒绝在客户端运行时执行（请先退出客户端）。
 - **WorkBuddy 与 WorkBuddy Code 国内版互转**通过本工具凭据覆盖层实现，不改写客户端或 Cockpit 文件，互转账号跟随来源平台最新凭据。
@@ -255,7 +259,7 @@ TokenDeck/
 - **运行日志**：日志弹窗「运行日志」读取 `app-backend.log` 末尾内容（macOS 与 Windows 壳均追加写入）。
 - **自动更新**：桌面版从 0.4.6 起默认在启动后检查更新，运行期间每小时复查。0.4.5 及更早版本没有自动安装能力，必须手动安装 0.4.6 或更高版本一次，之后才能自动下载、静默安装并重新打开应用。macOS 会替换原应用，Windows 安装版会静默运行 Inno Setup，便携版会替换原目录下的运行文件。更新保留本地账号数据。安装目录不可写时需先移到可写目录，Windows 全用户安装仍可能出现系统权限提示。源码模式可在设置中查看发布页。更新及安装日志保存在数据目录 `updates/`。
 - **签名**：macOS 安装包未做 Apple Developer ID 签名 / 公证；Windows 安装包未做代码签名。
-- **Windows 验证状态**：已在 Windows 11（ARM64，Parallels 虚拟机）实机验证：全量单测 367 项（6 项平台专属跳过，含真实 DPAPI 与 PowerShell 更新助手）、`compat_smoke.py` 42/42、PyInstaller 打包后 `TokenDeck.exe --selftest` 全部通过（frozen、WebView2、后端接口），并在 WebView2 窗口实际点击验证平台总览、账号管理、设置、日志与 WorkBuddy 会话页；`--selftest` 默认使用一次性临时数据目录，不触碰用户真实数据。使用前仍可运行 `python scripts/compat_smoke.py` 与 `TokenDeck.exe --selftest`。
+- **Windows 验证状态**：已在 Windows 11（ARM64，Parallels 虚拟机，普通用户会话）实机验证（2027-01-01，豆包接入后）：全量单测 **567 项（561 通过 + 6 项平台专属跳过）**、`compat_smoke.py` **42/42**；实机验证 Windows DPAPI + AES-GCM 豆包 Cookie 解密、豆包本地 HTTP 端到端用例 **22/22**；PyInstaller 打包 `TokenDeck.exe --selftest` 全绿（frozen / WebView2 / edgechromium / `/api/ping`、`/`、`/app.js`、`/app.css`、`/api/overview` 均 200）；Inno Setup 6.7.4 生成 `TokenDeck-0.5.0-Windows-Setup.exe` 并静默安装成功，安装版 WebView2 窗口在桌面会话启动并拉起 WebView2 进程，后端 `/api/ping`、`/`、`/api/overview`（含 `doubao` 平台家族）、`/api/checkin/config?platform=doubao`、`/api/import/cockpit?platform=doubao&source=local` 响应正常；`--selftest` 默认使用一次性临时数据目录，不触碰用户真实数据。同时修复了 `windows_app.free_port` 在临时端口靠近 65535 时可能传入越界端口抛出 `OverflowError` 的边界问题（端口范围钳制，新增回归用例）。使用前仍可运行 `python scripts/compat_smoke.py` 与 `TokenDeck.exe --selftest`。
 
 ## 🙏 参考与致谢
 

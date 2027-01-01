@@ -16,13 +16,13 @@ import traceback
 from datetime import date
 
 from . import accounts as accounts_mod
-from . import mm, report, store, trae, wb, xiaohuanxiong
+from . import doubao, mm, report, store, trae, wb, xiaohuanxiong
 
 CONFIG_KEY = "platform_refresh_config"
 STATUS_KEY = "platform_refresh_status"
 
 SUPPORTED = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
-             "trae_cn", "trae_solo_cn", "trae", "trae_solo", "minimaxcode", "xiaohuanxiong")
+             "trae_cn", "trae_solo_cn", "trae", "trae_solo", "minimaxcode", "xiaohuanxiong", "doubao")
 DEFAULT_CONFIG = {"quota_minutes": 10, "account_minutes": 1}
 MIN_MINUTES = 1
 MAX_MINUTES = 7 * 24 * 60
@@ -228,7 +228,7 @@ def _status_items_summary(items: dict | None, accounts_n: int = 0) -> str:
 
 def _do_account(conn, pid: str) -> str:
     today = date.today().isoformat()
-    if pid in wb.SUPPORTED or pid in (mm.PLATFORM, xiaohuanxiong.PLATFORM):
+    if pid in wb.SUPPORTED or pid in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM):
         info = report.sync_platform(conn, pid, with_quota=False, refresh_quota=False, refresh_status=False)
         if info.get("ok") is False:
             raise RuntimeError(info.get("error")
@@ -242,18 +242,12 @@ def _do_account(conn, pid: str) -> str:
             items = res.get("items") if isinstance(res, dict) else None
             wb.persist_status(conn, pid, items or {}, today)
             return _status_items_summary(items, accounts_n)
-        if pid == xiaohuanxiong.PLATFORM:
-            sts = xiaohuanxiong.refresh_status(pid)
-            if isinstance(sts, dict) and sts.get("ok") is False:
-                raise RuntimeError(sts.get("error") or "刷新账号状态失败")
-            items = sts.get("items") if isinstance(sts, dict) else None
-            xiaohuanxiong.persist_status(conn, items or {}, today)
-            return _status_items_summary(items, accounts_n)
-        sts = mm.refresh_status(pid)
+        mod = doubao if pid == doubao.PLATFORM else (xiaohuanxiong if pid == xiaohuanxiong.PLATFORM else mm)
+        sts = mod.refresh_status(pid)
         if isinstance(sts, dict) and sts.get("ok") is False:
             raise RuntimeError(sts.get("error") or "刷新账号状态失败")
         items = sts.get("items") if isinstance(sts, dict) else None
-        mm.persist_status(conn, items or {}, today)
+        mod.persist_status(conn, items or {}, today)
         return _status_items_summary(items, accounts_n)
     if pid in trae.PLATFORMS:
         info = report.sync_platform(conn, pid, with_quota=False, refresh_quota=False)

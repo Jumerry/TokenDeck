@@ -30,7 +30,7 @@ const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_c
 const WB_PROBE_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 const INSTANCE_PLATFORMS = ["workbuddy", "codebuddy_cn", "codebuddy", ...TRAE_PLATFORMS, "minimaxcode"];
 // 可直接读取官方客户端本地登录文件的平台；其它平台的“本机账号导入”走 Cockpit 备份数据。
-const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, ...TRAE_PLATFORMS, "minimaxcode", "xiaohuanxiong"];
+const LOCAL_IMPORT_PLATFORMS = [...OAUTH_PLATFORMS, ...TRAE_PLATFORMS, "minimaxcode", "xiaohuanxiong", "doubao"];
 const COCKPIT_IMPORT_PLATFORMS = [...TRAE_PLATFORMS, "minimaxcode", ...OAUTH_PLATFORMS];
 function defaultImportSource(pid) {
   return LOCAL_IMPORT_PLATFORMS.includes(pid) ? "local" : "cockpit";
@@ -117,12 +117,14 @@ const LINK_FAMILY_META = {
   workbuddy: { icon: "cbwb", mono: "WB", color: "#0d9488" },
   minimaxcode: { icon: "minimaxcode", mono: "MM", color: "#db2777" },
   xiaohuanxiong: { icon: "xiaohuanxiong", mono: "浣", color: "#f26b1d" },
+  doubao: { icon: "doubao", mono: "豆", color: "#3a7afe" },
 };
 const LINK_FAMILIES = [
   { id: "trae_cn", label: "TRAE 系列", platforms: ["trae_cn", "trae_solo_cn", "trae", "trae_solo"] },
   { id: "workbuddy", label: "WorkBuddy 系列", platforms: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] },
   { id: "minimaxcode", label: "MiniMax Code", platforms: ["minimaxcode"] },
   { id: "xiaohuanxiong", label: "商汤小浣熊", platforms: ["xiaohuanxiong"] },
+  { id: "doubao", label: "豆包", platforms: ["doubao"] },
 ];
 function inferCardLink(it) {
   if (it.link) return it.link;
@@ -220,6 +222,7 @@ function dashLinkedFallback(ov) {
     { id: "workbuddy", label: "WorkBuddy 系列", platforms: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] },
     { id: "minimaxcode", label: "MiniMax Code", platforms: ["minimaxcode"] },
     { id: "xiaohuanxiong", label: "商汤小浣熊", platforms: ["xiaohuanxiong"] },
+    { id: "doubao", label: "豆包", platforms: ["doubao"] },
   ];
   return fams.map((f) => {
     const members = [];
@@ -401,6 +404,7 @@ const PLATFORMS_IN_SCOPE = [
   { id: "cbwb", label: "WorkBuddy", short: "WorkBuddy", mono: "WB", color: "#0d9488", ready: true, desc: "WorkBuddy / WorkBuddy Code 合并展示，可在分组内切换 WorkBuddy 国内版 / WorkBuddy 国际版 / WorkBuddy Code 国内版 / WorkBuddy Code 国际版。" },
   { id: "minimaxcode", label: "MiniMax Code", short: "MiniMax", mono: "MM", color: "#db2777", ready: true, desc: "MiniMax Code 编程助手，每日签到领积分，支持额度明细查询。" },
   { id: "xiaohuanxiong", label: "商汤小浣熊", short: "小浣熊", mono: "浣", color: "#f26b1d", ready: true, desc: "商汤小浣熊 AI 办公助手，读取本机客户端登录态，支持积分余额、每日积分状态与登录心跳。" },
+  { id: "doubao", label: "豆包", short: "豆包", mono: "豆", color: "#3a7afe", ready: true, desc: "豆包桌面端 AI 助手，读取本机客户端登录态，支持体验额度查询与每日签到。" },
   { id: "unisound", label: "云知声", short: "云知声", mono: "云", color: "#7a5af8", ready: false, desc: "云知声山海大模型编程助手。" },
   { id: "phanthywork", label: "PhanthyWork", short: "Phanthy", mono: "P", color: "#0f9d8f", ready: false, desc: "PhanthyWork AI 办公/编程助手。" },
   { id: "haimian", label: "海绵音乐", short: "海绵", mono: "海", color: "#e07b24", ready: false, desc: "海绵音乐 AI 生成额度。" },
@@ -421,6 +425,7 @@ const CONNECTED_ENDPOINTS = [
   { id: "workbuddy_ai", label: "WorkBuddy 国际版", mono: "WB", color: "#0f766e" },
   { id: "minimaxcode", label: "MiniMax Code", mono: "MM", color: "#db2777" },
   { id: "xiaohuanxiong", label: "商汤小浣熊", mono: "浣", color: "#f26b1d" },
+  { id: "doubao", label: "豆包", mono: "豆", color: "#3a7afe" },
 ];
 // 合并展示的平台家族：侧栏一个入口，分组内用 tab 切换
 const PLATFORM_FAMILY = { cbwb: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] };
@@ -439,6 +444,7 @@ const PLATFORM_ICON = {
   workbuddy: "icons/workbuddy.png", workbuddy_ai: "icons/workbuddy.png",
   minimaxcode: "icons/minimaxcode.png", qoder: "icons/qoder.png", qoder_cn: "icons/qoder_cn.png",
   xiaohuanxiong: "icons/xiaohuanxiong.png",
+  doubao: "icons/doubao.png",
   unisound: "icons/unisound.png", phanthywork: "icons/phanthywork.png",
   haimian: "icons/haimian.png", meoo: "icons/meoo.png", modelscope: "icons/modelscope.png",
 };
@@ -778,6 +784,7 @@ const PLATFORM_SITE = {
   claude_manager: "https://claude.ai/", codex: "https://chatgpt.com/codex",
   minimaxcode: "https://agent.minimax.cn/",
   xiaohuanxiong: "https://xiaohuanxiong.com/work",
+  doubao: "https://www.doubao.com/",
 };
 const RO_DETAIL_SVG = `<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>`;
 const KEY_SVG = `<svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L19 4M15.5 7.5l2.5 2.5M12.5 10.5l2 2"/></svg>`;
@@ -928,7 +935,7 @@ async function refreshPlatform(pid, btn, act) {
       if (r1 && r1.ok === false) throw new Error(r1.error || "刷新签到状态失败");
       const r2 = await api("/api/platform-refresh/run", { platform: pid, kind: "quota" });
       if (r2 && r2.ok === false) throw new Error(r2.error || "刷新额度失败");
-    } else if (pid === "minimaxcode" || pid === "xiaohuanxiong") {
+    } else if (pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "doubao") {
       const r = await api("/api/platform-refresh/run", { platform: pid, kind: "quota" });
       if (r && r.ok === false) throw new Error(r.error || "刷新失败");
     } else {
@@ -940,7 +947,7 @@ async function refreshPlatform(pid, btn, act) {
     renderDash(); renderAccounts(); renderPlatformNav(); renderCreditModal();
     const extra = `${authN ? `，${authN} 个需重新登录` : ""}${failN ? `，${failN} 个刷新失败` : ""}`;
     toast(isTraePlatform(pid) ? `已刷新 ${label} 的 ${n} 个账号积分与额度${extra}`
-      : (WB_CHECKIN_PLATFORMS.includes(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong") ? `已刷新 ${label} 的额度与签到状态` : `已刷新 ${label} 额度`);
+      : (WB_CHECKIN_PLATFORMS.includes(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "doubao") ? `已刷新 ${label} 的额度与签到状态` : `已刷新 ${label} 额度`);
   } catch (err) {
     toast("刷新失败：" + err.message);
     try {
@@ -1046,9 +1053,9 @@ async function checkinRoAccount(btn) {
         await startXhxClaim(accId, btn);
       }
     } else {
-      const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : "今日不可签到")
-        : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
-          : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
+    const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : roInactiveMsg(pid, r))
+      : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
+        : (r.credit != null ? `签到成功 +${r.credit} ${RO_CREDIT_UNIT(pid)}` : (r.message || "签到成功")));
       toast(r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`, /手动/.test(okMsg) ? 5200 : 3600);
     }
   } catch (err) {
@@ -1741,7 +1748,9 @@ function openJsonImportModal(pid) {
   const m = $("#modal-json-import"); if (!m) return;
   JSON_IMPORT_STATE = { platform: pid || "trae_cn" };
   $("#jsonimport-title").textContent = `JSON 导入 · ${meta.label}`;
-  $("#jsonimport-sub").textContent = "输入或上传之前从 TokenDeck 导出的账号 JSON";
+  $("#jsonimport-sub").textContent = pid === "doubao"
+    ? "输入或上传豆包 Cookie JSON（包含 sessionid 等），也支持直接粘贴 Cookie 字符串"
+    : "输入或上传之前从 TokenDeck 导出的账号 JSON";
   const ta = $("#jsonimport-text"), errEl = $("#jsonimport-err"), btn = $("#jsonimport-btn");
   if (ta) ta.value = "";
   if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
@@ -3127,7 +3136,13 @@ function ckModeOf(pid) {
   if (WB_CHECKIN_PLATFORMS.includes(pid)) return "wb";
   if (pid === "minimaxcode") return "mm";
   if (pid === "xiaohuanxiong") return "xhx";
+  if (pid === "doubao") return "db";
   return "none";
+}
+const RO_CREDIT_UNIT = (pid) => (pid === "doubao" ? "额度" : "积分");
+function roInactiveMsg(pid, r) {
+  if (pid === "doubao" && r && r.message) return r.message;
+  return "今日不可签到";
 }
 
 function ckAccountsFor(pid) {
@@ -3168,7 +3183,7 @@ function ckAccountsFor(pid) {
     const invalid = a.status === "invalid" || a.quota_status === "invalid" || ck.status === "invalid";
     const failed = !invalid && ["failed", "error"].includes(ck.status);
     const supported = !!a.checkin_supported;
-    const canDirect = WB_CHECKIN_PLATFORMS.includes(pid) || isTraeCnPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong";
+    const canDirect = WB_CHECKIN_PLATFORMS.includes(pid) || isTraeCnPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "doubao";
     const total = a.credit_detail?.total != null ? a.credit_detail.total : (a.remaining != null ? a.remaining : null);
     const inactive = ck.status === "inactive";
     let cls, statusTxt, statusIco;
@@ -3323,7 +3338,7 @@ async function ckRefresh(btn) {
       const r2 = await api("/api/platform-refresh/run", { platform: pid, kind: "quota" });
       if (r2 && r2.ok === false) throw new Error(r2.error || "刷新额度失败");
       toast(`已刷新 ${label} 的签到状态与额度`);
-    } else if (pid === "minimaxcode" || pid === "xiaohuanxiong") {
+    } else if (pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "doubao") {
       const r = await api("/api/platform-refresh/run", { platform: pid, kind: "quota" });
       if (r && r.ok === false) throw new Error(r.error || "刷新失败");
       toast(`已刷新 ${label} 的签到状态与额度`);
@@ -3385,9 +3400,9 @@ async function ckRowCheckin(btn) {
           await startXhxClaim(accId, btn);
         }
       } else {
-        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : "今日不可签到")
+        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : roInactiveMsg(pid, r))
           : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
-            : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
+            : (r.credit != null ? `签到成功 +${r.credit} ${RO_CREDIT_UNIT(pid)}` : (r.message || "签到成功")));
         toast(r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`, /手动/.test(okMsg) ? 5200 : 3600);
       }
     }
@@ -3453,7 +3468,7 @@ function ckhAccountInfo() {
   const failed = !invalid && ["failed", "error"].includes(ck.status);
   const inactive = !invalid && ck.status === "inactive";
   const supported = !!a.checkin_supported;
-  const canDirect = (WB_CHECKIN_PLATFORMS.includes(pid) || isTraeCnPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong") && supported && !invalid && !inactive;
+  const canDirect = (WB_CHECKIN_PLATFORMS.includes(pid) || isTraeCnPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "doubao") && supported && !invalid && !inactive;
   return {
     name: a.alias || a.name || CKH_MODAL.name || "—", sub: `${label}${cleanPlanText(a.plan) ? ` · ${cleanPlanText(a.plan)}` : ""}${a.alias && a.name ? ` · 原名称 ${a.name}` : ""}`,
     meta, ckOk: ckOk && !invalid, invalid, failed, inactive, supported, canDirect,
@@ -3561,9 +3576,9 @@ async function ckhCheckin(btn) {
           msg = "已打开小浣熊官方验证领取页，完成验证后自动刷新";
         }
       } else {
-        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : "今日不可签到")
+        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : roInactiveMsg(pid, r))
           : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
-            : (r.credit != null ? `签到成功 +${r.credit} 积分` : (r.message || "签到成功")));
+            : (r.credit != null ? `签到成功 +${r.credit} ${RO_CREDIT_UNIT(pid)}` : (r.message || "签到成功")));
         msg = r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`;
       }
     }
@@ -3588,7 +3603,7 @@ let PS_RF_SAVING = false;
 let PS_RF_PENDING = null;
 let PS_MODAL_GEN = 0;
 let PS_CK_SEQ = 0, PS_SYNC_SEQ = 0, PS_REFRESH_SEQ = 0, PS_HIDDEN_SEQ = 0, PS_INFO_SEQ = 0, PS_APPS_SEQ = 0;
-const PS_REFRESH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", ...TRAE_PLATFORMS, "minimaxcode", "xiaohuanxiong"];
+const PS_REFRESH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", ...TRAE_PLATFORMS, "minimaxcode", "xiaohuanxiong", "doubao"];
 const PS_REFRESH_PRESETS = {
   quota: [0, 1, 2, 5, 10, 15, 30, 60, 120, 360],
   account: [0, 1, 2, 5, 10, 15, 30, 60, 120, 360, 1440],
@@ -3951,6 +3966,7 @@ function platformModeInfo(pid) {
   if (WB_CHECKIN_PLATFORMS.includes(pid)) return { mode: "本地账号 · 直连（签到 / 额度）", checkin: "支持每日签到与自动签到时间段设置", badge: "已适配", ok: true };
   if (pid === "minimaxcode") return { mode: "账号直连 · 签到 / 额度", checkin: "支持每日签到、自动签到时间段设置与额度明细查询", badge: "已适配", ok: true };
   if (pid === "xiaohuanxiong") return { mode: "本机登录态 · 积分 / 签到状态", checkin: "读取小浣熊客户端登录态，支持积分余额、每日积分状态查询与登录心跳；每日积分需在官方客户端/网页完成验证领取", badge: "已适配", ok: true };
+  if (pid === "doubao") return { mode: "本机桌面端 · 额度 / 签到", checkin: "读取豆包电脑版 Cookie 登录态，支持体验额度查询与每日签到；默认关闭自动签到，可在签到设置中开启", badge: "已适配", ok: true };
   if (pf && pf.ready) return { mode: "本地账号 · 仅额度", checkin: "暂未接入签到", badge: "已适配", ok: true };
   return { mode: "待适配（仅展示）", checkin: "暂未接入签到", badge: "待适配", ok: false };
 }
@@ -4056,10 +4072,10 @@ function renderPlatformSettings() {
           <div class="ps-sync-txt"><b>每日自动签到</b><p>在下方时间段内为每个账号随机分散一个时刻执行，失败后按起始间隔指数退避重试（最长 60 分钟）。此配置仅作用于该平台系列。</p></div>
           <label class="switch" title="每日自动签到"><input type="checkbox" id="ps-ck-enabled" ${cfg.enabled ? "checked" : ""} ${saving ? "disabled" : ""}><span></span></label>
         </div>
-        <div class="ps-sync-row">
+        ${pid === "xiaohuanxiong" ? `<div class="ps-sync-row">
           <div class="ps-sync-txt"><b>小浣熊可领取时自动打开领取页</b><p>每日积分需完成官方验证码；自动签到检测到可领取时会自动在浏览器打开本机领取页，并保留手动领取入口。</p></div>
           <label class="switch" title="小浣熊可领取时自动打开领取页"><input type="checkbox" id="ps-ck-xhx-open" ${cfg.xhx_claim_auto_open !== false ? "checked" : ""} ${saving ? "disabled" : ""}><span></span></label>
-        </div>
+        </div>` : ""}
         <div class="ps-ck-grid">
           <div class="ck-field">
             <div class="form-label">签到时间段</div>
@@ -4492,6 +4508,7 @@ const QUOTA_PF = {
   codex: { mono: "CX", color: "#0f9d8f" },
   minimaxcode: { mono: "MM", color: "#db2777" },
   xiaohuanxiong: { mono: "浣", color: "#f26b1d" },
+  doubao: { mono: "豆", color: "#3a7afe" },
 };
 const fmtNum = (n) => n == null ? "—" : Math.round(n).toLocaleString("en-US");
 function parseDate(s) {
@@ -6233,7 +6250,13 @@ function openLogin(pid) {
   if ($("#add-token-input")) $("#add-token-input").value = "";
   if ($("#add-token-err")) $("#add-token-err").hidden = true;
   if ($("#add-cockpit-import")) $("#add-cockpit-import").disabled = false;
-  if (!supportsLogin) {
+  if (addPid === "doubao") {
+    $("#login-desc").textContent = "读取本机豆包电脑版当前登录的账号，选择后导入；也可通过 JSON / Cookie 导入。";
+    $("#add-callout-title").textContent = `${label}账号接入`;
+    $("#add-callout-text").textContent = "支持读取本机豆包电脑版登录态导入，或通过 JSON 导入 Cookie（sessionid 等）；同一账号按 UID / Cookie 指纹去重。";
+    $("#add-m-local-desc").textContent = "读取本机豆包电脑版（Doubao.app）已登录账号的 Cookie（只读），选择后导入到本工具账号库";
+    $("#add-m-json-desc").textContent = "输入或上传豆包 Cookie JSON，也支持直接粘贴 Cookie 字符串";
+  } else if (!supportsLogin) {
     $("#login-desc").textContent = "使用 Cockpit 导入或 JSON 导入添加账号。";
     $("#add-callout-title").textContent = `${label}账号接入`;
     $("#add-callout-text").textContent = "支持从 Cockpit 导入或 JSON 导入；同一账号按 UID 去重，不会重复建卡。";

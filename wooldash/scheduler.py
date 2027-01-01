@@ -1,4 +1,4 @@
-"""签到执行器 + 后台定时调度（TRAE 国内版 / WorkBuddy 四端 / MiniMax Code 统一）。"""
+"""签到执行器 + 后台定时调度（TRAE 国内版 / WorkBuddy 四端 / MiniMax Code / 商汤小浣熊 / 豆包 统一）。"""
 from __future__ import annotations
 
 import json
@@ -6,11 +6,11 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 
-from . import accounts, mm, ro_common, store, trae, wb, xiaohuanxiong
+from . import accounts, doubao, mm, ro_common, store, trae, wb, xiaohuanxiong
 
 ADAPTERS = {plat: trae for plat in trae.PLATFORMS}
-RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, xiaohuanxiong.PLATFORM)
-_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, mm.PLATFORM, *trae.CN_PLATFORMS}
+RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM)
+_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, mm.PLATFORM, doubao.PLATFORM, *trae.CN_PLATFORMS}
 
 _state_lock = threading.Lock()
 _retry_state: dict[str, dict] = {}  # key -> {"date": iso, "attempts": n, "next": ts}
@@ -646,6 +646,8 @@ def run_ro_checkin(conn, platform: str, account_id: str, action: str = "manual")
             msg = "未找到该账号的登录凭据，请点击重新授权"
         elif platform == xiaohuanxiong.PLATFORM:
             msg = "未找到该账号的登录凭据，请打开商汤小浣熊客户端重新登录"
+        elif platform == doubao.PLATFORM:
+            msg = "未找到该账号的登录凭据，请打开豆包电脑版重新登录并导入"
         else:
             msg = "未找到该账号的登录凭据，请重新登录对应客户端"
         return {"ok": False, "status": "failed", "auth": True, "error": msg, "message": msg}

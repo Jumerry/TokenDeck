@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 
-from . import (account_switch, accounts, apps, checkin_migration, cockpit, convert, instances,
+from . import (account_switch, accounts, apps, checkin_migration, cockpit, convert, doubao, instances,
                logs as logs_mod, mm, mm_oauth, model_probe, oauth_login, platform_refresh, report,
                scheduler, sessions, store, token_keeper, trae, transfer, updater, wb, xiaohuanxiong)
 from .local_http import LoopbackHTTPServer
@@ -925,7 +925,7 @@ class Handler(BaseHTTPRequestHandler):
             if not plat or not acc_id:
                 self._json({"ok": False, "error": "缺少参数"}, 400)
                 return
-            if plat not in ({*trae.PLATFORMS, mm.PLATFORM, xiaohuanxiong.PLATFORM, *wb.SUPPORTED}):
+            if plat not in ({*trae.PLATFORMS, mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM, *wb.SUPPORTED}):
                 self._json({"ok": False, "error": "该平台暂不支持刷新额度"}, 400)
                 return
             if plat in trae.PLATFORMS:
@@ -952,12 +952,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "remaining": detail.get("total"), "total": detail.get("total_amount"),
                             "next_expiry": trae.earliest_expiry(detail)})
                 return
-            if plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM):
-                mod = mm if plat == mm.PLATFORM else xiaohuanxiong
+            if plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM):
+                mod = doubao if plat == doubao.PLATFORM else (mm if plat == mm.PLATFORM else xiaohuanxiong)
                 dacc = mod.find_account(acc_id, force=True)
                 if not dacc:
                     if plat == mm.PLATFORM:
                         msg_missing = "未找到该账号的登录凭据，请点击重新授权"
+                    elif plat == doubao.PLATFORM:
+                        msg_missing = "未找到该账号的登录凭据，请打开豆包电脑版重新登录并导入"
                     else:
                         msg_missing = "未找到该账号的登录凭据，请打开商汤小浣熊客户端重新登录"
                     self._json({"ok": False, "error": msg_missing}, 400)
@@ -969,6 +971,8 @@ class Handler(BaseHTTPRequestHandler):
                     if raw.get("auth") or sq.get("status") == "invalid" or cockpit.is_auth_error(msg):
                         if plat == mm.PLATFORM:
                             msg = "登录已过期，请点击重新授权"
+                        elif plat == doubao.PLATFORM:
+                            msg = "豆包登录已过期，请打开豆包电脑版重新登录并导入"
                         else:
                             msg = "小浣熊登录已过期，请打开商汤小浣熊客户端重新登录"
                     conn = store.connect()
@@ -1044,7 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ro/checkin":
             plat = str(payload.get("platform") or "")
             acc_id = str(payload.get("account_id") or "")
-            if plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM):
+            if plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM):
                 conn = store.connect()
                 try:
                     res = scheduler.run_ro_checkin(conn, plat, acc_id, action="manual")
@@ -1249,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/platform-sync":
             plat = str(payload.get("platform") or "").strip()
-            if not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM)):
+            if not (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM)):
                 self._json({"ok": False, "error": "该平台暂不支持自动检测账号"}, 400)
                 return
             conn = store.connect()
@@ -1279,8 +1283,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 obj = json.loads(raw_text)
             except json.JSONDecodeError as exc:
-                self._json({"ok": False, "error": f"JSON 解析失败：{exc}"}, 400)
-                return
+                if plat == doubao.PLATFORM and doubao.looks_like_cookie_text(raw_text):
+                    obj = raw_text
+                else:
+                    self._json({"ok": False, "error": f"JSON 解析失败：{exc}"}, 400)
+                    return
             conn = store.connect()
             try:
                 res = transfer.import_payload(conn, plat, obj)
@@ -1375,7 +1382,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/checkin/run-all":
             plat = payload.get("platform") or None
-            if plat is not None and plat not in ({*trae.PLATFORMS, *wb.SUPPORTED, mm.PLATFORM, xiaohuanxiong.PLATFORM}):
+            if plat is not None and plat not in ({*trae.PLATFORMS, *wb.SUPPORTED, mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM}):
                 self._json({"ok": False, "error": "不支持的签到平台"}, 400)
                 return
             conn = store.connect()
@@ -1698,6 +1705,8 @@ class Handler(BaseHTTPRequestHandler):
                             report.sync_platform(conn, mm.PLATFORM, with_quota=False)
                         finally:
                             conn.close()
+                elif plat == doubao.PLATFORM:
+                    res = {"ok": False, "error": "豆包登录态来自本机客户端 Cookie，暂不支持自动刷新，请重新登录客户端后重新导入"}
                 elif aid:
                     res = wb.refresh_account_token(plat, aid)
                 else:

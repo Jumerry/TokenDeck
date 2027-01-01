@@ -17,6 +17,7 @@ SUPPORTED = (tuple(wb_switch.SWITCH_PLATFORMS) + (mm_switch.PLATFORM,)
 
 UNSUPPORTED_HINTS = {
     "xiaohuanxiong": "商汤小浣熊为浏览器 Cookie 登录态，暂不支持直接切换",
+    "doubao": "豆包为桌面端 Cookie 登录态，暂不支持直接切换账号，请打开豆包电脑版手动切换",
 }
 
 

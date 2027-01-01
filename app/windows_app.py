@@ -101,7 +101,14 @@ def server_alive(port: int) -> bool:
 
 
 def free_port(start: int = DEFAULT_PORT, tries: int = 20) -> int:
-    for port in range(start, start + tries):
+    try:
+        start_i = int(start)
+        tries_i = int(tries)
+    except (TypeError, ValueError):
+        start_i, tries_i = DEFAULT_PORT, 20
+    start_i = max(1, min(65535, start_i))
+    end = min(65536, start_i + max(1, tries_i))
+    for port in range(start_i, end):
         if _port_in_use(port):
             continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -111,17 +118,23 @@ def free_port(start: int = DEFAULT_PORT, tries: int = 20) -> int:
             try:
                 s.bind((HOST, port))
                 return port
-            except OSError:
+            except (OSError, OverflowError):
                 continue
-    raise RuntimeError(f"没有可用端口（{start}-{start + tries - 1}）")
+    raise RuntimeError(f"没有可用端口（{start_i}-{end - 1}）")
 
 
 def _port_in_use(port: int) -> bool:
     try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0 or p > 65535:
+        return False
+    try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(0.3)
-            return s.connect_ex((HOST, port)) == 0
-    except OSError:
+            return s.connect_ex((HOST, p)) == 0
+    except (OSError, OverflowError):
         return False
 
 
