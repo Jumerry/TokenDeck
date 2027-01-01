@@ -1160,6 +1160,7 @@ def _switch_with_lock(acc_id: str, *, app_override: str | None, launch: bool,
         return {"ok": False, "error": "未找到该账号的登录凭据，请刷新账号列表后重试"}
 
     region = _text(account.get("region")) or "cn"
+    instance_scope = bool(_text(user_data_dir) or _text(auth_file))
     auth_file = _resolve_auth_file(region, account=account, data_dir=user_data_dir,
                                    auth_file=auth_file)
     state_file = os.path.join(os.path.dirname(auth_file), "auth-state.json")
@@ -1179,6 +1180,7 @@ def _switch_with_lock(acc_id: str, *, app_override: str | None, launch: bool,
 
     if _is_current(auth_file, state_file, account, key):
         _record_switch_meta(account, auth_file)
+        _bind_default_instance(acc_id, instance_scope)
         return {
             "ok": True,
             "platform": PLATFORM,
@@ -1288,6 +1290,7 @@ def _switch_with_lock(acc_id: str, *, app_override: str | None, launch: bool,
     _prune_backups()
     mm.clear_cache()
     _record_switch_meta(account, auth_file)
+    _bind_default_instance(acc_id, instance_scope)
     try:
         report.clear_current_accounts_cache()
     except Exception:
@@ -1302,6 +1305,17 @@ def _switch_with_lock(acc_id: str, *, app_override: str | None, launch: bool,
                 warnings.append(launch_warning)
         else:
             warnings.append("未检测到本机 MiniMax Code 客户端，已写入登录态但未自动启动客户端")
+    if launched and not instance_scope:
+        try:
+            from . import instances
+            for _ in range(6):
+                pids = wb_switch._find_running_pids(app_path, PLATFORM)
+                if pids:
+                    instances.record_default_pid(pids[0], platform=PLATFORM)
+                    break
+                time.sleep(0.15)
+        except Exception:
+            pass
 
     name = _text(account.get("name")) or acc_id
     return {
@@ -1318,6 +1332,20 @@ def _switch_with_lock(acc_id: str, *, app_override: str | None, launch: bool,
         "warning": "；".join(warnings),
         "message": f"已切换到「{name}」并重启客户端" if launched else f"已切换到「{name}」",
     }
+
+
+def _bind_default_instance(acc_id: str, instance_scope: bool) -> None:
+    """默认实例切号后记录绑定账号（对齐 Cockpit ``switch_default_account_and_start``）。
+
+    多实例 data root 切号只写实例自身，不改默认实例绑定。
+    """
+    if instance_scope:
+        return
+    try:
+        from . import instances
+        instances.bind_default_account(PLATFORM, acc_id)
+    except Exception:
+        pass
 
 
 def _record_switch_meta(account: dict, auth_file: str) -> None:

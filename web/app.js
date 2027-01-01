@@ -4171,12 +4171,14 @@ function renderPlatformSettings() {
       <span class="inst-dir" title="${esc(it.userDataDir)}">${esc(it.userDataDir)}</span>
       <select data-inst-bind data-id="${esc(it.id)}" title="绑定账号">${accOpts(it.bindAccountId)}</select>
       <button class="btn small" type="button" data-ps-act="inst-start" data-id="${esc(it.id)}">启动</button>
+      ${it.running ? `<button class="btn small" type="button" data-ps-act="inst-open-window" data-id="${esc(it.id)}">显示窗口</button>` : ""}
       ${it.running ? `<button class="btn small" type="button" data-ps-act="inst-stop" data-id="${esc(it.id)}">停止</button>` : ""}
       ${it.isDefault ? "" : `<button class="btn small" type="button" data-ps-act="inst-delete" data-id="${esc(it.id)}">删除</button>`}
     </div>`;
+    const anyRunning = rows.some((it) => it.running);
     return `<div class="ps-panel">
       <div class="ps-card">
-        <div class="ps-card-head"><div class="ps-card-title">多实例</div><span class="ps-badge">${rows.length} 个</span></div>
+        <div class="ps-card-head"><div class="ps-card-title">多实例</div><span class="ps-badge">${rows.length} 个</span>${anyRunning ? `<button class="btn small" type="button" data-ps-act="inst-close-all">关闭全部</button>` : ""}</div>
         <p class="ps-hint">每个实例使用独立 userData 目录并绑定不同账号，可并行运行。默认实例目录：<code>${esc(data.defaultUserDataDir || "")}</code></p>
         <div class="inst-form">
           <input id="inst-name" type="text" placeholder="实例名称">
@@ -4288,7 +4290,21 @@ async function psAction(act, btn) {
     } catch (e) { toast("创建失败：" + (e.message || "未知错误"), 3200); }
     return;
   }
-  if (act === "inst-start" || act === "inst-stop" || act === "inst-delete") {
+  if (act === "inst-close-all") {
+    if (!confirm("确定关闭全部运行中的实例？")) return;
+    btn.disabled = true;
+    try {
+      const r = await api("/api/workbuddy/instances/close-all", { platform: pid });
+      if (!r.ok) throw new Error(r.error || "操作失败");
+      toast(r.stopped ? `已关闭 ${r.stopped} 个实例` : "没有运行中的实例");
+      await psLoadInstances(pid);
+    } catch (e) {
+      toast("操作失败：" + (e.message || "未知错误"), 3200);
+      if (btn && document.body.contains(btn)) btn.disabled = false;
+    }
+    return;
+  }
+  if (act === "inst-start" || act === "inst-stop" || act === "inst-delete" || act === "inst-open-window") {
     const iid = btn?.dataset?.id || "";
     if (!iid) return;
     const inst = (PS_INSTANCES?.data?.instances || []).find((x) => String(x.id) === String(iid));
@@ -4296,12 +4312,15 @@ async function psAction(act, btn) {
     if (act === "inst-delete" && !confirm(keepFiles
       ? "确定删除这个实例记录？已有目录中的数据不会被删除。"
       : "确定删除这个实例？实例目录中的客户端数据将被移除。")) return;
-    const url = `/api/workbuddy/instances/${act.slice(5)}`;
+    const url = act === "inst-open-window"
+      ? "/api/workbuddy/instances/open-window"
+      : `/api/workbuddy/instances/${act.slice(5)}`;
     btn.disabled = true;
     try {
       const r = await api(url, { platform: pid, id: iid, removeFiles: !keepFiles });
       if (!r.ok) throw new Error(r.error || "操作失败");
-      if (r.warning) toast(r.warning, 3600); else toast(act === "inst-start" ? "实例已启动" : act === "inst-stop" ? "实例已停止" : "实例已删除");
+      if (r.warning) toast(r.warning, 3600);
+      else toast(act === "inst-start" ? "实例已启动" : act === "inst-open-window" ? "已切换到实例窗口" : act === "inst-stop" ? "实例已停止" : "实例已删除");
       await psLoadInstances(pid);
     } catch (e) {
       toast("操作失败：" + (e.message || "未知错误"), 3200);
@@ -6334,7 +6353,15 @@ async function startMiniMaxOAuth(reauth) {
     else payload.region = (($("#mm-region")?.value || "cn") === "intl") ? "intl" : "cn";
     const mr = $("#mm-region-row");
     if (mr) mr.hidden = true;
-    const r = await api("/api/accounts/minimax/login/start", payload);
+    let r = null;
+    let resumed = false;
+    try {
+      const pq = new URLSearchParams({ mode: reauth ? "reauth" : "add" });
+      if (reauth && LOGIN.reauth?.acc) pq.set("reauth_account_id", LOGIN.reauth.acc);
+      const peek = await api(`/api/accounts/minimax/login/peek?${pq.toString()}`);
+      if (peek && peek.pending && peek.login_id) { r = peek; resumed = true; }
+    } catch (_) {}
+    if (!r) r = await api("/api/accounts/minimax/login/start", payload);
     LOGIN.id = r.login_id;
     LOGIN.url = r.verification_uri_complete || r.url || r.verification_uri || "";
     LOGIN.pid = "minimaxcode";
@@ -6360,7 +6387,7 @@ async function startMiniMaxOAuth(reauth) {
     const intervalMs = Math.max(2, Number(r.interval_seconds) || 3) * 1000;
     LOGIN.timerMs = intervalMs;
     LOGIN.timer = setInterval(pollOAuth, intervalMs);
-    if (LOGIN.url) openExternalUrl(LOGIN.url);
+    if (LOGIN.url && !resumed) openExternalUrl(LOGIN.url);
   } catch (e) {
     if (btn) btn.disabled = false;
     $("#login-err").textContent = e.message || "发起 MiniMax 授权失败，请重试";

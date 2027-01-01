@@ -12,7 +12,7 @@ try:
 except ImportError:
     import _support
 
-from wooldash import instances, mm, mm_oauth, mm_switch, scheduler, store, transfer, wb
+from wooldash import instances, mm, mm_oauth, mm_switch, report, scheduler, store, transfer, wb
 
 
 def _future(offset: int = 3600) -> int:
@@ -82,6 +82,61 @@ class MiniMaxProtocolTests(_support.IsolatedCase):
         self.assertEqual(kind, "pending")
         self.assertEqual(captured.get("user_code"), "USER-CODE")
         self.assertNotIn("device_code", captured)
+
+    def test_peek_pending_login_resumes_and_filters(self) -> None:
+        future_ms = int((time.time() + 600) * 1000)
+        body = {
+            "user_code": "PEEK-1",
+            "expired_in": future_ms,
+            "verification_uri": "https://account.minimax.cn/oauth",
+            "interval": 1500,
+        }
+        with mock.patch.object(mm_oauth, "_post_form", return_value=(200, body)):
+            started = mm_oauth.start_login(region="cn")
+        session = mm_oauth._SESSIONS[started["login_id"]]
+        session["reauth"] = {
+            "requested_id": "acc-target", "account_id": "acc-target",
+            "dedupe_key": "uid-target", "uid": "uid-target",
+        }
+        peeked = mm_oauth.peek_pending_login()
+        self.assertIsNotNone(peeked)
+        self.assertEqual(peeked["login_id"], started["login_id"])
+        self.assertEqual(peeked["user_code"], "PEEK-1")
+        self.assertTrue(peeked["reauth"])
+        self.assertIsNone(mm_oauth.peek_pending_login(mode="add"))
+        self.assertIsNone(mm_oauth.peek_pending_login("acc-other", mode="reauth"))
+        matched = mm_oauth.peek_pending_login("uid-target", mode="reauth")
+        self.assertEqual((matched or {}).get("login_id"), started["login_id"])
+        with mock.patch.object(mm_oauth, "_post_form", return_value=(200, body)):
+            added = mm_oauth.start_login(region="cn")
+        add_only = mm_oauth.peek_pending_login(mode="add")
+        self.assertEqual((add_only or {}).get("login_id"), added["login_id"])
+
+    def test_poll_login_refreshes_account_after_save(self) -> None:
+        future_ms = int((time.time() + 600) * 1000)
+        body = {
+            "user_code": "POLL-1",
+            "expired_in": future_ms,
+            "verification_uri": "https://account.minimax.cn/oauth",
+            "interval": 1,
+        }
+        with mock.patch.object(mm_oauth, "_post_form", return_value=(200, body)):
+            started = mm_oauth.start_login(region="cn")
+        token_body = {
+            "access_token": "access-poll-1", "refresh_token": "refresh-poll-1",
+            "token_type": "Bearer", "expires_in": 3600,
+        }
+        identity = {"uid": "uid-poll-1", "name": "Poll User",
+                    "email": "poll@example.test", "raw": {}}
+        with mock.patch.object(mm_oauth, "_poll_token_once",
+                               return_value=("token", token_body)), \
+                mock.patch.object(mm_oauth, "_identity", return_value=identity), \
+                mock.patch.object(mm, "refresh_account",
+                                  return_value={"ok": True, "warning": ""}) as refresh:
+            res = mm_oauth.poll_login(started["login_id"])
+        self.assertEqual(res.get("status"), "done", res)
+        self.assertEqual(res.get("uid"), "uid-poll-1")
+        refresh.assert_called_once_with(res["account_id"])
 
     def test_poll_login_slow_down_adds_five_seconds(self) -> None:
         session = {
@@ -166,6 +221,29 @@ class MiniMaxProtocolTests(_support.IsolatedCase):
         self.assertEqual(state["n"], 2)
         self.assertEqual(body["data"], {"ok": True})
 
+    def test_signed_req_401_without_refresh_token_adopts_client(self) -> None:
+        acc = _acc(refresh_token="")
+        state = {"n": 0}
+
+        def fake_send(a, method, path, body=None, timeout=30, *, origin=None, extra_headers=None):
+            state["n"] += 1
+            if state["n"] == 1:
+                return 401, {"message": "unauthorized"}
+            return 200, {"base_resp": {"status_code": 0}, "data": {"ok": True}}
+
+        ensure_calls = []
+
+        def fake_ensure(a, force=False):
+            ensure_calls.append(force)
+            return {"ok": True, "refreshed": bool(force), "from_local": bool(force)}
+
+        with mock.patch.object(mm, "_ensure_token", side_effect=fake_ensure), \
+                mock.patch.object(mm, "_send_req", side_effect=fake_send):
+            code, _body = mm._signed_req(acc, "GET", "/api/x")
+        self.assertEqual(code, 200)
+        self.assertEqual(ensure_calls, [False, True])
+        self.assertEqual(state["n"], 2)
+
     def test_base_ok_and_api_error_envelopes(self) -> None:
         self.assertTrue(mm._base_ok({"base_resp": {"status_code": 0}}))
         self.assertFalse(mm._base_ok({"base_resp": {"status_code": 1004, "status_msg": "bad"}}))
@@ -219,6 +297,32 @@ class MiniMaxCheckinTests(_support.IsolatedCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["status"], "already_checked")
         self.assertEqual(res["credit"], 10)
+
+    def test_claim_counts_bonus_and_persists_extra_fields(self) -> None:
+        days = [{"is_today": True, "status": 3, "points": 10, "bonus_points": 5, "day_no": 1}]
+        captured: dict = {}
+
+        def fake_update(_acc, info):
+            captured.update(info)
+            return True
+
+        payload = {
+            "claim_result": 1, "points": 10, "bonus_points": 5,
+            "checkin_dates": ["2026-12-31", "2027-01-01"],
+            "streak_bonus_days": 7, "streak_bonus_credit": 15,
+            "panel": {"days": days},
+        }
+        with mock.patch.object(mm, "update_checkin_info", side_effect=fake_update), \
+                mock.patch.object(mm, "quota", return_value={"quota": {"status": "available"}}):
+            res = self._claim(payload)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["credit"], 15)
+        self.assertEqual(res["bonus_points"], 5)
+        self.assertIn("+15", res["message"])
+        self.assertEqual(captured["checkin_rewards"], {"credit": 15})
+        self.assertEqual(captured["checkin_dates"], ["2026-12-31", "2027-01-01"])
+        self.assertEqual(captured["streak_bonus_days"], 7)
+        self.assertEqual(captured["streak_bonus_credit"], 15)
 
     def test_status_rejects_missing_points(self) -> None:
         acc = _acc()
@@ -613,6 +717,203 @@ class MiniMaxInstanceTests(_support.IsolatedCase):
         self.assertNotIn("--user-data-dir", cmd)
         self.assertEqual(captured["env"]["MINIMAX_DATA_DIR"], "/tmp/mm-data")
 
+    def test_local_scan_honors_data_dir_env(self) -> None:
+        custom_root = os.path.join(self.root, "custom-mm-data")
+        custom_auth = os.path.join(
+            custom_root, "auth", "prod", "cn", "mcode-public", "auth.json")
+        _support.write_json(custom_auth, {"records": {
+            "custom-key": {
+                "clientId": "mcode-public",
+                "accessToken": "custom-access-token-0001",
+                "refreshToken": "custom-refresh-token-0001",
+                "expiresAtMs": _future() * 1000,
+                "userId": "uid-custom-env",
+            },
+        }})
+        default_auth = os.path.join(
+            self.home, ".minimax", "auth", "prod", "cn", "mcode-public", "auth.json")
+        _support.write_json(default_auth, {"records": {
+            "default-key": {
+                "clientId": "mcode-public",
+                "accessToken": "default-access-token-0001",
+                "refreshToken": "default-refresh-token-0001",
+                "expiresAtMs": _future() * 1000,
+                "userId": "uid-default-home",
+            },
+        }})
+        os.environ.pop("MINIMAX_AUTH_JSON", None)
+        os.environ["MINIMAX_DATA_DIR"] = custom_root
+        mm.clear_cache()
+        files = mm._local_auth_files()
+        self.assertEqual([os.path.abspath(p) for p, _ in files],
+                         [os.path.abspath(custom_auth)])
+        rows = mm.read_local_accounts(force=True)
+        self.assertEqual([row["uid"] for row in rows], ["uid-custom-env"])
+
+    def test_open_window_and_close_all_instances(self) -> None:
+        target = os.path.join(self.root, "mm-focus")
+        os.makedirs(target, exist_ok=True)
+        inst = instances.create_instance({
+            "name": "focus-instance", "userDataDir": target,
+            "initMode": "existing", "bindAccountId": "mm-acc",
+        }, "minimaxcode")["instance"]
+        data = instances._load("minimaxcode")
+        data["defaultSettings"]["lastPid"] = 5151
+        data["defaultSettings"]["lastPidStart"] = "s-default"
+        for item in data["instances"]:
+            if item.get("id") == inst["id"]:
+                item["lastPid"] = 6262
+                item["lastPidStart"] = "s-inst"
+        instances._save(data, "minimaxcode")
+
+        with mock.patch.object(instances, "_pid_running", return_value=True), \
+                mock.patch.object(instances, "_focus_pid", return_value=True) as focus:
+            res = instances.open_instance_window({"id": inst["id"]}, "minimaxcode")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["pid"], 6262)
+        focus.assert_called_once_with(6262)
+
+        with mock.patch.object(instances, "_pid_running", return_value=False):
+            with self.assertRaisesRegex(ValueError, "未运行"):
+                instances.open_instance_window({"id": inst["id"]}, "minimaxcode")
+
+        with mock.patch.object(instances, "_pid_running", return_value=True), \
+                mock.patch.object(instances, "_stop_pid", return_value=True) as stop:
+            closed = instances.close_all_instances({}, "minimaxcode")
+        self.assertTrue(closed["ok"], closed)
+        self.assertEqual(closed["stopped"], 2)
+        self.assertEqual(stop.call_count, 2)
+        after = instances._load("minimaxcode")
+        self.assertIsNone(after["defaultSettings"]["lastPid"])
+        self.assertIsNone(after["instances"][0]["lastPid"])
+
+
+class MiniMaxFeatureCoverageTests(_support.IsolatedCase):
+    @staticmethod
+    def _no_network_refresh(conn, platform):
+        report.sync_platform(conn, platform, with_quota=False, refresh_status=False)
+        return {}
+
+    def test_oauth_cancel_removes_pending_session(self) -> None:
+        body = {
+            "device_code": "dc", "user_code": "UC",
+            "verification_uri": "https://account.minimax.cn/oauth",
+            "expires_in": 600, "interval": 5,
+        }
+        with mock.patch.object(mm_oauth, "_post_form", return_value=(200, body)):
+            started = mm_oauth.start_login(region="cn")
+        self.assertTrue(started["ok"], started)
+        lid = started["login_id"]
+        self.assertIn(lid, mm_oauth._SESSIONS)
+        res = mm_oauth.cancel_login(lid)
+        self.assertTrue(res["ok"] and res["cancelled"])
+        self.assertNotIn(lid, mm_oauth._SESSIONS)
+        self.assertFalse(mm_oauth.cancel_login(lid)["ok"])
+
+    def test_enrich_local_account_fills_identity_and_quota(self) -> None:
+        acc = {"id": "legacy", "uid": "old", "region": "cn",
+               "access_token": "tok-1", "extra": {"region": "cn"}}
+        identity = {"uid": "real-uid", "name": "Real User",
+                    "email": "real@example.test", "raw": {"user": {"id": "real-uid"}}}
+        snapshot = {
+            "userResource": {},
+            "membership": {"subscription_type": "monthly", "token_plan_tier": "Plus",
+                           "op_credit_summary": {}},
+            "workspace": {},
+            "errors": {"workspace": "", "membership": "", "credits": ""},
+        }
+        with mock.patch.object(mm_oauth, "_identity", return_value=identity), \
+                mock.patch.object(mm, "_fetch_usage_snapshot_raw", return_value=snapshot):
+            out = mm.enrich_local_account(dict(acc))
+        self.assertEqual(out["uid"], "real-uid")
+        self.assertEqual(out["dedupe_key"], "real-uid")
+        self.assertEqual(out["name"], "Real User")
+        self.assertEqual(out["email"], "real@example.test")
+        self.assertEqual(out["extra"].get("plan_type"), "Plus")
+        self.assertEqual(out["extra"].get("profile_raw"), {"user": {"id": "real-uid"}})
+        self.assertEqual(out["extra"].get("quota_raw"), snapshot)
+
+    def test_local_import_persists_enriched_account(self) -> None:
+        local = {"id": "minimax_code_abc", "account_id": "minimax_code_abc",
+                 "uid": "uid-local-real", "name": "Local Real", "email": "l@example.test",
+                 "access_token": "tok-local-0001", "refresh_token": "rt-local-0001",
+                 "expires_at": _future(), "region": "cn", "source": "local",
+                 "extra": {"region": "cn", "plan_type": "Plus",
+                           "quota_raw": {"membership": {"token_plan_tier": "Plus"}}}}
+        with mock.patch.object(mm, "read_local_accounts", return_value=[dict(local)]), \
+                mock.patch.object(mm, "enrich_local_account", side_effect=lambda a: dict(a)), \
+                mock.patch.object(transfer, "_refresh_direct_after_import",
+                                  side_effect=self._no_network_refresh):
+            conn = store.connect()
+            try:
+                res = transfer._import_direct(conn, "minimaxcode")
+                rows = store.imported_accounts(conn, "minimaxcode")
+            finally:
+                conn.close()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["uid"], "uid-local-real")
+        self.assertEqual((row["extra"] or {}).get("source"), "local")
+        self.assertEqual((row["extra"] or {}).get("plan_type"), "Plus")
+        self.assertEqual((row["extra"] or {}).get("region"), "cn")
+
+    def test_cockpit_import_persists_account_fields(self) -> None:
+        cockpit_acc = {
+            "id": "minimax_code_cp", "account_id": "minimax_code_cp",
+            "uid": "uid-cockpit", "name": "Cockpit Account",
+            "email": "cp@example.test", "access_token": "tok-cp-0001",
+            "refresh_token": "rt-cp-0001", "expires_at": _future(),
+            "refresh_expires_at": _future(7200), "region": "intl",
+            "plan_type": "Max", "last_used": 1700000200,
+            "extra": {"region": "intl", "source": "cockpit"},
+        }
+        with mock.patch.object(mm, "read_cockpit_accounts", return_value=[dict(cockpit_acc)]), \
+                mock.patch.object(transfer, "_refresh_direct_after_import",
+                                  side_effect=self._no_network_refresh):
+            conn = store.connect()
+            try:
+                res = transfer._import_direct(conn, "minimaxcode", source="cockpit")
+                rows = store.imported_accounts(conn, "minimaxcode")
+            finally:
+                conn.close()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res.get("imported"), 1, res)
+        self.assertEqual(len(rows), 1)
+        extra = rows[0]["extra"] or {}
+        self.assertEqual(rows[0]["uid"], "uid-cockpit")
+        self.assertEqual(extra.get("source"), "cockpit_import")
+        self.assertEqual(extra.get("region"), "intl")
+        self.assertEqual(extra.get("plan_type"), "Max")
+        self.assertEqual(extra.get("last_used"), 1700000200)
+
+    def test_refresh_all_accounts_aggregates_results(self) -> None:
+        with mock.patch.object(mm, "read_accounts", return_value=[{"id": "a1"}, {"id": "a2"}]), \
+                mock.patch.object(mm, "refresh_account",
+                                  side_effect=[{"ok": True}, {"ok": False, "error": "boom"}]):
+            res = mm.refresh_all_accounts()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["total"], 2)
+        self.assertEqual(res["refreshed"], 1)
+        self.assertIn("1 个账号刷新失败", res.get("error") or "")
+
+    def test_touch_last_used_updates_account_recency(self) -> None:
+        conn = store.connect()
+        try:
+            store.save_imported_account(conn, "minimaxcode", {
+                "dedupe_key": "uid-recency", "account_id": "mm-recency",
+                "uid": "uid-recency", "name": "Recency",
+                "access_token": "tok-recency-0001", "refresh_token": "rt-recency-0001",
+                "expires_at": _future(), "extra": {"region": "cn"},
+            })
+        finally:
+            conn.close()
+        acc = mm.find_account("mm-recency", force=True)
+        self.assertTrue(mm.touch_last_used(acc, switched=True))
+        after = mm.find_account("mm-recency", force=True)
+        self.assertGreater(int(after.get("last_used") or 0), 0)
+        self.assertGreater(int(after.get("last_switched_at") or 0), 0)
+
 
 class MiniMaxFrontendTests(unittest.TestCase):
     def test_frontend_minimax_alignment_entries(self) -> None:
@@ -629,6 +930,11 @@ class MiniMaxFrontendTests(unittest.TestCase):
         self.assertIn('if (pid === "minimaxcode") payload.region =', js)
         self.assertIn('id="set-qa-mm-enabled"', js)
         self.assertIn('platform: "minimaxcode", enabled: !!enabledEl.checked', js)
+        self.assertIn('/api/accounts/minimax/login/peek?', js)
+        self.assertIn('data-ps-act="inst-open-window"', js)
+        self.assertIn('data-ps-act="inst-close-all"', js)
+        self.assertIn('/api/workbuddy/instances/open-window', js)
+        self.assertIn('/api/workbuddy/instances/close-all', js)
 
 
 if __name__ == "__main__":

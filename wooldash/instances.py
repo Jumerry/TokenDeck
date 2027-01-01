@@ -15,6 +15,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -921,3 +922,98 @@ def stop_instance(payload: dict, platform: str = "workbuddy") -> dict:
     item["lastPidStart"] = None
     _save(data, plat)
     return {"ok": True, "platform": plat, "instance": _view(item, platform=plat)}
+
+
+def _focus_pid(pid) -> bool:
+    """把已运行的实例进程窗口置前（macOS/Windows 系统 API，失败返回 False）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if not _pid_alive(pid):
+        return False
+    try:
+        if os.name == "nt":
+            script = (
+                "$ws = New-Object -ComObject WScript.Shell; "
+                f"if (-not $ws.AppActivate({pid})) {{ exit 1 }}"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return proc.returncode == 0
+        if sys.platform == "darwin":
+            script = (
+                "tell application \"System Events\" to tell "
+                f"(first process whose unix id is {pid}) to set frontmost to true"
+            )
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+            )
+            return proc.returncode == 0
+    except Exception:
+        return False
+    return False
+
+
+@_synchronized
+def open_instance_window(payload: dict, platform: str = "workbuddy") -> dict:
+    """将运行中的实例窗口置前（对齐 Cockpit ``open_instance_window``）。"""
+    plat = _platform(platform)
+    payload = payload if isinstance(payload, dict) else {}
+    instance_id = str(payload.get("id") or payload.get("instanceId") or "").strip()
+    if not instance_id:
+        raise ValueError("缺少实例 ID")
+    data = _load(plat)
+    if instance_id == DEFAULT_INSTANCE_ID:
+        ds = data["defaultSettings"]
+        pid = ds.get("lastPid")
+        running = _pid_running(pid, ds.get("lastPidStart"))
+        label = "默认实例"
+    else:
+        item = next((x for x in data["instances"] if x.get("id") == instance_id), None)
+        if not item:
+            raise ValueError("实例不存在")
+        pid = item.get("lastPid")
+        running = _pid_running(pid, item.get("lastPidStart"))
+        label = str(item.get("name") or "实例")
+    if not running:
+        raise ValueError(f"{label}未运行")
+    if not _focus_pid(pid):
+        raise ValueError(f"定位{label}窗口失败：请确认客户端窗口已打开")
+    return {"ok": True, "platform": plat, "id": instance_id, "pid": int(pid)}
+
+
+@_synchronized
+def close_all_instances(payload: dict | None = None, platform: str = "workbuddy") -> dict:
+    """关闭默认实例与全部自定义实例（对齐 Cockpit ``close_all_instances``）。"""
+    plat = _platform(platform)
+    data = _load(plat)
+    ds = data["defaultSettings"]
+    stopped = 0
+    failed: list[str] = []
+
+    def _stop_entry(entry: dict, label: str) -> None:
+        nonlocal stopped
+        pid = entry.get("lastPid")
+        if not _pid_running(pid, entry.get("lastPidStart")):
+            entry["lastPid"] = None
+            entry["lastPidStart"] = None
+            return
+        if _stop_pid(pid):
+            stopped += 1
+            entry["lastPid"] = None
+            entry["lastPidStart"] = None
+        else:
+            failed.append(label)
+
+    _stop_entry(ds, "默认实例")
+    for item in data["instances"]:
+        _stop_entry(item, str(item.get("name") or item.get("id") or "实例"))
+    _save(data, plat)
+    if failed:
+        raise ValueError("无法关闭实例进程：" + "、".join(failed) + "，请手动退出客户端后重试")
+    return {"ok": True, "platform": plat, "stopped": stopped}

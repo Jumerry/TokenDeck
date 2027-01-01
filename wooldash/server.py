@@ -454,6 +454,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(oauth_login.poll_login((qs.get("id") or [""])[0]))
             return
 
+        if path == "/api/accounts/minimax/login/peek":
+            reauth_id = (qs.get("reauth_account_id") or [""])[0]
+            mode = (qs.get("mode") or [""])[0]
+            pending = mm_oauth.peek_pending_login(reauth_id or None, mode or None)
+            self._json({"ok": True, "pending": bool(pending), **(pending or {})})
+            return
+
         if path == "/api/accounts/minimax/login/poll":
             login_id = (qs.get("id") or [""])[0]
             res = mm_oauth.poll_login(login_id)
@@ -1897,6 +1904,32 @@ class Handler(BaseHTTPRequestHandler):
                 return
             except Exception as exc:
                 self._json({"ok": False, "error": f"停止实例失败：{exc}"}, 500)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/workbuddy/instances/open-window":
+            plat = str(payload.get("platform") or "workbuddy")
+            try:
+                res = instances.open_instance_window(payload, plat)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"定位实例窗口失败：{exc}"}, 500)
+                return
+            self._json(res)
+            return
+
+        if path == "/api/workbuddy/instances/close-all":
+            plat = str(payload.get("platform") or "workbuddy")
+            try:
+                res = instances.close_all_instances(payload, plat)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._json({"ok": False, "error": f"关闭全部实例失败：{exc}"}, 500)
                 return
             self._json(res)
             return

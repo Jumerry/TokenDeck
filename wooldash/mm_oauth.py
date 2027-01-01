@@ -205,6 +205,68 @@ def _resolve_target(reauth_account_id: str | None) -> dict | None:
     return None
 
 
+def _session_response(session: dict, *, now: float | None = None,
+                      expires_in: int | None = None) -> dict:
+    """构造与 ``start_login`` 一致的授权会话响应，供发起与恢复共用。"""
+    cur = time.time() if now is None else float(now)
+    remaining = int(expires_in) if expires_in is not None else max(
+        1, int(float(session.get("expires_at") or 0) - cur))
+    url = str(session.get("verification_uri_complete") or session.get("verification_uri") or "")
+    return {
+        "ok": True,
+        "login_id": str(session.get("id") or ""),
+        "platform": PLATFORM,
+        "provider": "minimax",
+        "user_code": str(session.get("user_code") or ""),
+        "verification_uri": str(session.get("verification_uri") or ""),
+        "verification_uri_complete": str(session.get("verification_uri_complete") or ""),
+        "url": url,
+        "expires_in": remaining,
+        "interval_seconds": int(session.get("interval") or 5),
+        "reauth": bool(session.get("reauth")),
+    }
+
+
+def peek_pending_login(reauth_account_id: str | None = None,
+                       mode: str | None = None) -> dict | None:
+    """返回仍在有效期内的挂起授权会话（对齐 Cockpit ``peek_pending_login``）。
+
+    可选过滤：``mode="add"`` 只看新增授权；``mode="reauth"`` 只看重新授权，
+    并可用 ``reauth_account_id`` 限定目标账号，避免不同流程误接续。
+    """
+    now = time.time()
+    want = str(reauth_account_id or "").strip()
+    mode_l = str(mode or "").strip().lower()
+    with _LOCK:
+        _cleanup_locked(now)
+        best = None
+        for sess in _SESSIONS.values():
+            if sess.get("result"):
+                continue
+            if now >= float(sess.get("expires_at") or 0):
+                continue
+            reauth = sess.get("reauth") or None
+            if mode_l == "add" and reauth:
+                continue
+            if mode_l == "reauth":
+                if not reauth:
+                    continue
+                keys = {str(reauth.get(k) or "") for k in
+                        ("requested_id", "account_id", "dedupe_key", "uid") if reauth.get(k)}
+                if want and want not in keys:
+                    continue
+            elif want and (not reauth or want not in {
+                str(reauth.get(k) or "") for k in
+                ("requested_id", "account_id", "dedupe_key", "uid") if reauth.get(k)
+            }):
+                continue
+            if best is None or float(sess.get("created_at") or 0) > float(best.get("created_at") or 0):
+                best = sess
+        if not best:
+            return None
+        return _session_response(best, now=now)
+
+
 def start_login(reauth_account_id: str | None = None, region: str | None = None) -> dict:
     """发起 MiniMax 设备码授权；返回 user_code / verification_uri 等供前端展示。"""
     target = _resolve_target(reauth_account_id)
@@ -299,19 +361,7 @@ def start_login(reauth_account_id: str | None = None, region: str | None = None)
     with _LOCK:
         _cleanup_locked(now)
         _SESSIONS[login_id] = session
-    return {
-        "ok": True,
-        "login_id": login_id,
-        "platform": PLATFORM,
-        "provider": "minimax",
-        "user_code": user_code,
-        "verification_uri": verification_uri,
-        "verification_uri_complete": verification_complete,
-        "url": verification_complete or verification_uri,
-        "expires_in": expires_in,
-        "interval_seconds": interval,
-        "reauth": bool(target),
-    }
+    return _session_response(session, now=now, expires_in=expires_in)
 
 
 def _cleanup_locked(now: float) -> None:
@@ -492,11 +542,11 @@ def _save_account(session: dict, token_body: dict) -> dict:
     mm.clear_cache()
     snapshot_warning = ""
     try:
-        saved_account = mm.find_account(account_id, force=True)
-        if saved_account:
-            snapshot = mm.refresh_account_snapshot(
-                saved_account, with_profile=False, timeout=10)
-            snapshot_warning = str(snapshot.get("error") or "")
+        # 对齐 Cockpit complete_login：保存后立即执行一次账号刷新（资料、额度、
+        # 临期/被拒时轮换凭据），而不是只拉取额度快照。
+        refresh = mm.refresh_account(account_id)
+        if isinstance(refresh, dict):
+            snapshot_warning = str(refresh.get("warning") or refresh.get("error") or "")
     except Exception as exc:
         snapshot_warning = str(exc)
     return {
@@ -653,8 +703,6 @@ def refresh_account(acc: dict) -> dict:
     from . import mm, store
 
     rt = str(acc.get("refresh_token") or "")
-    if not rt:
-        return {"ok": False, "refreshed": False, "auth": True, "error": "登录已过期，请点击重新授权"}
     _pre_wait_for_client_refresh(acc)
     region = _region(acc.get("region"))
     origin = ACCOUNT_ORIGINS[region]
@@ -672,16 +720,29 @@ def refresh_account(acc: dict) -> dict:
         row = next((r for r in rows
                     if keys and {str(r.get("account_id") or ""), str(r.get("dedupe_key") or ""),
                                  str(r.get("uid") or "")} & keys), None)
-        if row and str(row.get("access_token") or "") != str(acc.get("access_token") or ""):
+        if row:
+            row_access = str(row.get("access_token") or "")
+            row_refresh = str(row.get("refresh_token") or "")
             latest_exp = int(row.get("expires_at") or 0)
-            if latest_exp == 0 or latest_exp > time.time() + 30:
+            latest_rexp = int(row.get("refresh_expires_at") or 0)
+            token_changed = (
+                row_access != str(acc.get("access_token") or "")
+                or row_refresh != str(acc.get("refresh_token") or "")
+            )
+            expiry_newer = (
+                latest_exp > int(acc.get("expires_at") or 0)
+                or latest_rexp > int(acc.get("refresh_expires_at") or 0)
+            )
+            changed = token_changed or expiry_newer
+            if row_access and changed and (latest_exp == 0 or latest_exp > time.time() + 30):
                 acc.update({
-                    "access_token": str(row.get("access_token") or ""),
-                    "refresh_token": str(row.get("refresh_token") or ""),
+                    "access_token": row_access,
+                    "refresh_token": row_refresh,
                     "token_type": str(row.get("token_type") or "Bearer"),
                     "expires_at": latest_exp,
-                    "refresh_expires_at": int(row.get("refresh_expires_at") or 0),
+                    "refresh_expires_at": latest_rexp,
                 })
+                mm.clear_cache()
                 return {"ok": True, "refreshed": True, "auth": False, "from_peer": True}
         if row:
             rt = str(row.get("refresh_token") or rt)
@@ -701,19 +762,30 @@ def refresh_account(acc: dict) -> dict:
             cur_access = str(acc.get("access_token") or "")
             cur_refresh = str(acc.get("refresh_token") or "")
             now = int(time.time())
+            changed_access = bool(la and la != cur_access)
+            changed_refresh = bool(lrt and lrt != cur_refresh)
+            if not (changed_access or changed_refresh):
+                return False
+            if le and le <= now + 30:
+                return False
             newer_expiry = le > max(cur_exp, now + 30)
             rotated_same_expiry = (lrt and lrt != cur_refresh and le >= cur_exp and le > now + 30)
-            if not (la and la != cur_access and (newer_expiry or rotated_same_expiry)):
+            if changed_access:
+                if not (newer_expiry or rotated_same_expiry or not cur_access):
+                    return False
+            elif not (not cur_refresh or newer_expiry):
                 return False
             token_type = str(local_acc.get("token_type") or "Bearer")
             conn = store.connect()
             try:
                 store.update_imported_token(
                     conn, PLATFORM,
-                    {"access_token": la, "refresh_token": lrt or cur_refresh,
+                    {"access_token": la or cur_access,
+                     "refresh_token": lrt or cur_refresh,
                      "token_type": token_type,
-                     "expires_at": le,
-                     "refresh_expires_at": int(acc.get("refresh_expires_at") or 0),
+                     "expires_at": le or cur_exp,
+                     "refresh_expires_at": int(local_acc.get("refresh_expires_at")
+                                               or acc.get("refresh_expires_at") or 0),
                      "refreshed_at": now},
                     dedupe_key=acc.get("dedupe_key") or None,
                     account_id=acc.get("account_id") or None,
@@ -721,10 +793,10 @@ def refresh_account(acc: dict) -> dict:
             finally:
                 conn.close()
             acc.update({
-                "access_token": la,
+                "access_token": la or cur_access,
                 "refresh_token": lrt or cur_refresh,
                 "token_type": token_type,
-                "expires_at": le,
+                "expires_at": le or cur_exp,
             })
             mm.clear_cache()
             return True

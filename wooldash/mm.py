@@ -268,11 +268,20 @@ def read_accounts(force: bool = False, strict: bool = False) -> list[dict]:
 _LOCAL_CACHE: dict[str, tuple] = {}
 
 
+def _local_data_root() -> str:
+    """客户端默认 data root：MINIMAX_DATA_DIR → MAVIS_DATA_DIR → DATA_DIR → ~/.minimax。"""
+    for key in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "DATA_DIR"):
+        value = str(os.environ.get(key) or "").strip()
+        if value:
+            return os.path.expanduser(value)
+    return os.path.expanduser("~/.minimax")
+
+
 def local_auth_dir() -> str:
     env = os.environ.get("MINIMAX_AUTH_JSON")
     if env:
         return os.path.dirname(os.path.expanduser(env))
-    return os.path.expanduser("~/.minimax/auth")
+    return os.path.join(_local_data_root(), "auth")
 
 
 def _region_from_auth_path(path: str) -> str:
@@ -295,9 +304,10 @@ def _local_auth_files() -> list[tuple[str, str]]:
     if env:
         p = os.path.expanduser(env)
         return [(p, _region_from_auth_path(p))] if os.path.isfile(p) else []
-    home = os.path.expanduser("~")
     out: list[tuple[str, str]] = []
-    for path in sorted(glob.glob(os.path.join(home, ".minimax", "auth", "*", "*", "mcode-public", "auth.json"))):
+    root = _local_data_root()
+    for path in sorted(glob.glob(os.path.join(
+            root, "auth", "*", "*", "mcode-public", "auth.json"))):
         out.append((path, _region_from_auth_path(path)))
     return out
 
@@ -726,7 +736,9 @@ def _ensure_token(acc: dict, force: bool = False) -> dict:
     if fresh and not force:
         return {"ok": True, "refreshed": False}
     rt = str(acc.get("refresh_token") or "")
-    if rt:
+    # 没有 refresh_token 时也先尝试 refresh_account：它会采纳官方客户端刚轮换的
+    # 同账号凭据（本地或绑定实例），采纳失败才返回明确的授权提示。
+    if rt or force or not fresh:
         res = mm_oauth.refresh_account(acc)
         if res.get("ok"):
             return res
@@ -809,7 +821,7 @@ def _signed_req(acc: dict, method: str, path: str,
                 timeout=timeout, origin=origin, extra_headers=headers,
             )
             last_code, last_payload = code, payload
-            if code == 401 and not tried_refresh and acc.get("refresh_token"):
+            if code == 401 and not tried_refresh:
                 ens2 = _ensure_token(acc, force=True)
                 if ens2.get("ok") and ens2.get("refreshed"):
                     tried_refresh = True
@@ -834,7 +846,7 @@ def _req(acc: dict, method: str, path: str, body: dict | None = None,
         code = 401 if ens.get("auth") else 0
         return code, {"message": msg, "base_resp": {"status_code": code, "status_msg": msg}}
     code, payload = _send_req(acc, method, path, body=body, timeout=timeout)
-    if code == 401 and acc.get("refresh_token") and not ens.get("refreshed"):
+    if code == 401 and not ens.get("refreshed"):
         ens2 = _ensure_token(acc, force=True)
         if ens2.get("ok") and ens2.get("refreshed"):
             code, payload = _send_req(acc, method, path, body=body, timeout=timeout)
@@ -897,6 +909,33 @@ def _int_value(value, default: int = 0) -> int:
         return default
 
 
+def _checkin_extra_fields(data) -> dict:
+    """提取上游可选返回的签到扩展字段（缺省不写，保持已有值）。"""
+    if not isinstance(data, dict):
+        return {}
+    out: dict = {}
+    for key, aliases in (
+        ("checkin_dates", ("checkin_dates", "checkinDates")),
+        ("streak_bonus_days", ("streak_bonus_days", "streakBonusDays")),
+        ("streak_bonus_credit", ("streak_bonus_credit", "streakBonusCredit")),
+    ):
+        value = next((data.get(alias) for alias in aliases
+                      if data.get(alias) is not None), None)
+        if value is None:
+            continue
+        if key == "checkin_dates":
+            if isinstance(value, (list, tuple)):
+                dates = [str(item).strip() for item in value
+                         if isinstance(item, str) and item.strip()]
+                if dates:
+                    out[key] = dates
+            continue
+        number = _int_value(value, -1)
+        if number >= 0:
+            out[key] = number
+    return out
+
+
 def _compute_checkin_streak(days: list) -> int:
     usable = [d for d in days if isinstance(d, dict)]
     usable.sort(key=lambda d: _int_value(d.get("day_no"), 0))
@@ -946,6 +985,7 @@ def _parse_checkin_status(body: dict) -> dict:
         message = "今日暂不可签"
     else:
         message = "签到状态未知"
+    meta = _checkin_extra_fields(data)
     return {
         "today_checked_in": status == 3,
         "active": status in (2, 3),
@@ -956,6 +996,7 @@ def _parse_checkin_status(body: dict) -> dict:
         "message": message,
         "today_status": status,
         "today_claimable": status == 2,
+        **meta,
     }
 
 
@@ -993,10 +1034,14 @@ def checkin_account(platform: str, acc: dict) -> dict:
             return {"ok": False, "status": "invalid" if auth else "failed", "auth": auth,
                     "code": st.get("code"), "message": st.get("message") or "查询签到状态失败"}
         if st.get("today_checked_in"):
+            meta = {key: st[key] for key in (
+                "checkin_dates", "streak_bonus_days", "streak_bonus_credit")
+                if st.get(key) is not None}
             update_checkin_info(acc, {
                 "last_checkin_time": int(time.time()),
                 "checkin_streak": int(st.get("streak_days") or 0),
                 "checkin_rewards": {"credit": st.get("today_credit")},
+                **meta,
             })
             return {"ok": True, "status": "already_checked", "active": True,
                     "today_checked_in": True, "credit": st.get("today_credit"),
@@ -1027,13 +1072,17 @@ def checkin_account(platform: str, acc: dict) -> dict:
                 return {"ok": False, "status": "failed", "code": code,
                         "message": "MiniMax 未返回签到面板", "terminal": True}
             streak = _compute_checkin_streak(days)
+            bonus = max(0, _int_value(data.get("bonus_points"), 0))
+            credit = points + bonus
             already = claim_result == 2
-            msg = "今日已签到" if already else f"签到成功 +{points} 积分"
-            reward = {"credit": points}
+            msg = "今日已签到" if already else f"签到成功 +{credit} 积分"
+            reward = {"credit": credit}
+            meta = _checkin_extra_fields(data)
             update_checkin_info(acc, {
                 "last_checkin_time": int(time.time()),
                 "checkin_streak": streak,
                 "checkin_rewards": reward,
+                **meta,
             })
             refreshed = quota(acc)
             warning = ""
@@ -1041,9 +1090,10 @@ def checkin_account(platform: str, acc: dict) -> dict:
                 warning = f"签到已完成，积分刷新失败：{(refreshed.get('quota') or {}).get('error') or '未知错误'}"
             return {"ok": True,
                     "status": "already_checked" if already else "success",
-                    "active": True, "today_checked_in": True, "credit": points,
+                    "active": True, "today_checked_in": True, "credit": credit,
+                    "bonus_points": bonus,
                     "streak_days": streak, "message": msg, "warning": warning,
-                    "terminal": False}
+                    "terminal": False, **meta}
         msg = _base_msg(body) or "签到失败"
         if "已签" in msg or "已完成" in msg:
             return {"ok": True, "status": "already_checked", "active": True,

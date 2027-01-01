@@ -325,13 +325,28 @@ class MiniMaxSwitchTests(_support.IsolatedCase):
         self._save_account()
         with mock.patch.object(wb_switch, "_resolve_app_path", return_value="/Applications/MiniMax Code.app"), \
              mock.patch.object(wb_switch, "_stop_client", return_value=True) as stop, \
-             mock.patch.object(wb_switch, "_launch_client", return_value=(True, "")) as launch:
+             mock.patch.object(wb_switch, "_launch_client", return_value=(True, "")) as launch, \
+             mock.patch.object(wb_switch, "_find_running_pids", return_value=[9988]), \
+             mock.patch.object(instances, "bind_default_account") as bind, \
+             mock.patch.object(instances, "record_default_pid") as record:
             res = mm_switch.switch_account("mm-acc", launch=True)
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["stopped"])
         self.assertTrue(res["launched"])
         stop.assert_called_once_with("minimaxcode", "/Applications/MiniMax Code.app")
         launch.assert_called_once_with("/Applications/MiniMax Code.app")
+        bind.assert_called_once_with("minimaxcode", "mm-acc")
+        record.assert_called_once_with(9988, platform="minimaxcode")
+
+    def test_switch_binds_default_instance_without_launch(self) -> None:
+        self._write_initial()
+        self._save_account()
+        with mock.patch.object(instances, "bind_default_account") as bind, \
+             mock.patch.object(instances, "record_default_pid") as record:
+            res = mm_switch.switch_account("mm-acc", launch=False, stop_client=False)
+        self.assertTrue(res["ok"], res)
+        bind.assert_called_once_with("minimaxcode", "mm-acc")
+        record.assert_not_called()
 
     def test_switch_relaunches_old_client_when_aborted_after_stop(self) -> None:
         self._write_initial()
@@ -430,11 +445,15 @@ class MiniMaxSwitchTests(_support.IsolatedCase):
         os.makedirs(os.path.join(inst_root, "auth", "prod", "cn", "mcode-public"), exist_ok=True)
         saved_env = os.environ.pop("MINIMAX_AUTH_JSON", None)
         try:
-            res = mm_switch.switch_account("mm-acc", launch=False, stop_client=False,
-                                           user_data_dir=inst_root)
+            with mock.patch.object(instances, "bind_default_account") as bind, \
+                 mock.patch.object(instances, "record_default_pid") as record:
+                res = mm_switch.switch_account("mm-acc", launch=False, stop_client=False,
+                                               user_data_dir=inst_root)
         finally:
             if saved_env is not None:
                 os.environ["MINIMAX_AUTH_JSON"] = saved_env
+        bind.assert_not_called()
+        record.assert_not_called()
         self.assertTrue(res["ok"], res)
         inst_file = os.path.join(inst_root, "auth", "prod", "cn", "mcode-public", "auth.json")
         self.assertTrue(os.path.isfile(inst_file))
@@ -685,6 +704,60 @@ class MiniMaxSwitchTests(_support.IsolatedCase):
         self.assertEqual(saved["access_token"], "client-new-access")
         self.assertEqual(saved["refresh_token"], "client-new-refresh")
         self.assertEqual(saved["expires_at"], self.future + 600)
+
+    def test_refresh_account_adopts_client_credentials_without_refresh_token(self) -> None:
+        key = self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="",
+                           expires_at=self.now + 300)
+        auth = self._read_json(self.auth_file)
+        auth["records"][key].update({
+            "accessToken": "client-new-access", "refreshToken": "client-new-refresh",
+            "expiresAtMs": (self.future + 600) * 1000, "generation": 4, "userId": "uid-mm-1",
+        })
+        _support.write_json(self.auth_file, auth)
+        acc = mm.find_account("mm-acc", force=True)
+        self.assertEqual(acc["refresh_token"], "")
+        with mock.patch.object(mm_oauth, "_post_form") as post:
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("from_local"), res)
+        post.assert_not_called()
+        saved = mm.find_account("mm-acc", force=True)
+        self.assertEqual(saved["access_token"], "client-new-access")
+        self.assertEqual(saved["refresh_token"], "client-new-refresh")
+
+    def test_ensure_token_adopts_client_credentials_without_refresh_token(self) -> None:
+        key = self._write_initial(generation=3)
+        self._save_account(access_token="old-access", refresh_token="",
+                           expires_at=self.now - 10)
+        auth = self._read_json(self.auth_file)
+        auth["records"][key].update({
+            "accessToken": "client-new-access", "refreshToken": "client-new-refresh",
+            "expiresAtMs": (self.future + 600) * 1000, "generation": 4, "userId": "uid-mm-1",
+        })
+        _support.write_json(self.auth_file, auth)
+        acc = mm.find_account("mm-acc", force=True)
+        with mock.patch.object(mm_oauth, "_post_form") as post:
+            res = mm._ensure_token(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("from_local"), res)
+        self.assertEqual(acc["access_token"], "client-new-access")
+        post.assert_not_called()
+
+    def test_refresh_account_adopts_peer_refresh_when_access_token_unchanged(self) -> None:
+        self._write_initial(generation=3)
+        self._save_account(access_token="same-access", refresh_token="old-refresh",
+                           expires_at=self.now + 300)
+        acc = mm.find_account("mm-acc", force=True)
+        self._save_account(access_token="same-access", refresh_token="peer-refresh",
+                           expires_at=self.future + 600)
+        with mock.patch.object(mm_oauth, "_post_form") as post:
+            res = mm_oauth.refresh_account(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("from_peer"), res)
+        self.assertEqual(acc["refresh_token"], "peer-refresh")
+        self.assertEqual(acc["expires_at"], self.future + 600)
+        post.assert_not_called()
 
     def test_refresh_account_adopts_rotated_credentials_from_bound_instance(self) -> None:
         self._save_account(access_token="old-access", refresh_token="old-refresh",

@@ -238,6 +238,7 @@ TokenDeck/
 | 文档 | 内容 |
 |---|---|
 | [docs/平台对接与签到方法汇总.md](docs/平台对接与签到方法汇总.md) | 各平台账号来源、鉴权与续期、签到 / 领取逻辑、额度解析、会员判定、接口映射、跨平台约定与完整变更记录 |
+| [docs/MiniMax系列功能清单与实现说明.md](docs/MiniMax系列功能清单与实现说明.md) | MiniMax Code 账号、token 续期与回写、签到、额度、切号、多实例、前端与 Cockpit 对齐说明 |
 | [docs/TokenDeck-三平台全量功能测试报告-20261225.md](docs/TokenDeck-三平台全量功能测试报告-20261225.md) | v0.3.0 时点 TRAE / WorkBuddy 四端 / MiniMax Code 全量功能复测快照（82 项检查点） |
 | [assets/icons/README.md](assets/icons/README.md) | 应用图标源文件、icns / ico 与导出尺寸说明 |
 | [docs/TokenDeck-五平台全量测试与多系统兼容报告-20261230.md](docs/TokenDeck-五平台全量测试与多系统兼容报告-20261230.md) | v0.4.4 历史测试快照（含当时的多系统兼容验证与 CI 说明） |

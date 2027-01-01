@@ -13,7 +13,7 @@ try:
 except ImportError:
     import _support
 
-from wooldash import accounts, scheduler, server, store, transfer, xiaohuanxiong
+from wooldash import accounts, instances, mm_oauth, scheduler, server, store, transfer, xiaohuanxiong
 
 PLATFORMS = (
     "trae_cn", "trae_solo_cn", "trae", "trae_solo",
@@ -138,6 +138,47 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
             return resp.status, raw
         finally:
             conn.close()
+
+    def test_minimax_login_peek_and_instance_window_endpoints(self) -> None:
+        code, raw = self._req("GET", "/api/accounts/minimax/login/peek?mode=add")
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(raw)["pending"])
+
+        fake_pending = {
+            "ok": True, "login_id": "lid-1", "user_code": "UC-1",
+            "verification_uri": "https://account.minimax.cn/oauth",
+            "url": "https://account.minimax.cn/oauth", "interval_seconds": 3,
+            "reauth": True,
+        }
+        with mock.patch.object(mm_oauth, "peek_pending_login",
+                               return_value=fake_pending) as peek:
+            code, raw = self._req(
+                "GET", "/api/accounts/minimax/login/peek?mode=reauth&reauth_account_id=acc-9")
+        self.assertEqual(code, 200)
+        body = json.loads(raw)
+        self.assertTrue(body["pending"])
+        self.assertEqual(body["user_code"], "UC-1")
+        self.assertEqual(body["login_id"], "lid-1")
+        peek.assert_called_once_with("acc-9", "reauth")
+
+        with mock.patch.object(instances, "open_instance_window",
+                               return_value={"ok": True, "pid": 5}) as focus:
+            code, raw = self._req(
+                "POST", "/api/workbuddy/instances/open-window",
+                {"platform": "minimaxcode", "id": "__default__"})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["pid"], 5)
+        focus.assert_called_once_with(
+            {"platform": "minimaxcode", "id": "__default__"}, "minimaxcode")
+
+        with mock.patch.object(instances, "close_all_instances",
+                               return_value={"ok": True, "stopped": 2}) as close:
+            code, raw = self._req(
+                "POST", "/api/workbuddy/instances/close-all",
+                {"platform": "minimaxcode"})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["stopped"], 2)
+        close.assert_called_once_with({"platform": "minimaxcode"}, "minimaxcode")
 
     def test_trae_auto_checkin_endpoints(self) -> None:
         code, raw = self._req("GET", "/api/trae/auto-checkin/config")
