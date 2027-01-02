@@ -29,9 +29,10 @@ from . import sslctx
 from .local_http import LoopbackHTTPServer
 
 PLATFORM = "trae_cn"
-PLATFORMS = ("trae_cn", "trae_solo_cn", "trae", "trae_solo")
+PLATFORMS = ("trae_cn",)
+LEGACY_PLATFORMS = ("trae_solo_cn", "trae", "trae_solo")
 CLIENT_ID = "ono9krqynydwx5"
-SOLO_CLIENT_ID = "en1oxy7wnw8j9n"
+LEGACY_SOLO_CLIENT_ID = "en1oxy7wnw8j9n"
 APP_VERSION = "3.5.66"
 PLUGIN_VERSION = "local"
 AUTH_FROM = "trae"
@@ -81,33 +82,9 @@ PLATFORM_INFO = {
         "client_id": CLIENT_ID, "auth_domain": "www.trae.cn",
         "storage_env": "TRAE_CN_STATE_JSON",
     },
-    "trae_solo_cn": {
-        "label": "TRAE SOLO 国内版", "short": "TRAE SOLO", "color": "#2f6bf0", "icon": "trae_cn",
-        "cn": True, "solo": True, "auth_from": "solo",
-        "support": "TRAE SOLO CN", "app_names": ["TRAE SOLO CN.app", "Trae Solo CN.app"],
-        "exe_names": ["TRAE SOLO CN.exe", "Trae.exe", "Electron.exe"],
-        "client_id": SOLO_CLIENT_ID, "auth_domain": "www.trae.cn",
-        "storage_env": "TRAE_SOLO_CN_STATE_JSON",
-    },
-    "trae": {
-        "label": "TRAE", "short": "TRAE", "color": "#2f6bf0", "icon": "trae",
-        "cn": False, "solo": False, "auth_from": "trae",
-        "support": "Trae", "app_names": ["Trae.app", "Trae.exe"],
-        "exe_names": ["Trae.exe"],
-        "client_id": CLIENT_ID, "auth_domain": "www.trae.ai",
-        "storage_env": "TRAE_STATE_JSON",
-    },
-    "trae_solo": {
-        "label": "TRAE SOLO", "short": "TRAE SOLO", "color": "#2f6bf0", "icon": "trae",
-        "cn": False, "solo": True, "auth_from": "solo",
-        "support": "TRAE SOLO", "app_names": ["TRAE SOLO.app", "TRAE SOLO.exe"],
-        "exe_names": ["TRAE SOLO.exe", "Trae.exe", "Electron.exe"],
-        "client_id": SOLO_CLIENT_ID, "auth_domain": "www.trae.ai",
-        "storage_env": "TRAE_SOLO_STATE_JSON",
-    },
 }
-CHECKIN_PLATFORMS = ("trae_cn", "trae_solo_cn")
-CN_PLATFORMS = ("trae_cn", "trae_solo_cn")
+CHECKIN_PLATFORMS = ("trae_cn",)
+CN_PLATFORMS = ("trae_cn",)
 
 LOGIN_TTL = 600
 _OAUTH_POLL_INTERVAL_MS = 250
@@ -122,11 +99,15 @@ _metadata_locks: dict[str, threading.RLock] = {}
 
 
 def platform_of(value=None) -> str:
-    """把平台 ID 或账号对象归一为 TRAE 平台 ID（未知值回退到 trae_cn）。"""
+    """把平台 ID 或账号对象归一为当前受支持的 TRAE 平台 ID。"""
+    return _supported_platform(value) or PLATFORM
+
+
+def _supported_platform(value=None) -> str:
     if isinstance(value, dict):
         value = value.get("platform") or PLATFORM
     raw = str(value or PLATFORM).strip().lower().replace("-", "_")
-    return raw if raw in PLATFORM_INFO else PLATFORM
+    return raw if raw in PLATFORM_INFO else ""
 
 
 def platform_info(value=None) -> dict:
@@ -331,6 +312,17 @@ def _account_routing(acc: dict) -> dict:
         ("authClientId",), ("clientId",), ("ClientID",),
         ("exchangeResponse", "ClientID"), ("exchangeResponse", "Result", "ClientID"),
     ) or str(extra.get("client_id") or "")
+    if platform_id == PLATFORM:
+        if client_id == LEGACY_SOLO_CLIENT_ID:
+            client_id = ""
+        return {
+            "platform": platform_id,
+            "login_region": "cn",
+            "store_region": "CN",
+            "ai_region": "CN",
+            "client_id": client_id or info["client_id"],
+            "login_host": "https://api.trae.cn",
+        }
     return {
         "platform": platform_id,
         "login_region": login_region or ("cn" if info.get("cn") else "sg"),
@@ -894,23 +886,27 @@ def _pending_dir() -> str:
 
 
 def _pending_path(platform_id: str) -> str:
+    plat = _supported_platform(platform_id)
+    if not plat:
+        return ""
     return os.path.join(
-        _pending_dir(), f"trae_oauth_pending_{platform_of(platform_id)}.json"
+        _pending_dir(), f"trae_oauth_pending_{plat}.json"
     )
 
 
 def _legacy_pending_paths(platform_id: str) -> list[str]:
-    if platform_of(platform_id) != "trae":
-        return []
-    return [os.path.join(_pending_dir(), "trae_oauth_pending.json")]
+    return []
 
 
 def _pending_files_for_platform(platform_id: str) -> list[str]:
-    return [_pending_path(platform_id), *_legacy_pending_paths(platform_id)]
+    path = _pending_path(platform_id)
+    return [path] if path else []
 
 
 def _persist_pending(session: dict) -> None:
-    plat = platform_of(session.get("platform") or PLATFORM)
+    plat = _supported_platform(session.get("platform") or PLATFORM)
+    if not plat:
+        return
     path = _pending_path(plat)
     if session.get("status") not in ("pending",):
         for old_path in _pending_files_for_platform(plat):
@@ -945,7 +941,9 @@ def _persist_pending(session: dict) -> None:
 
 
 def _load_pending_for_platform(platform_id: str) -> dict | None:
-    plat = platform_of(platform_id)
+    plat = _supported_platform(platform_id)
+    if not plat:
+        return None
     candidates: list[dict] = []
     for path in _pending_files_for_platform(plat):
         if not os.path.isfile(path):
@@ -957,10 +955,8 @@ def _load_pending_for_platform(platform_id: str) -> dict | None:
             continue
         if not isinstance(data, dict) or data.get("status") != "pending":
             continue
-        state_platform = str(data.get("platform") or plat)
-        if path in _legacy_pending_paths(plat) and not data.get("platform"):
-            state_platform = "trae"
-        if platform_of(state_platform) != plat:
+        state_platform = _supported_platform(data.get("platform") or plat)
+        if state_platform != plat:
             try:
                 os.remove(path)
             except OSError:
@@ -1058,7 +1054,9 @@ def _start_callback_server(session: dict, port: int = 0,
 
 def start_login(platform_id: str = PLATFORM) -> dict:
     cleanup_sessions()
-    plat = platform_of(platform_id)
+    plat = _supported_platform(platform_id)
+    if not plat:
+        raise ValueError("TRAE 仅支持国内版（trae_cn）")
     info = platform_info(plat)
     client = client_info(plat)
     with _lock:
@@ -1301,7 +1299,9 @@ def _finish_login(session: dict, params: dict):
         session["status"] = "pending"
         return
 
-    plat = platform_of(session.get("platform") or PLATFORM)
+    plat = _supported_platform(session.get("platform") or PLATFORM)
+    if not plat:
+        raise RuntimeError("TRAE 仅支持国内版（trae_cn）")
     info = platform_info(plat)
     client = session.get("client") or client_info(plat)
     login_region = (params.get("loginRegion") or params.get("login_region")
@@ -1338,6 +1338,9 @@ def _finish_login(session: dict, params: dict):
                   or ("cn" if info.get("cn") else "")).strip().lower()
     login_host = str(params.get("loginHost") or params.get("login_host")
                      or params.get("LoginHost") or session.get("login_host") or "").strip()
+    if plat == PLATFORM:
+        login_region = "cn"
+        login_host = f"https://{info['auth_domain']}"
     raw_auth = {
         "token": fields["access_token"],
         "accessToken": fields["access_token"],
@@ -1479,8 +1482,11 @@ def submit_callback_url(login_id: str, callback_url: str, platform_id: str = "")
                 _sessions[login_id] = session
     if not session:
         return {"ok": False, "status": "expired", "error": "登录会话不存在或已过期，请重新发起"}
-    if platform_id and platform_of(platform_id) != platform_of(session.get("platform")):
-        return {"ok": False, "error": "登录平台不匹配"}
+    if platform_id:
+        requested = _supported_platform(platform_id)
+        current = _supported_platform(session.get("platform"))
+        if not requested or requested != current:
+            return {"ok": False, "error": "登录平台不匹配"}
     if raw.startswith("?"):
         raw = "http://127.0.0.1/authorize" + raw
     elif raw.startswith("/authorize"):

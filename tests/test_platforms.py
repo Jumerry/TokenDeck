@@ -145,18 +145,18 @@ class TraeTests(_support.IsolatedCase):
 
     def test_add_with_token_uses_auth_origin_for_profile(self) -> None:
         from wooldash import accounts, store
-        uid = "u-add-intl"
+        uid = "u-add-cn"
         token = _support.fake_jwt({"data": {"id": uid}, "exp": _future()})
         conn = store.connect()
         try:
             with mock.patch.object(trae, "_get_user_info", return_value={
-                    "Result": {"UserID": uid, "ScreenName": "Intl User"}}) as user_info, \
+                    "Result": {"UserID": uid, "ScreenName": "CN User"}}) as user_info, \
                     mock.patch.object(trae, "refresh_account_credits", return_value={}):
-                res = trae.add_with_token(conn, "trae", token)
+                res = trae.add_with_token(conn, "trae_cn", token)
             self.assertTrue(res.get("ok"), res)
-            self.assertEqual(user_info.call_args.args[1], "https://api.trae.ai")
-            saved = accounts.get_by_uid(conn, "trae", uid)
-            self.assertEqual(saved["name"], "Intl User")
+            self.assertEqual(user_info.call_args.args[1], "https://api.trae.cn")
+            saved = accounts.get_by_uid(conn, "trae_cn", uid)
+            self.assertEqual(saved["name"], "CN User")
         finally:
             conn.close()
 
@@ -287,26 +287,20 @@ class TraeTests(_support.IsolatedCase):
         self.assertEqual(rotated.get("__error__"), "auth")
         self.assertEqual(renew.call_count, 1)
 
-    def test_platform_variants_device_ids_and_auth_url(self) -> None:
+    def test_trae_cn_device_ids_and_auth_url(self) -> None:
         cn_dev = trae._generate_device_id(True)
         self.assertEqual(len(cn_dev), 15)
         self.assertTrue(cn_dev.isdigit() and not cn_dev.startswith("0"))
-        intl_dev = trae._generate_device_id(False)
-        self.assertEqual(len(intl_dev), 19)
-        self.assertTrue(intl_dev.isdigit() and not intl_dev.startswith("0"))
         cn_mid = trae._generate_machine_id(True)
         self.assertEqual(len(cn_mid), 64)
-        int(intl_mid := trae._generate_machine_id(False), 16)
-        self.assertEqual(len(intl_mid), 32)
         url = trae._build_auth_url(
             "https://www.trae.cn", "trace", "http://127.0.0.1:1/authorize", "ch",
-            "dev", "mach", "Apple", "macOS", "mac", platform_id="trae_solo",
-            client={"client_id": trae.SOLO_CLIENT_ID, "app_version": "9.9.9",
+            "dev", "mach", "Apple", "macOS", "mac", platform_id="trae_cn",
+            client={"client_id": trae.CLIENT_ID, "app_version": "9.9.9",
                     "plugin_version": "p1", "app_type": "quality"})
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
-        self.assertEqual(q.get("client_id"), trae.SOLO_CLIENT_ID)
-        self.assertEqual(q.get("auth_from"), "solo")
-        self.assertEqual(q.get("hide_saas_login"), "true")
+        self.assertEqual(q.get("client_id"), trae.CLIENT_ID)
+        self.assertEqual(q.get("auth_from"), "trae")
         self.assertEqual(q.get("x_app_version"), "9.9.9")
 
     def test_oauth_callback_error_and_manual_param_parsing(self) -> None:
@@ -533,18 +527,18 @@ class TraeTests(_support.IsolatedCase):
         self.assertEqual(res.get("credits"), 30)
         self.assertEqual(urls, [trae.CHECKIN_STATUS, trae.CHECKIN_CLAIM, trae.CHECKIN_STATUS])
 
-    def test_trae_checkin_config_defaults_and_shared_family(self) -> None:
+    def test_trae_cn_checkin_config_defaults(self) -> None:
         from wooldash import accounts, store
         conn = store.connect()
         try:
             cfg = accounts.get_checkin_config(conn, "trae_cn")
             self.assertFalse(cfg["enabled"])
             self.assertEqual((cfg["window_start"], cfg["window_end"]), (360, 720))
-            self.assertEqual(accounts.get_checkin_config(conn, "trae_solo_cn"), cfg)
             new_cfg, err = accounts.set_checkin_config(conn, {"enabled": True, "window_start": 480, "window_end": 600}, "trae_cn")
             self.assertIsNone(err)
-            self.assertTrue(accounts.get_checkin_config(conn, "trae_solo_cn")["enabled"])
-            self.assertEqual(accounts.get_checkin_config(conn, "trae_solo_cn")["window_start"], 480)
+            saved = accounts.get_checkin_config(conn, "trae_cn")
+            self.assertTrue(saved["enabled"])
+            self.assertEqual(saved["window_start"], 480)
         finally:
             conn.close()
 
@@ -569,9 +563,9 @@ class TraeTests(_support.IsolatedCase):
         conn = store.connect()
         try:
             with mock.patch.object(transfer, "_refresh_after_import", return_value={}):
-                res = transfer.import_payload(conn, "trae_solo_cn", root)
+                res = transfer.import_payload(conn, "trae_cn", root)
             self.assertTrue(res.get("ok"))
-            row = accounts.get_by_uid(conn, "trae_solo_cn", "u-storage")
+            row = accounts.get_by_uid(conn, "trae_cn", "u-storage")
             self.assertIsNotNone(row)
             self.assertEqual(row["email"], "s@example.com")
             self.assertEqual(row["device_id"], "1" * 15)
@@ -584,13 +578,13 @@ class TraeTests(_support.IsolatedCase):
         finally:
             conn.close()
 
-    def test_trae_cn_sibling_uid_dedupe_representative(self) -> None:
+    def test_trae_cn_uid_dedupe_representative(self) -> None:
         from wooldash import scheduler
         rows = [
-            {"id": "trae_b", "platform": "trae_solo_cn", "uid": "same-uid"},
+            {"id": "trae_b", "platform": "trae_cn", "uid": "same-uid"},
             {"id": "trae_a", "platform": "trae_cn", "uid": "same-uid"},
             {"id": "trae_c", "platform": "trae_cn", "uid": "other-uid"},
-            {"id": "trae_i", "platform": "trae", "uid": "same-uid"},
+            {"id": "trae_legacy", "platform": "trae_solo_cn", "uid": "same-uid"},
         ]
         reps = scheduler._trae_cn_representatives(rows)
         self.assertEqual(reps.get("same-uid"), "trae_a")
@@ -654,17 +648,16 @@ class TraeTests(_support.IsolatedCase):
         for secret in ("secret-a", "secret-r", "secret-c", "secret-x", "secret-t"):
             self.assertNotIn(secret, raw)
 
-    def test_run_all_specific_trae_platform_is_not_skipped_by_sibling(self) -> None:
+    def test_run_all_only_schedules_trae_cn(self) -> None:
         from wooldash import accounts, scheduler, store
         conn = store.connect()
         try:
-            accounts.upsert_account(conn, {
+            cn = accounts.upsert_account(conn, {
                 "platform": "trae_cn", "uid": "same-uid", "name": "CN",
                 "access_token": "a", "refresh_token": "r"})
             accounts.upsert_account(conn, {
                 "platform": "trae_solo_cn", "uid": "same-uid", "name": "Solo CN",
                 "access_token": "a", "refresh_token": "r"})
-            solo = accounts.get_by_uid(conn, "trae_solo_cn", "same-uid")
             calls = []
 
             def fake_checkin(c, aid, action="manual"):
@@ -674,8 +667,10 @@ class TraeTests(_support.IsolatedCase):
             with mock.patch.object(scheduler, "run_checkin", side_effect=fake_checkin), \
                     mock.patch.object(scheduler, "RO_PLATFORMS", ()), \
                     mock.patch.object(scheduler.time, "sleep"):
-                res = scheduler.run_all(conn, platform="trae_solo_cn")
-            self.assertEqual(calls, [solo["id"]])
+                removed = scheduler.run_all(conn, platform="trae_solo_cn")
+                res = scheduler.run_all(conn, platform="trae_cn")
+            self.assertEqual(removed, [])
+            self.assertEqual(calls, [cn["id"]])
             self.assertEqual(len(res), 1)
             self.assertTrue(res[0].get("ok"))
         finally:

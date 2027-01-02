@@ -29,7 +29,7 @@ class DesktopShellTests(unittest.TestCase):
         js = _read("web/app.js")
         self.assertIn(
             'const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", '
-            '"codebuddy_cn", "codebuddy", "trae_cn", "trae_solo_cn", "trae", "trae_solo"]',
+            '"codebuddy_cn", "codebuddy", "trae_cn"]',
             js,
         )
         self.assertIn(

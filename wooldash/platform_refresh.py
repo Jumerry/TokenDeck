@@ -22,7 +22,7 @@ CONFIG_KEY = "platform_refresh_config"
 STATUS_KEY = "platform_refresh_status"
 
 SUPPORTED = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
-             "trae_cn", "trae_solo_cn", "trae", "trae_solo", "minimaxcode", "xiaohuanxiong", "doubao")
+             "trae_cn", "minimaxcode", "xiaohuanxiong", "doubao")
 DEFAULT_CONFIG = {"quota_minutes": 10, "account_minutes": 1}
 MIN_MINUTES = 1
 MAX_MINUTES = 7 * 24 * 60

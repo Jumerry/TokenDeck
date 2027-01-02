@@ -24,7 +24,7 @@ from . import apps, ospaths, proc_utils, store
 
 DEFAULT_INSTANCE_ID = "__default__"
 PLATFORMS = ("workbuddy", "codebuddy_cn", "codebuddy",
-             "trae_cn", "trae_solo_cn", "trae", "trae_solo", "minimaxcode")
+             "trae_cn", "minimaxcode")
 _INSTANCE_LOCK = threading.RLock()
 _INSTANCE_LOCAL = threading.local()
 _LOCK_TIMEOUT = 5.0
@@ -33,9 +33,6 @@ _INSTANCE_FILES = {
     "codebuddy_cn": "codebuddy_cn_instances.json",
     "codebuddy": "codebuddy_instances.json",
     "trae_cn": "trae_cn_instances.json",
-    "trae_solo_cn": "trae_solo_cn_instances.json",
-    "trae": "trae_instances.json",
-    "trae_solo": "trae_solo_instances.json",
     "minimaxcode": "minimax_code_instances.json",
 }
 _CONFIG_ENV = {
@@ -43,9 +40,6 @@ _CONFIG_ENV = {
     "codebuddy_cn": "CODEBUDDY_CN_USER_DATA_DIR",
     "codebuddy": "CODEBUDDY_USER_DATA_DIR",
     "trae_cn": "TRAE_CN_DATA_DIR",
-    "trae_solo_cn": "TRAE_SOLO_CN_DATA_DIR",
-    "trae": "TRAE_DATA_DIR",
-    "trae_solo": "TRAE_SOLO_DATA_DIR",
 }
 
 
@@ -175,11 +169,7 @@ def _default_config_dir(platform: str = "workbuddy") -> str:
         return os.path.join(base, "CodeBuddy")
     if plat == "trae_cn":
         return os.path.join(base, "Trae CN")
-    if plat == "trae_solo_cn":
-        return os.path.join(base, "TRAE SOLO CN")
-    if plat == "trae":
-        return os.path.join(base, "Trae")
-    return os.path.join(base, "TRAE SOLO")
+    raise ValueError("不支持的实例平台")
 
 
 def _default_user_data_dir(platform: str = "workbuddy") -> str:
@@ -534,7 +524,7 @@ def trae_bound_account_contexts() -> list[dict]:
     """默认实例和子实例当前绑定的 TRAE 账号及其 storage.json。"""
     out: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
-    for plat in ("trae_cn", "trae_solo_cn", "trae", "trae_solo"):
+    for plat in ("trae_cn",):
         data = _load(plat)
         default = data.get("defaultSettings") or {}
         default_id = str(default.get("bindAccountId") or "").strip()
@@ -883,7 +873,7 @@ def start_instance(payload: dict, platform: str = "workbuddy") -> dict:
             mm_switch.finish_client_switch(prepared)
     _record_pid(pid)
     _save(data, plat)
-    if plat in ("trae_cn", "trae_solo_cn", "trae", "trae_solo") and bind_id:
+    if plat == "trae_cn" and bind_id:
         try:
             from . import trae
             storage_path = os.path.join(

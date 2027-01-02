@@ -11,7 +11,7 @@
   <img alt="backend" src="https://img.shields.io/badge/backend-Python%203.9%2B%20%C2%B7%20stdlib-3776ab?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="frontend" src="https://img.shields.io/badge/frontend-Vanilla%20JS%20%C2%B7%20Zero%20Deps-f59e0b?style=flat-square&amp;logo=javascript&amp;logoColor=black">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square">
-  <img alt="version" src="https://img.shields.io/badge/version-0.5.0-6366f1?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.6.0-6366f1?style=flat-square">
 </p>
 
 [功能特性](#-功能特性) · [已接入平台](#-已接入平台) · [快速开始](#-快速开始) · [桌面端与发布](#-桌面端与发布) · [架构一览](#-架构一览) · [安全与隐私](#-安全与隐私) · [文档](#-文档)
@@ -38,7 +38,7 @@
 
 ## 🔌 已接入平台
 
-当前已接入 **5 个平台家族 / 11 个平台端**：
+当前已接入 **5 个平台家族 / 8 个平台端**：
 
 | 平台家族 | 端 / ID | 账号来源 | 每日签到 | 额度 / 积分 | 会员标识 | 失效重授权 |
 |---|---|---|:---:|:---:|:---:|:---:|
@@ -46,8 +46,9 @@
 | **WorkBuddy 系列** | `workbuddy` · `workbuddy_ai` · `codebuddy_cn` · `codebuddy` | 官方客户端共享登录文件（只读，兼容新版加密登录字段）+ OAuth / JSON / 国内版互转 | ✅ | ✅ 逐条资源到期 | ✅ | ✅ |
 | **MiniMax Code** | `minimaxcode` | 官方设备码授权、粘贴 access token、本机 `auth.json` 只读导入、Cockpit / JSON 导入、多实例 | ✅ | ✅ 额度包明细 / 分页积分包 / 临期积分 | ✅ | ✅ |
 | **商汤小浣熊** | `xiaohuanxiong` | 官方网页授权（loopback 回调）、桌面端 `auth.json` / 浏览器 Cookie 只读、JSON 导入 | ⚠️ 官方验证码手动领取页（可自动打开） | ✅ 积分余额与时效 | ✅ | ✅ |
-| **豆包** | `doubao` | 本机豆包电脑版 Cookie 只读导入、JSON / Cookie 字符串导入 | ✅ 每日签到（体验额度） | ✅ 体验额度与到期明细 | ✅ | ❌（重新登录客户端后重新导入） |
+| **豆包** | `doubao` | 本机豆包电脑版 Cookie 只读导入、JSON / Cookie 字符串导入 | ⚠️ 直连领取受官方安全校验限制；状态与额度可查，签到请到电脑版活动页 | ✅ 体验额度与到期明细 | ✅ | ❌（重新登录客户端后重新导入） |
 
+- **TRAE 单端范围**：当前只支持 `trae_cn`（TRAE 国内版），不再提供 SOLO 国内版、TRAE 国际版、SOLO 国际版的入口、导入、刷新、签到或调度；历史库中的旧平台记录会隐藏而不会自动删除。
 - **WorkBuddy 新版客户端兼容**：官方桌面端 5.6+ 会将本地登录字段加密为 `$wbEncrypted` 信封，本工具从已安装客户端只读派生内存密钥（不落盘、不改写官方文件）解密读取；同时兼容嵌套/旧版扁平会话、企业租户请求头、按日切片额度与 `CycleResetTime` 重置时间。
 - **桌面端账号切换**：`workbuddy` / `workbuddy_ai`、`minimaxcode`、`codebuddy_cn` / `codebuddy`、`trae_cn` 的账号卡片没有独立切号按钮——直接点该账号卡片的「打开」按钮，默认先切换本机客户端到该账号再启动（`POST /api/accounts/switch`）；当前使用的账号则直接打开客户端。统一对齐 Cockpit 显式切号流程：先校验目标凭据（过期先续期），关闭并重启客户端、备份后按各客户端加密格式写入登录态（WorkBuddy `$wbEncrypted`、MiniMax `auth.json` 记录与 generation、CodeBuddy `state.vscdb` safeStorage 与共享登录文件、TRAE `iCubeAuthInfo` `tc` 信封加密），写入后回读复核、失败自动回滚；WorkBuddy 四端切换还按设置迁移本地会话。商汤小浣熊（浏览器 Cookie）与豆包（桌面端 Cookie）暂无上游切号实现，接口返回明确提示，「打开」按钮只打开客户端、不执行切号。
 
@@ -80,7 +81,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 | `./wool digest` | 输出账号与签到文字摘要，适合接入通知机器人 |
 | `./wool serve --port 8765` | 启动本地看板（仅监听 `127.0.0.1`） |
 | `./wool doctor` | 环境与数据自检 |
-| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 11 端、兼容性、桌面自动更新与本机安全，567 个用例） |
+| `python -m unittest discover -s tests -v` | 全量自动化测试（5 平台 / 8 端、兼容性、桌面自动更新与本机安全，572 个用例） |
 | `python scripts/compat_smoke.py` | 跨平台兼容性冒烟测试（macOS / Windows / Linux 通用，零依赖，36 项检查） |
 
 ### 3. 环境变量
@@ -104,7 +105,7 @@ open http://127.0.0.1:8765   # 浏览器打开（Windows 用 start）
 ```bash
 ./app/build.sh                        # 编译原生壳 + 内置后端 -> dist/TokenDeck.app（需 PyInstaller）
 open dist/TokenDeck.app               # 启动：拉起本地后端并打开原生窗口
-./app/build_macos_release.sh 0.5.0   # 生成 release/TokenDeck-0.5.0-macOS-{arm64,x86_64}.{zip,dmg}
+./app/build_macos_release.sh 0.6.0   # 生成 release/TokenDeck-0.6.0-macOS-{arm64,x86_64}.{zip,dmg}
 ```
 
 - **原生壳**：Swift + WKWebView，按芯片分别构建 **arm64 / x86_64 单架构包**，最低 macOS 14.0；关闭窗口即退出并结束后端；后端异常退出时壳自动拉起；默认端口 8765 被占用时自动在 **8765–8784** 选择空闲端口。
@@ -216,7 +217,7 @@ TokenDeck/
 │   ├── test_platforms.py    5 平台家族 / 8 平台端功能解析与签到、额度
 │   ├── test_doubao.py       豆包 Cookie 解密、签到、额度、导入导出与集成
 │   ├── test_compat_paths.py · test_compat_winapi.py  跨系统路径 / URI / DPAPI / PowerShell
-│   ├── test_server_security.py · test_api_integration.py  本地服务安全与 11 端导入导出
+│   ├── test_server_security.py · test_api_integration.py  本地服务安全与 8 端导入导出
 │   ├── test_registry_store.py · test_current_account.py  存储、总览与「当前使用」识别
 │   ├── test_sessions_infra.py · test_windows_shell.py    会话重绑、备份、调度、自动更新与 Windows 壳
 │   └── test_sslctx.py       跨平台 HTTPS 信任库回退（打包版 CA 路径失效修复）
@@ -251,7 +252,7 @@ TokenDeck/
 
 - **自动签到**覆盖 5 个平台家族（TRAE 国内版、WorkBuddy 四端、MiniMax Code、商汤小浣熊、豆包）；商汤小浣熊每日积分受官方验证码保护，自动任务只如实提示手动领取，并在检测到可领取时自动打开本机验证领取页（每账号每天至多一次，可在签到设置中关闭）；周 / 月类目只做提醒、手动标记或跳转。
 - **每日已领判定**：本工具签到成功记录或 Cockpit 只读历史（`success` / `already_checked`）；周 / 月类目仅支持手动勾选。
-- **豆包**：登录态来自本机豆包电脑版 Cookie（只读，不改写官方客户端文件），暂不支持自动刷新 token，失效后需重新登录客户端再导入；每日签到依赖官方活动 `pc_incentive_task_mvp_v3`，活动未开放/临时关闭（`710010702`）时按 `inactive` 可重试处理并退避；企业/工作账号可能没有每日签到任务；自动签到默认关闭，可在平台签到设置中开启；不提供切号、多实例与会话同步；不会通过浏览器自动化伪造签到请求。
+- **豆包**：登录态来自本机豆包电脑版 Cookie（只读，不改写官方客户端文件），暂不支持自动刷新 token，失效后需重新登录客户端再导入；每日签到依赖官方活动 `pc_incentive_task_mvp_v3`。领取接口返回 `710010702`（系统错误）表示豆包拒绝了缺少官方客户端安全校验的直连请求，TokenDeck 将当日状态记为「需手动签到」且不再自动重试，请到豆包电脑版活动页手动签到；企业/工作账号可能没有每日签到任务；自动签到默认关闭，可在平台签到设置中开启；不提供切号、多实例与会话同步；不会通过浏览器自动化伪造签到请求。
 - **商汤小浣熊**：不伪造验证码、不代答；积分账单上游只保留近 3 个月，更早奖励积分按注册日估算并标注「预计到期」；仅接入积分查询与每日领取，不调用模型对话接口。
 - **WorkBuddy Code 国际版**会话支持浏览与删除，暂不支持更换工作区目录；重绑前会检测并拒绝在客户端运行时执行（请先退出客户端）。
 - **WorkBuddy 与 WorkBuddy Code 国内版互转**通过本工具凭据覆盖层实现，不改写客户端或 Cockpit 文件，互转账号跟随来源平台最新凭据。

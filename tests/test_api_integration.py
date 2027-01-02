@@ -1,4 +1,4 @@
-"""端到端 API 与跨平台 JSON 导入/导出集成测试（5 个平台家族 / 11 个平台端）。"""
+"""端到端 API 与跨平台 JSON 导入/导出集成测试（5 个平台家族 / 8 个平台端）。"""
 from __future__ import annotations
 
 import http.client
@@ -16,7 +16,7 @@ except ImportError:
 from wooldash import accounts, doubao, instances, mm_oauth, scheduler, server, store, transfer, xiaohuanxiong
 
 PLATFORMS = (
-    "trae_cn", "trae_solo_cn", "trae", "trae_solo",
+    "trae_cn",
     "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
     "minimaxcode", "xiaohuanxiong", "doubao",
 )
@@ -39,18 +39,6 @@ class ImportExportTests(_support.IsolatedCase):
             "trae_cn": {"accounts": [{
                 "uid": "trae-json-1", "name": "Trae JSON", "email": "trae@example.com",
                 "access_token": "at-trae-json", "refresh_token": "rt-trae-json",
-            }]},
-            "trae_solo_cn": {"accounts": [{
-                "uid": "trae-solo-cn-json-1", "name": "Trae Solo CN JSON",
-                "access_token": "at-trae-solo-cn", "refresh_token": "rt-trae-solo-cn",
-            }]},
-            "trae": {"accounts": [{
-                "uid": "trae-intl-json-1", "name": "Trae Intl JSON",
-                "access_token": "at-trae-intl", "refresh_token": "rt-trae-intl",
-            }]},
-            "trae_solo": {"accounts": [{
-                "uid": "trae-solo-json-1", "name": "Trae Solo JSON",
-                "access_token": "at-trae-solo", "refresh_token": "rt-trae-solo",
             }]},
         }
         for plat in ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"):
@@ -420,6 +408,26 @@ class HttpApiIntegrationTests(_support.IsolatedCase):
         code, raw = self._req("GET", "/api/checkin/history?platform=workbuddy&account_id=acc")
         self.assertEqual(code, 200)
         self.assertEqual(self._req("GET", "/api/not-exists")[0], 404)
+
+    def test_doubao_legacy_history_is_normalized_to_manual(self) -> None:
+        today = time.strftime("%Y-%m-%d")
+        conn = store.connect()
+        try:
+            store.save_accounts(conn, "doubao", [{
+                "id": "legacy-acc", "name": "旧豆包记录", "plan": "免费体验", "tags": []}], {})
+            store.set_ro_checkin_state(conn, "doubao", "legacy-acc", today,
+                                       "inactive", None, "系统错误")
+        finally:
+            conn.close()
+        code, raw = self._req(
+            "GET", "/api/checkin/history?platform=doubao&account_id=legacy-acc")
+        self.assertEqual(code, 200)
+        body = json.loads(raw)
+        row = next((h for h in body.get("history") or [] if h.get("date") == today), None)
+        self.assertIsNotNone(row)
+        self.assertEqual(row.get("status"), "inactive")
+        self.assertTrue(row.get("manual_required"))
+        self.assertIn("豆包电脑版", row.get("message") or "")
 
     def test_xhx_claim_request_endpoint_forwards_to_official_api(self) -> None:
         """领取页经本机后端转发官方接口：白名单外的接口与无效会话返回 400，缺令牌返回 403。"""

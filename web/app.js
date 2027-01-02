@@ -18,13 +18,13 @@ let JSON_IMPORT_STATE = null; // { platform }
 let EXPORT_STATE = null; // { platform, res, doc }
 let LOGIN = { id: null, url: null, timer: null, closeTimer: null, gen: 0, mode: "add", oauth: false, reauth: null };
 const OAUTH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
-const TRAE_PLATFORMS = ["trae_cn", "trae_solo_cn", "trae", "trae_solo"];
+const TRAE_PLATFORMS = ["trae_cn"];
 const TOKEN_PLATFORMS = [...OAUTH_PLATFORMS, ...TRAE_PLATFORMS, "minimaxcode"];
-const TRAE_CN_PLATFORMS = ["trae_cn", "trae_solo_cn"];
+const TRAE_CN_PLATFORMS = ["trae_cn"];
 const isTraePlatform = (pid) => TRAE_PLATFORMS.includes(pid);
 const isTraeCnPlatform = (pid) => TRAE_CN_PLATFORMS.includes(pid);
 // 支持从本工具直接写入本机客户端登录态并切换的桌面端平台
-const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", "codebuddy_cn", "codebuddy", "trae_cn", "trae_solo_cn", "trae", "trae_solo"];
+const SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "minimaxcode", "codebuddy_cn", "codebuddy", "trae_cn"];
 // WorkBuddy 系列（含 WorkBuddy Code 国内 / 国际版）切号时迁移本地会话
 const SESSION_SYNC_SWITCH_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 const WB_PROBE_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
@@ -111,16 +111,13 @@ function fmtMinute(m) {
 /* ---------------- 看板 ---------------- */
 const LINK_FAMILY_META = {
   trae_cn: { icon: "trae_cn", mono: "T", color: "#2f6bf0" },
-  trae_solo_cn: { icon: "trae_cn", mono: "TS", color: "#2f6bf0" },
-  trae: { icon: "trae", mono: "T", color: "#2f6bf0" },
-  trae_solo: { icon: "trae", mono: "TS", color: "#2f6bf0" },
   workbuddy: { icon: "cbwb", mono: "WB", color: "#0d9488" },
   minimaxcode: { icon: "minimaxcode", mono: "MM", color: "#db2777" },
   xiaohuanxiong: { icon: "xiaohuanxiong", mono: "浣", color: "#f26b1d" },
   doubao: { icon: "doubao", mono: "豆", color: "#3a7afe" },
 };
 const LINK_FAMILIES = [
-  { id: "trae_cn", label: "TRAE 系列", platforms: ["trae_cn", "trae_solo_cn", "trae", "trae_solo"] },
+  { id: "trae_cn", label: "TRAE 国内版", platforms: ["trae_cn"] },
   { id: "workbuddy", label: "WorkBuddy 系列", platforms: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] },
   { id: "minimaxcode", label: "MiniMax Code", platforms: ["minimaxcode"] },
   { id: "xiaohuanxiong", label: "商汤小浣熊", platforms: ["xiaohuanxiong"] },
@@ -218,7 +215,7 @@ const cardTpl = (it) => {
 function dashLinkedFallback(ov) {
   const groups = Object.fromEntries((ov.accounts || []).map((g) => [g.platform, g]));
   const fams = [
-    { id: "trae_cn", label: "TRAE 系列", platforms: ["trae_cn", "trae_solo_cn", "trae", "trae_solo"] },
+    { id: "trae_cn", label: "TRAE 国内版", platforms: ["trae_cn"] },
     { id: "workbuddy", label: "WorkBuddy 系列", platforms: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] },
     { id: "minimaxcode", label: "MiniMax Code", platforms: ["minimaxcode"] },
     { id: "xiaohuanxiong", label: "商汤小浣熊", platforms: ["xiaohuanxiong"] },
@@ -398,9 +395,6 @@ function renderDash() {
 /* ---------------- 账号 ---------------- */
 const PLATFORMS_IN_SCOPE = [
   { id: "trae_cn", label: "TRAE 国内版", short: "TRAE", mono: "T", color: "#2f6bf0", ready: true, desc: "字节 TRAE 编程助手，每日签到领积分。" },
-  { id: "trae_solo_cn", label: "TRAE SOLO 国内版", short: "TRAE SOLO", mono: "TS", color: "#2f6bf0", ready: true, desc: "字节 TRAE SOLO 国内版，支持每日签到。" },
-  { id: "trae", label: "TRAE", short: "TRAE", mono: "T", color: "#2f6bf0", ready: true, desc: "字节 TRAE 国际版，支持 OAuth 登录、切换账号与额度查询。" },
-  { id: "trae_solo", label: "TRAE SOLO", short: "TRAE SOLO", mono: "TS", color: "#2f6bf0", ready: true, desc: "字节 TRAE SOLO 国际版，支持 OAuth 登录、切换账号与额度查询。" },
   { id: "cbwb", label: "WorkBuddy", short: "WorkBuddy", mono: "WB", color: "#0d9488", ready: true, desc: "WorkBuddy / WorkBuddy Code 合并展示，可在分组内切换 WorkBuddy 国内版 / WorkBuddy 国际版 / WorkBuddy Code 国内版 / WorkBuddy Code 国际版。" },
   { id: "minimaxcode", label: "MiniMax Code", short: "MiniMax", mono: "MM", color: "#db2777", ready: true, desc: "MiniMax Code 编程助手，每日签到领积分，支持额度明细查询。" },
   { id: "xiaohuanxiong", label: "商汤小浣熊", short: "小浣熊", mono: "浣", color: "#f26b1d", ready: true, desc: "商汤小浣熊 AI 办公助手，读取本机客户端登录态，支持积分余额、每日积分状态与登录心跳。" },
@@ -416,9 +410,6 @@ let PLATFORM_SHOW = null; // null = 全部显示
 // 首页平台明细使用的已接入平台端
 const CONNECTED_ENDPOINTS = [
   { id: "trae_cn", label: "TRAE 国内版", mono: "T", color: "#1a73ff" },
-  { id: "trae_solo_cn", label: "TRAE SOLO 国内版", mono: "TS", color: "#1a73ff" },
-  { id: "trae", label: "TRAE", mono: "T", color: "#1a73ff" },
-  { id: "trae_solo", label: "TRAE SOLO", mono: "TS", color: "#1a73ff" },
   { id: "workbuddy", label: "WorkBuddy 国内版", mono: "WB", color: "#0d9488" },
   { id: "codebuddy_cn", label: "WorkBuddy Code 国内版", mono: "WC", color: "#2563eb" },
   { id: "codebuddy", label: "WorkBuddy Code 国际版", mono: "WC", color: "#7c3aed" },
@@ -429,7 +420,7 @@ const CONNECTED_ENDPOINTS = [
 ];
 // 合并展示的平台家族：侧栏一个入口，分组内用 tab 切换
 const PLATFORM_FAMILY = { cbwb: ["workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai"] };
-const FAMILY_TAB_LABEL = { codebuddy_cn: "WorkBuddy Code 国内版", workbuddy: "WorkBuddy 国内版", codebuddy: "WorkBuddy Code 国际版", workbuddy_ai: "WorkBuddy 国际版", trae_cn: "TRAE 国内版", trae_solo_cn: "TRAE SOLO 国内版", trae: "TRAE", trae_solo: "TRAE SOLO" };
+const FAMILY_TAB_LABEL = { codebuddy_cn: "WorkBuddy Code 国内版", workbuddy: "WorkBuddy 国内版", codebuddy: "WorkBuddy Code 国际版", workbuddy_ai: "WorkBuddy 国际版", trae_cn: "TRAE 国内版" };
 const WB_CHECKIN_PLATFORMS = ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"];
 let CBWB_TAB = "";
 try { CBWB_TAB = localStorage.getItem("wool-cbwb-tab") || ""; } catch (e) {}
@@ -438,7 +429,7 @@ function familyTabsOf(id) { return PLATFORM_FAMILY[id] || null; }
 // 真实平台图标（取自 Cockpit Tools 安装包 Resources/native-menu-icons，压缩后放在 web/icons）
 const PLATFORM_ICON = {
   all: "icons/all.svg",
-  trae_cn: "icons/trae_cn.png", trae: "icons/trae.png", trae_solo_cn: "icons/trae_cn.png", trae_solo: "icons/trae.png",
+  trae_cn: "icons/trae_cn.png",
   cbwb: "icons/workbuddy.png",
   codebuddy_cn: "icons/codebuddy.png", codebuddy: "icons/codebuddy.png",
   workbuddy: "icons/workbuddy.png", workbuddy_ai: "icons/workbuddy.png",
@@ -779,7 +770,7 @@ let TRAE_CK_MODAL = null;
 const PLATFORM_SITE = {
   codebuddy_cn: "https://www.codebuddy.cn/", codebuddy: "https://www.codebuddy.ai/",
   workbuddy: "https://www.workbuddy.cn/", workbuddy_ai: "https://www.workbuddy.ai/",
-  trae_cn: "https://www.trae.cn/", trae_solo_cn: "https://www.trae.cn/", trae: "https://www.trae.ai/", trae_solo: "https://www.trae.ai/",
+  trae_cn: "https://www.trae.cn/",
   qoder: "https://qoder.com/", qoder_cn: "https://qoder.cn/",
   claude_manager: "https://claude.ai/", codex: "https://chatgpt.com/codex",
   minimaxcode: "https://agent.minimax.cn/",
@@ -803,12 +794,12 @@ const CHEV_SVG = `<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>`;
 const SESS_SVG = `<svg viewBox="0 0 24 24"><path d="M20 15a3 3 0 0 1-3 3H9l-5 3V6a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3z"/><path d="M8 8h8M8 12h5"/></svg>`;
 const GEAR_SVG = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l1.8-1.4-1.8-3.1-2.1.8a7 7 0 0 0-2-1.2L14.2 3h-4.4l-.6 2.9a7 7 0 0 0-2 1.2l-2.1-.8-1.8 3.1 1.8 1.4a7 7 0 0 0 0 2.4L3.3 14.6l1.8 3.1 2.1-.8a7 7 0 0 0 2 1.2l.6 2.9h4.4l.6-2.9a7 7 0 0 0 2-1.2l2.1.8 1.8-3.1-1.8-1.4c.06-.4.1-.8.1-1.2z"/></svg>`;
 
-function readOnlyCheckinState(a) {
+function readOnlyCheckinState(a, pid) {
   if (!a.checkin_supported) return { cls: "gray", txt: "暂无签到" };
   const ck = a.checkin || {};
   if (ck.status === "success" || ck.status === "already_checked") return { cls: "ok", txt: "今日已签" };
   if (ck.status === "failed" || ck.status === "error" || ck.status === "invalid") return { cls: "bad", txt: "签到失败" };
-  if (ck.status === "inactive") return { cls: "gray", txt: /手动/.test(ck.message || "") ? "需手动领取" : "不可签到" };
+  if (ck.status === "inactive") return { cls: "gray", txt: ck.manual_required ? RO_MANUAL_LABEL(pid) : "不可签到" };
   return { cls: "todo", txt: "待签到" };
 }
 
@@ -816,7 +807,7 @@ function roCheckinAction(pid, a) {
   const ck = a.checkin || {};
   if (ck.status === "success" || ck.status === "already_checked") return { act: "checkin-history", cls: "done", disabled: false, title: "今日已签到 · 查看签到记录" };
   if (!a.checkin_supported) return { act: "checkin-history", cls: "muted", disabled: false, title: "查看签到记录（该平台暂无签到）" };
-  if (ck.status === "inactive") return { act: "checkin-history", cls: "muted", disabled: false, title: "今日不可签到 · 查看签到记录" };
+  if (ck.status === "inactive") return { act: "checkin-history", cls: "muted", disabled: false, title: `${ck.message || "今日不可签到"} · 查看签到记录` };
   return { act: "checkin-history", cls: "", disabled: false, title: "查看签到记录 / 立即签到" };
 }
 
@@ -1053,7 +1044,7 @@ async function checkinRoAccount(btn) {
         await startXhxClaim(accId, btn);
       }
     } else {
-    const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : roInactiveMsg(pid, r))
+    const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || RO_MANUAL_LABEL(pid)) : roInactiveMsg(pid, r))
       : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
         : (r.credit != null ? `签到成功 +${r.credit} ${RO_CREDIT_UNIT(pid)}` : (r.message || "签到成功")));
       toast(r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`, /手动/.test(okMsg) ? 5200 : 3600);
@@ -1394,7 +1385,7 @@ function renderAccounts() {
     const expTxt = invalid ? "" : a.next_expiry
       ? `${expIsReset ? "重置" : (expEst ? "预计到期" : "到期")} ${esc(String(a.next_expiry).slice(5, 16))}${dleft != null ? ` · ${dleft < 0 ? "已过期" : dleft === 0 ? "今天" : dleft + " 天后"}` : ""}`
       : (hasNum ? (expRule || "无固定到期时间") : "");
-    const ck = readOnlyCheckinState(a);
+    const ck = readOnlyCheckinState(a, pid);
     const ckAct = roCheckinAction(pid, a);
     const canReauth = invalid && isReauthPlatform(pid);
     const site = PLATFORM_SITE[pid] || "";
@@ -1567,7 +1558,7 @@ function renderAccounts() {
             <button class="card-action-btn danger" type="button" data-act="delete" title="删除账号">${TRASH_SVG}</button>
           </div>`;
       } else {
-        const ck = readOnlyCheckinState(a);
+        const ck = readOnlyCheckinState(a, pid);
         const ckAct = roCheckinAction(pid, a);
         const hasNum = !invalid && a.remaining != null;
         quotaHtml = invalid ? `<span class="tt-muted">登录已失效</span>`
@@ -2427,7 +2418,7 @@ function renderCreditModal() {
   const total = !invalid && a.total != null ? a.total : null;
   const used = hasNum && total != null ? Math.max(total - a.remaining, 0) : null;
   const pct = hasNum && total ? Math.min(100, Math.max(0, Math.round(a.remaining / total * 100))) : null;
-  const ck = readOnlyCheckinState(a);
+  const ck = readOnlyCheckinState(a, CREDIT_MODAL.platform);
   const pkgsAll = invalid ? [] : (a.packages || []);
   const monthlyPkgs = pkgsAll.filter((p) => p.monthly || p.name === "基础体验包" || p.name === "每月赠送通用额度");
   const pkgs = pkgsAll.filter((p) => !(p.monthly || p.name === "基础体验包" || p.name === "每月赠送通用额度"));
@@ -3140,6 +3131,7 @@ function ckModeOf(pid) {
   return "none";
 }
 const RO_CREDIT_UNIT = (pid) => (pid === "doubao" ? "额度" : "积分");
+const RO_MANUAL_LABEL = (pid) => (pid === "doubao" ? "需手动签到" : "需手动领取");
 function roInactiveMsg(pid, r) {
   if (pid === "doubao" && r && r.message) return r.message;
   return "今日不可签到";
@@ -3186,19 +3178,22 @@ function ckAccountsFor(pid) {
     const canDirect = WB_CHECKIN_PLATFORMS.includes(pid) || isTraeCnPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "doubao";
     const total = a.credit_detail?.total != null ? a.credit_detail.total : (a.remaining != null ? a.remaining : null);
     const inactive = ck.status === "inactive";
+    const manual = !!ck.manual_required;
     let cls, statusTxt, statusIco;
     if (invalid) { cls = "bad"; statusTxt = "登录失效"; statusIco = IC.ban; }
     else if (ckOk) { cls = "ok"; statusTxt = "已签到"; statusIco = IC.check; }
     else if (failed) { cls = "bad"; statusTxt = "签到失败"; statusIco = IC.x; }
-    else if (!supported || inactive) { cls = "gray"; statusTxt = (inactive && /手动/.test(ck.message || "")) ? "需手动领取" : "不可签到"; statusIco = IC.ban; }
+    else if (!supported || inactive) { cls = "gray"; statusTxt = (inactive && manual) ? RO_MANUAL_LABEL(pid) : "不可签到"; statusIco = IC.ban; }
     else { cls = "todo"; statusTxt = "未签到"; statusIco = IC.x; }
     let actionHtml;
     if (invalid && isReauthPlatform(pid)) actionHtml = `<button class="btn primary small" type="button" data-act="reauth" data-pf="${esc(pid)}" data-acc="${esc(a.id || "")}" data-name="${esc(a.alias || a.name || "")}">重新授权</button>`;
     else if (invalid) actionHtml = `<button class="btn small warn" type="button" disabled>请重新登录</button>`;
     else if (ckOk) actionHtml = `<button class="btn small ck-claimed" type="button" disabled>${IC.check} 已领取</button>`;
-    else if (inactive) actionHtml = (pid === "xiaohuanxiong" && /手动/.test(ck.message || ""))
+    else if (inactive) actionHtml = (pid === "xiaohuanxiong" && manual)
       ? `<button class="btn primary small" type="button" data-act="xhx-claim" data-pf="xiaohuanxiong" data-acc="${esc(a.id || "")}" data-name="${esc(a.alias || a.name || "")}">${IC.gift} 领取每日积分</button>`
-      : `<button class="btn small" type="button" disabled>${IC.ban} ${/手动/.test(ck.message || "") ? "需手动领取" : "今日不可签到"}</button>`;
+      : (pid === "doubao" && manual)
+        ? `<button class="btn primary small" type="button" data-act="open-doubao" title="在豆包电脑版完成签到后点刷新状态">${IC.gift} 打开豆包电脑版</button>`
+        : `<button class="btn small" type="button" disabled>${IC.ban} ${manual ? RO_MANUAL_LABEL(pid) : "今日不可签到"}</button>`;
     else if (canDirect && supported) actionHtml = `<button class="btn primary small" type="button" data-mck-act="row-checkin" data-kind="ro" data-acc="${esc(a.id || "")}">${IC.gift} 签到</button>`;
     else actionHtml = `<button class="btn small" type="button" disabled>暂不支持签到</button>`;
     const subParts = [label];
@@ -3306,7 +3301,7 @@ function renderCheckinModal() {
       </div>
       <div class="ck-row-mid">
         <span class="ck-status ${r.cls}">${r.statusIco} ${r.statusTxt}</span>
-        ${r.total != null ? `<span class="ck-total">总积分 ${fmtC(r.total)}</span>` : ""}
+        ${r.total != null ? `<span class="ck-total">总${RO_CREDIT_UNIT(pid)} ${fmtC(r.total)}</span>` : ""}
       </div>
       <div class="ck-row-act">${r.actionHtml}</div>
     </div>`).join("")
@@ -3400,7 +3395,7 @@ async function ckRowCheckin(btn) {
           await startXhxClaim(accId, btn);
         }
       } else {
-        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : roInactiveMsg(pid, r))
+        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || RO_MANUAL_LABEL(pid)) : roInactiveMsg(pid, r))
           : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
             : (r.credit != null ? `签到成功 +${r.credit} ${RO_CREDIT_UNIT(pid)}` : (r.message || "签到成功")));
         toast(r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`, /手动/.test(okMsg) ? 5200 : 3600);
@@ -3467,11 +3462,13 @@ function ckhAccountInfo() {
   const invalid = a.status === "invalid" || a.quota_status === "invalid" || ck.status === "invalid";
   const failed = !invalid && ["failed", "error"].includes(ck.status);
   const inactive = !invalid && ck.status === "inactive";
+  const manual = !!ck.manual_required;
   const supported = !!a.checkin_supported;
   const canDirect = (WB_CHECKIN_PLATFORMS.includes(pid) || isTraeCnPlatform(pid) || pid === "minimaxcode" || pid === "xiaohuanxiong" || pid === "doubao") && supported && !invalid && !inactive;
   return {
     name: a.alias || a.name || CKH_MODAL.name || "—", sub: `${label}${cleanPlanText(a.plan) ? ` · ${cleanPlanText(a.plan)}` : ""}${a.alias && a.name ? ` · 原名称 ${a.name}` : ""}`,
     meta, ckOk: ckOk && !invalid, invalid, failed, inactive, supported, canDirect,
+    manual_required: manual,
     total: invalid ? null : (a.credit_detail?.total != null ? a.credit_detail.total : (a.remaining != null ? a.remaining : null)),
     message: invalid ? (isReauthPlatform(pid) ? "账号登录已失效，请点击重新授权" : "账号登录已失效，请重新登录对应客户端") : (ck.message || ""),
   };
@@ -3483,6 +3480,7 @@ function renderAccountCheckinModal() {
   const today = ckTodayStr();
   const info = ckhAccountInfo();
   const meta = info.meta;
+  const unit = RO_CREDIT_UNIT(pid);
   const todayRec = (history || []).find((h) => h.date === today);
   const okToday = info.ckOk || (todayRec && ["success", "already_checked"].includes(todayRec.status));
   const failedToday = !okToday && (info.failed || (todayRec && (todayRec.status === "failed" || todayRec.status === "error")));
@@ -3491,7 +3489,7 @@ function renderAccountCheckinModal() {
   if (info.invalid) { cls = "bad"; statusTxt = "登录失效"; statusIco = IC.ban; }
   else if (okToday) { cls = "ok"; statusTxt = "今日已签到"; statusIco = IC.check; }
   else if (failedToday) { cls = "bad"; statusTxt = "签到失败"; statusIco = IC.x; }
-  else if (info.inactive) { cls = "gray"; statusTxt = "不可签到"; statusIco = IC.ban; }
+  else if (info.inactive) { cls = "gray"; statusTxt = info.manual_required ? RO_MANUAL_LABEL(pid) : "不可签到"; statusIco = IC.ban; }
   else if (!info.supported) { cls = "gray"; statusTxt = "暂无签到"; statusIco = IC.ban; }
   else { cls = "todo"; statusTxt = "待签到"; statusIco = IC.x; }
 
@@ -3504,16 +3502,18 @@ function renderAccountCheckinModal() {
     <span class="ck-status ${cls}" style="margin-left:auto">${statusIco} ${statusTxt}</span>`;
 
   const todayLine = [];
-  if (okToday) todayLine.push(`<span class="ck-reward">${IC.gift}${todayRec?.credit != null ? `+${todayRec.credit} 积分` : "已完成"}</span>`);
+  if (okToday) todayLine.push(`<span class="ck-reward">${IC.gift}${todayRec?.credit != null ? `+${todayRec.credit} ${unit}` : "已完成"}</span>`);
   if (todayRec?.at) todayLine.push(`<span class="muted-txt">${esc(todayRec.at)}</span>`);
-  if (info.total != null) todayLine.push(`<span class="ck-total">总积分 ${fmtC(info.total)}</span>`);
-  if (!okToday && failedToday && (todayRec?.message || info.message)) todayLine.push(`<span class="ck-row-err" style="margin:0">${esc(todayRec?.message || info.message)}</span>`);
+  if (info.total != null) todayLine.push(`<span class="ck-total">总${unit} ${fmtC(info.total)}</span>`);
+  if (!okToday && (failedToday || info.inactive) && (todayRec?.message || info.message)) todayLine.push(`<span class="ck-row-err" style="margin:0">${esc(todayRec?.message || info.message)}</span>`);
 
   let btnHtml;
   if (info.invalid) btnHtml = `<button class="btn primary small" type="button" data-ckh-act="relogin">${isReauthPlatform(pid) ? "重新授权" : "重新登录"}</button>`;
-  else if (info.inactive) btnHtml = (pid === "xiaohuanxiong" && /手动/.test(info.message || ""))
+  else if (info.inactive) btnHtml = (pid === "xiaohuanxiong" && info.manual_required)
     ? `<button class="btn primary small" type="button" data-ckh-act="xhx-claim">${IC.gift} 领取每日积分</button>`
-    : `<button class="btn small" type="button" disabled>${IC.ban} 今日不可签到</button>`;
+    : (pid === "doubao" && info.manual_required)
+      ? `<button class="btn primary small" type="button" data-act="open-doubao">${IC.gift} 打开豆包电脑版</button><button class="btn small" type="button" data-ckh-act="refresh">刷新状态</button>`
+      : `<button class="btn small" type="button" disabled>${IC.ban} ${info.manual_required ? RO_MANUAL_LABEL(pid) : "今日不可签到"}</button>`;
   else if (!info.canDirect) btnHtml = `<button class="btn small" type="button" disabled>暂不支持签到</button>`;
   else if (okToday) btnHtml = `<button class="btn small ck-claimed" type="button" disabled>${IC.check} 今日已签到</button>`;
   else btnHtml = `<button class="btn primary small" type="button" data-ckh-act="checkin">${IC.gift} ${info.inactive ? "重试签到" : "立即签到"}</button>`;
@@ -3539,7 +3539,7 @@ function renderAccountCheckinModal() {
       const inactive = h.status === "inactive";
       const bad = h.status === "failed" || h.status === "error";
       const stCls = ok ? "ok" : inactive ? "gray" : bad ? "bad" : "todo";
-      const stTxt = h.status === "success" ? "签到成功" : h.status === "already_checked" ? "今日已签" : inactive ? "不可签到" : bad ? "签到失败" : "未签到";
+      const stTxt = h.status === "success" ? "签到成功" : h.status === "already_checked" ? "今日已签" : inactive ? (h.manual_required ? RO_MANUAL_LABEL(pid) : "不可签到") : bad ? "签到失败" : "未签到";
       return `<div class="ckh-row">
         <span class="ckh-date">${esc(h.date || "—")}</span>
         <div class="ckh-mid">
@@ -3576,7 +3576,7 @@ async function ckhCheckin(btn) {
           msg = "已打开小浣熊官方验证领取页，完成验证后自动刷新";
         }
       } else {
-        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || "需手动领取") : roInactiveMsg(pid, r))
+        const okMsg = r.status === "inactive" ? (r.manual_required ? (r.message || RO_MANUAL_LABEL(pid)) : roInactiveMsg(pid, r))
           : (r.status === "already_checked" || r.skipped ? "今日已签到，无需重复签到"
             : (r.credit != null ? `签到成功 +${r.credit} ${RO_CREDIT_UNIT(pid)}` : (r.message || "签到成功")));
         msg = r.ok ? okMsg : `签到失败：${r.message || r.error || "未知错误"}`;
@@ -3587,6 +3587,29 @@ async function ckhCheckin(btn) {
     toast("签到失败：" + err.message, 3600);
   } finally {
     try { await reloadAllData(); await refreshAccountCheckinHistory(); } catch (_) {}
+  }
+  if (btn && document.body.contains(btn)) { btn.disabled = false; btn.classList.remove("is-loading"); }
+}
+
+async function ckhRefreshStatus(btn) {
+  if (!CKH_MODAL) return;
+  const pid = CKH_MODAL.pid;
+  if (btn) { btn.disabled = true; btn.classList.add("is-loading"); }
+  try {
+    let r;
+    if (isTraeCnPlatform(pid)) {
+      r = await api("/api/checkin/refresh-status", {});
+    } else if (WB_CHECKIN_PLATFORMS.includes(pid)) {
+      r = await api("/api/wb/refresh-status", { platform: pid });
+    } else {
+      r = await api("/api/platform-refresh/run", { platform: pid, kind: "account" });
+    }
+    if (r && r.ok === false) throw new Error(r.error || "刷新签到状态失败");
+    await reloadAllData();
+    await refreshAccountCheckinHistory();
+    toast("已刷新签到状态");
+  } catch (err) {
+    toast("刷新失败：" + (err.message || "请稍后重试"), 3600);
   }
   if (btn && document.body.contains(btn)) { btn.disabled = false; btn.classList.remove("is-loading"); }
 }
@@ -3753,10 +3776,23 @@ async function psRunCheckin(btn) {
 }
 async function psRefreshCkStatus(btn) {
   const gen = PS_MODAL?.gen;
+  const pid = PS_MODAL?.pid;
+  if (!pid) return;
+  const label = FAMILY_TAB_LABEL[pid] || platformMetaOf(pid).label;
   if (btn) { btn.disabled = true; btn.classList.add("is-loading"); }
   try {
-    const r = await api("/api/checkin/refresh-status", {});
-    toast(traeStatusSummary(r.results));
+    if (isTraeCnPlatform(pid)) {
+      const r = await api("/api/checkin/refresh-status", {});
+      toast(traeStatusSummary(r.results));
+    } else if (WB_CHECKIN_PLATFORMS.includes(pid)) {
+      const r = await api("/api/wb/refresh-status", { platform: pid });
+      if (r && r.ok === false) throw new Error(r.error || "刷新签到状态失败");
+      toast(`已刷新 ${label} 的签到状态`);
+    } else {
+      const r = await api("/api/platform-refresh/run", { platform: pid, kind: "account" });
+      if (r && r.ok === false) throw new Error(r.error || "刷新签到状态失败");
+      toast(r.message || `已刷新 ${label} 的签到状态`);
+    }
     await reloadAllData();
   } catch (err) {
     toast("刷新失败：" + (err.message || "请稍后重试"), 3600);
@@ -4500,9 +4536,6 @@ const QUOTA_PF = {
   workbuddy: { mono: "WB", color: "#0d9488" },
   workbuddy_ai: { mono: "WB", color: "#0f766e" },
   trae_cn: { mono: "T", color: "#1a73ff" },
-  trae_solo_cn: { mono: "TS", color: "#1a73ff" },
-  trae: { mono: "T", color: "#1a73ff" },
-  trae_solo: { mono: "TS", color: "#1a73ff" },
   claude_manager: { mono: "C", color: "#d97706" },
   codebuddy: { mono: "WC", color: "#7c3aed" },
   codex: { mono: "CX", color: "#0f9d8f" },
@@ -7020,6 +7053,7 @@ document.addEventListener("click", async (e) => {
     const hact = ckhBtn.dataset.ckhAct;
     if (hact === "checkin") { ckhCheckin(ckhBtn); return; }
     if (hact === "xhx-claim") { startXhxClaim(CKH_MODAL?.accId, ckhBtn); return; }
+    if (hact === "refresh") { ckhRefreshStatus(ckhBtn); return; }
     if (hact === "relogin") {
       const m = CKH_MODAL; const info = ckhAccountInfo();
       closeAccountCheckinModal();
@@ -7123,6 +7157,7 @@ document.addEventListener("click", async (e) => {
       return;
     }
     if (act === "open-app") { openAccount(actBtn); return; }
+    if (act === "open-doubao") { openPlatform("doubao", actBtn); return; }
     if (act === "pf-refresh") { refreshPlatform(actBtn.dataset.pf, actBtn, act); return; }
     if (act === "ro-refresh") { refreshRoAccount(actBtn); return; }
     if (act === "ro-checkin") { checkinRoAccount(actBtn); return; }

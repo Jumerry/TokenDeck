@@ -706,6 +706,13 @@ class Handler(BaseHTTPRequestHandler):
             cutoff = (date.today() - timedelta(days=13)).isoformat()
             hist = sorted(recs.values(), key=lambda x: (x["date"], x.get("at") or ""), reverse=True)
             hist = [h for h in hist if (h.get("date") or "") >= cutoff][:14]
+            if plat == doubao.PLATFORM:
+                for h in hist:
+                    if not isinstance(h, dict):
+                        continue
+                    view = doubao.stored_checkin_view(h)
+                    h["message"] = view.get("message") or h.get("message") or ""
+                    h["manual_required"] = bool(view.get("manual_required"))
             self._json({"ok": True, "platform": plat, "account_id": acc_id, "history": hist, "days": 14})
             return
 
@@ -905,16 +912,24 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/accounts/trae/login/start":
+            plat = str(payload.get("platform") or trae.PLATFORM).strip()
+            if plat not in trae.PLATFORMS:
+                self._json({"ok": False, "error": "TRAE 仅支持国内版（trae_cn）"}, 400)
+                return
             try:
-                self._json(trae.start_login(str(payload.get("platform") or trae.PLATFORM)))
+                self._json(trae.start_login(plat))
             except Exception as exc:
                 self._json({"error": f"发起登录失败：{exc}"}, 500)
             return
 
         if path == "/api/accounts/trae/login/callback":
+            plat = str(payload.get("platform") or "").strip()
+            if plat and plat not in trae.PLATFORMS:
+                self._json({"ok": False, "error": "TRAE 仅支持国内版（trae_cn）"}, 400)
+                return
             res = trae.submit_callback_url(str(payload.get("login_id") or payload.get("id") or ""),
                                            str(payload.get("callback_url") or payload.get("url") or ""),
-                                           str(payload.get("platform") or ""))
+                                           plat)
             self._json(res, 200 if res.get("ok") else 400)
             return
 

@@ -16,7 +16,7 @@ except ImportError:
 from wooldash import accounts, platform_refresh, report, scheduler, store, wb
 
 EXPECTED_PLATFORMS = {
-    "trae_cn", "trae_solo_cn", "trae", "trae_solo",
+    "trae_cn",
     "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
     "minimaxcode",
     "xiaohuanxiong",
@@ -26,7 +26,7 @@ EXPECTED_FAMILIES = ["trae_cn", "workbuddy", "minimaxcode", "xiaohuanxiong", "do
 
 
 class PlatformRegistryTests(unittest.TestCase):
-    def test_four_families_seven_platforms(self) -> None:
+    def test_five_families_eight_platforms(self) -> None:
         self.assertEqual(len(report.CONNECTED_FAMILIES), 5)
         self.assertEqual([f["id"] for f in report.CONNECTED_FAMILIES], EXPECTED_FAMILIES)
         family_platforms = {p for f in report.CONNECTED_FAMILIES for p in f["platforms"]}
@@ -34,8 +34,8 @@ class PlatformRegistryTests(unittest.TestCase):
         self.assertEqual(set(report.RUNTIME_PLATFORMS), EXPECTED_PLATFORMS)
         self.assertEqual(set(platform_refresh.SUPPORTED), EXPECTED_PLATFORMS)
         self.assertEqual(set(wb.SUPPORTED), {"workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"})
-        self.assertEqual(set(scheduler.RO_PLATFORMS), EXPECTED_PLATFORMS - {"trae_cn", "trae_solo_cn", "trae", "trae_solo"})
-        self.assertEqual(set(scheduler.ADAPTERS), {"trae_cn", "trae_solo_cn", "trae", "trae_solo"})
+        self.assertEqual(set(scheduler.RO_PLATFORMS), EXPECTED_PLATFORMS - {"trae_cn"})
+        self.assertEqual(set(scheduler.ADAPTERS), {"trae_cn"})
         for plat in EXPECTED_PLATFORMS:
             self.assertTrue(report.PLATFORM_LABEL.get(plat))
             self.assertTrue(report.label(plat))

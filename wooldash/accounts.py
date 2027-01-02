@@ -11,6 +11,7 @@ from datetime import date, datetime
 from . import store
 
 SENSITIVE = ("access_token", "refresh_token", "device_key")
+REMOVED_TRAE_PLATFORMS = ("trae_solo_cn", "trae", "trae_solo")
 
 
 def make_id(platform: str, uid: str) -> str:
@@ -38,7 +39,7 @@ DEFAULT_DOUBAO_CHECKIN_CONFIG = {"enabled": False, "window_start": 360,
                                  "retry_interval": 5, "xhx_claim_auto_open": True}
 _CHECKIN_FAMILY_PLATFORMS = {
     "workbuddy": ("workbuddy", "codebuddy_cn", "codebuddy"),
-    "trae_cn": ("trae_cn", "trae_solo_cn"),
+    "trae_cn": ("trae_cn",),
 }
 
 
@@ -62,7 +63,7 @@ def _checkin_family(platform: str | None) -> str:
         return ""
     if plat in ("workbuddy", "codebuddy_cn", "codebuddy"):
         return "workbuddy"
-    if plat in ("trae_cn", "trae_solo_cn"):
+    if plat == "trae_cn":
         return "trae_cn"
     return plat
 
@@ -280,6 +281,8 @@ def list_accounts(conn: sqlite3.Connection, platform: str | None = None) -> list
     dirty = False
     for r in rows:
         d = store.decrypt_managed_row(dict(r))
+        if d.get("platform") in REMOVED_TRAE_PLATFORMS:
+            continue
         cfg = get_checkin_config(conn, d.get("platform"))
         dirty = ensure_schedule(conn, d, cfg) or dirty
         # 窗口 / 重试策略统一取全局配置（不再按账号单独设置）
@@ -502,20 +505,29 @@ def record_checkin(conn: sqlite3.Connection, acc: dict, status: str, message: st
 
 
 def recent_logs(conn: sqlite3.Connection, limit: int = 30) -> list[dict]:
-    rows = conn.execute("SELECT * FROM checkin_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    marks = ",".join("?" for _ in REMOVED_TRAE_PLATFORMS)
+    rows = conn.execute(
+        f"SELECT * FROM checkin_logs WHERE platform NOT IN ({marks}) ORDER BY id DESC LIMIT ?",
+        (*REMOVED_TRAE_PLATFORMS, limit),
+    ).fetchall()
     return [dict(r) for r in rows]
 
 
 def today_stats(conn: sqlite3.Connection) -> dict:
     """本工具托管账号的今日签到统计（与「本地账号」分母一致，按账号去重）。"""
     today = date.today().isoformat()
+    marks = ",".join("?" for _ in REMOVED_TRAE_PLATFORMS)
     rows = conn.execute(
         "SELECT last_checkin_status AS status, count(*) c FROM my_accounts "
-        "WHERE enabled = 1 AND last_checkin_date = ? GROUP BY last_checkin_status",
-        (today,),
+        f"WHERE enabled = 1 AND last_checkin_date = ? AND platform NOT IN ({marks}) "
+        "GROUP BY last_checkin_status",
+        (today, *REMOVED_TRAE_PLATFORMS),
     ).fetchall()
     by_status = {r["status"]: r["c"] for r in rows}
-    total = conn.execute("SELECT count(*) FROM my_accounts WHERE enabled = 1").fetchone()[0]
+    total = conn.execute(
+        f"SELECT count(*) FROM my_accounts WHERE enabled = 1 AND platform NOT IN ({marks})",
+        REMOVED_TRAE_PLATFORMS,
+    ).fetchone()[0]
     ok = sum(by_status.get(s, 0) for s in ("success", "already_checked"))
     failed = sum(by_status.get(s, 0) for s in ("failed", "error", "invalid"))
     return {"total": total, "ok": ok, "failed": failed}

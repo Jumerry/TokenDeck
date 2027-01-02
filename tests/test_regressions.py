@@ -121,6 +121,7 @@ class SecurityAndApiTests(_support.IsolatedCase):
             srv.server_close()
 
     def test_checkin_evidence_cache_refreshes_when_db_changes(self) -> None:
+        from datetime import date
         old_data = cockpit.DATA_DIR
         cockpit.DATA_DIR = self.data
         try:
@@ -137,11 +138,12 @@ class SecurityAndApiTests(_support.IsolatedCase):
                 c.commit()
                 c.close()
 
-            _write('{"date":"2026-12-30","details":[{"accountId":"a1","status":"failed"}]}')
+            day = date.today().isoformat()
+            _write(json.dumps({"date": day, "details": [{"accountId": "a1", "status": "failed"}]}))
             first = cockpit.checkin_evidence(days=2)
             self.assertEqual(first["workbuddy"]["accounts"]["a1"]["status"], "failed")
             time.sleep(0.01)
-            _write('{"date":"2026-12-30","details":[{"accountId":"a1","status":"success"}]}')
+            _write(json.dumps({"date": day, "details": [{"accountId": "a1", "status": "success"}]}))
             second = cockpit.checkin_evidence(days=2)
             self.assertEqual(second["workbuddy"]["accounts"]["a1"]["status"], "success")
         finally:

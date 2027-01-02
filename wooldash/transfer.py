@@ -91,22 +91,28 @@ def _effective_score(c: dict, now: int):
 
 
 def _trae_platform_from_record(payload, raw, default: str = "trae_cn") -> str:
-    """从 Cockpit/本地 TRAE 记录推断所属平台（4 平台）。"""
-    default = default if default in trae.PLATFORMS else "trae_cn"
+    """仅接收 TRAE 国内版记录；历史上的 SOLO 与国际版记录返回空串并跳过。"""
+    default = default if default in trae.PLATFORMS else trae.PLATFORM
     if isinstance(payload, dict):
         for key in ("platform", "platformId", "platform_id", "provider_key"):
             v = str(payload.get(key) or "").strip().lower().replace("-", "_")
             if v in trae.PLATFORMS:
                 return v
+            if v in trae.LEGACY_PLATFORMS:
+                return ""
     if isinstance(raw, dict):
         for key in ("platformId", "platform_id", "platform", "provider_key"):
             v = str(raw.get(key) or "").strip().lower().replace("-", "_")
             if v in trae.PLATFORMS:
                 return v
+            if v in trae.LEGACY_PLATFORMS:
+                return ""
         plat_meta = raw.get("platform") if isinstance(raw.get("platform"), dict) else {}
         v = str(plat_meta.get("platformId") or plat_meta.get("platform_id") or "").strip().lower().replace("-", "_")
         if v in trae.PLATFORMS:
             return v
+        if v in trae.LEGACY_PLATFORMS:
+            return ""
     raw_obj = raw if isinstance(raw, dict) else {}
     cid = ""
     for key in ("authClientId", "clientId", "ClientID"):
@@ -116,25 +122,18 @@ def _trae_platform_from_record(payload, raw, default: str = "trae_cn") -> str:
     if not cid:
         ex = raw_obj.get("exchangeResponse") if isinstance(raw_obj.get("exchangeResponse"), dict) else {}
         cid = str(ex.get("ClientID") or ((ex.get("Result") or {}).get("ClientID") if isinstance(ex.get("Result"), dict) else "") or "").strip()
-    solo = True if cid == trae.SOLO_CLIENT_ID else (False if cid else None)
+    if cid == trae.LEGACY_SOLO_CLIENT_ID:
+        return ""
     hints = [raw_obj.get(k) for k in ("authDomain", "loginHost", "apiHost", "host", "platformName")]
     if isinstance(payload, dict):
         hints.extend([payload.get("host"), payload.get("auth_domain")])
     text = " ".join(str(x or "") for x in hints).strip().lower()
-    if solo is None and not text:
-        return default
-    cn = ("trae.cn" in text or "trae.com.cn" in text)
     if not text:
-        cn = default in trae.CN_PLATFORMS
-    if solo is None:
-        if (default in trae.CN_PLATFORMS) == cn:
-            return default
-        return "trae_cn" if cn else "trae"
-    if solo and cn:
-        return "trae_solo_cn"
-    if solo:
-        return "trae_solo"
-    return "trae_cn" if cn else "trae"
+        return default
+    cn = any(token in text for token in (
+        "trae.cn", "trae.com.cn", "trae cn", "trae-cn", "trae_cn",
+    ))
+    return default if cn else ""
 
 
 def _parse_trae_storage_root(item: dict, platform: str = "trae_cn") -> dict | None:
@@ -312,7 +311,7 @@ def read_cockpit_trae_accounts(force: bool = False) -> list[dict]:
         else:
             item = _parse_cockpit_file(path, key)
             _CACHE[path] = (stamp, item)
-        if item:
+        if item and item.get("platform") in trae.PLATFORMS:
             out.append(item)
     return out
 
@@ -1542,10 +1541,13 @@ def import_payload(conn: sqlite3.Connection, platform: str, obj) -> dict:
     for it in items:
         if not isinstance(it, dict):
             continue
+        declared_platform = str(it.get("platform") or "").strip()
+        if declared_platform and declared_platform not in trae.PLATFORMS:
+            continue
         target_plat = it.get("platform") if it.get("platform") in trae.PLATFORMS else platform
         if any(isinstance(k, str) and (k.startswith("iCubeAuthInfo://") or k.startswith("iCubeServerData://")) for k in it.keys()):
             parsed = _parse_trae_storage_root(it, target_plat)
-            if parsed:
+            if parsed and parsed.get("platform") in trae.PLATFORMS:
                 parsed["cockpit_id"] = it.get("cockpit_id") or it.get("id")
                 cands.append(parsed)
                 continue
@@ -1584,6 +1586,8 @@ def import_payload(conn: sqlite3.Connection, platform: str, obj) -> dict:
             if src not in (None, "") and key not in raw_extra:
                 raw_extra[key] = src
         plat_guess = _trae_platform_from_record(it, auth, target_plat)
+        if plat_guess not in trae.PLATFORMS:
+            continue
         di = auth.get("deviceInfo") if isinstance(auth.get("deviceInfo"), dict) else {}
         cands.append({
             "cockpit_id": it.get("cockpit_id") or it.get("id"), "uid": uid,

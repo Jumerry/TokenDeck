@@ -26,8 +26,6 @@ PLATFORM_SCOPE = {
     "codebuddy": "workbuddy",
     "minimaxcode": "minimaxcode",
     "trae_cn": "trae-cn",
-    "trae": "trae-cn",
-    "trae_solo_cn": "trae-cn",
 }
 
 

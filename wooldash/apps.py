@@ -17,9 +17,6 @@ import webbrowser
 PLATFORM_APPS = {
     # 不同区域客户端是独立应用，不能用国际版作为国内版的兜底，否则切号会误关另一端。
     "trae_cn": (["Trae CN.app"], "https://www.trae.cn/"),
-    "trae": (["Trae.app"], "https://www.trae.ai/"),
-    "trae_solo": (["TRAE SOLO.app"], "https://www.trae.ai/"),
-    "trae_solo_cn": (["TRAE SOLO CN.app", "Trae Solo CN.app"], "https://www.trae.cn/"),
     "codebuddy_cn": (["WorkBuddy Code CN.app"], "https://www.codebuddy.cn/"),
     "codebuddy": (["CodeBuddy.app", "WorkBuddy Code.app"], "https://www.codebuddy.ai/"),
     "workbuddy": (["WorkBuddy.app"], "https://www.workbuddy.cn/"),

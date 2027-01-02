@@ -10,7 +10,7 @@ from . import accounts, doubao, mm, ro_common, store, trae, wb, xiaohuanxiong
 
 ADAPTERS = {plat: trae for plat in trae.PLATFORMS}
 RO_PLATFORMS = tuple(wb.SUPPORTED) + (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM)
-_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, mm.PLATFORM, doubao.PLATFORM, *trae.CN_PLATFORMS}
+_RETRY_INACTIVE_PLATFORMS = {*wb.SUPPORTED, mm.PLATFORM, *trae.CN_PLATFORMS}
 
 _state_lock = threading.Lock()
 _retry_state: dict[str, dict] = {}  # key -> {"date": iso, "attempts": n, "next": ts}
@@ -113,11 +113,17 @@ def _ro_done_status(conn, platform: str, account_id: str) -> str:
 
     WorkBuddy 的活动可能稍后才开放。
     """
-    status = _ro_today_state(conn, platform, account_id).get("status")
+    state = _ro_today_state(conn, platform, account_id)
+    status = state.get("status")
     if status in ("success", "already_checked"):
         return status
-    if status == "inactive" and platform not in _RETRY_INACTIVE_PLATFORMS:
-        return "inactive"
+    if status == "inactive":
+        if state.get("manual_required") or state.get("terminal") is True:
+            return "inactive"
+        if state.get("terminal") is False:
+            return ""
+        if platform not in _RETRY_INACTIVE_PLATFORMS:
+            return "inactive"
     return ""
 
 
@@ -192,6 +198,15 @@ def _maybe_auto_open_xhx_manual_state(conn, platform: str, account_id: str,
     账号状态刷新会把 manual_required 写为 inactive；调度与手动签到不能因此直接跳过，
     否则默认一分钟账号刷新下领取页永远不会自动打开。不重复请求官方接口，只读取本地状态。
     """
+    if platform == doubao.PLATFORM:
+        st = doubao.stored_checkin_view(_ro_today_state(conn, platform, account_id))
+        if st.get("status") != "inactive" or not st.get("manual_required"):
+            return {}
+        return {
+            "ok": True, "skipped": True, "status": "inactive", "active": False,
+            "manual_required": True,
+            "message": str(st.get("message") or doubao.SIGNIN_OFFICIAL_CLIENT_MESSAGE),
+        }
     if platform != xiaohuanxiong.PLATFORM:
         return {}
     st = _ro_today_state(conn, platform, account_id)
@@ -560,9 +575,12 @@ def _ro_persist(conn, platform: str, account_id: str, name: str, res: dict, acti
         except Exception:
             pass
     state_extra = dict(info)
-    if platform == xiaohuanxiong.PLATFORM:
-        # 需手动领取状态在调度与手动签到时仍要能识别，避免被账号状态刷新落成的 inactive 锁死。
+    if platform in (xiaohuanxiong.PLATFORM, doubao.PLATFORM):
+        # 需手动处理的状态在调度与手动签到时仍要能识别。
         state_extra["manual_required"] = bool(res.get("manual_required"))
+    for key in ("terminal", "retryable"):
+        if res.get(key) is not None:
+            state_extra[key] = bool(res.get(key))
     # 活动未开放的自动重试不重复写签到历史：同一天已记录过 inactive 就只刷新状态。
     should_log = not (status == "inactive" and prev_status == "inactive")
     if res.get("ok"):
@@ -740,7 +758,10 @@ def run_all(conn, only_due: bool = False, platform: str | None = None) -> list[d
     uid_map = _ro_uid_map()
     family_done = _ro_family_done_uids(conn, uid_map)
     all_managed = accounts.list_accounts(conn)
-    managed_rows = [acc for acc in all_managed if acc.get("enabled")]
+    managed_rows = [
+        acc for acc in all_managed
+        if acc.get("enabled") and acc.get("platform") not in trae.LEGACY_PLATFORMS
+    ]
     if platform:
         managed_rows = [acc for acc in managed_rows if acc.get("platform") == platform]
     trae_reps = _trae_cn_representatives(managed_rows)
@@ -1018,9 +1039,13 @@ def _tick(conn):
                 _retry_pop(key)
             elif res.get("terminal"):
                 _retry_stop(key, today, max_retries)
-            elif res.get("status") == "inactive" and plat in _RETRY_INACTIVE_PLATFORMS:
+            elif res.get("status") == "inactive":
                 # 活动可能稍后才开放：窗口内继续按间隔重试，不写入今日终态。
-                if cur_min >= int(cfg.get("window_end") or 1440):
+                terminal = res.get("terminal")
+                retryable = bool(res.get("retryable"))
+                can_retry = ((terminal is False)
+                             or (terminal is None and (retryable or plat in _RETRY_INACTIVE_PLATFORMS)))
+                if not can_retry or cur_min >= int(cfg.get("window_end") or 1440):
                     _retry_stop(key, today, max_retries)
                 else:
                     _retry_defer(key, today, interval)

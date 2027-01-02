@@ -8,17 +8,16 @@ import time
 from . import cockpit, doubao, mm, store, trae, wb, xiaohuanxiong
 
 # 不纳入本工具的旧平台
-EXCLUDED_PLATFORMS = {"claude_manager", "codex", "huaweiyundao"}
+EXCLUDED_PLATFORMS = {"claude_manager", "codex", "huaweiyundao", *trae.LEGACY_PLATFORMS}
 
 # 本工具运行时只同步这些自接入平台；其它平台不再通过 Cockpit CLI 读取。
 RUNTIME_PLATFORMS = ("workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy",
-                     "trae_cn", "trae_solo_cn", "trae", "trae_solo",
-                     "minimaxcode", "xiaohuanxiong", "doubao")
+                     "trae_cn", "minimaxcode", "xiaohuanxiong", "doubao")
 
 # 首页平台联动：已接入的平台家族（WorkBuddy 四端合并统计）
 CONNECTED_FAMILIES = (
-    {"id": "trae_cn", "label": "TRAE 系列", "short": "TRAE",
-     "platforms": ("trae_cn", "trae_solo_cn", "trae", "trae_solo")},
+    {"id": "trae_cn", "label": "TRAE 国内版", "short": "TRAE",
+     "platforms": ("trae_cn",)},
     {"id": "workbuddy", "label": "WorkBuddy 系列", "short": "WorkBuddy",
      "platforms": ("workbuddy", "codebuddy_cn", "codebuddy", "workbuddy_ai")},
     {"id": "minimaxcode", "label": "MiniMax Code", "short": "MiniMax",
@@ -30,8 +29,7 @@ CONNECTED_FAMILIES = (
 )
 
 PLATFORM_LABEL = {
-    "trae_cn": "TRAE 国内版", "trae": "TRAE", "trae_solo_cn": "TRAE SOLO 国内版",
-    "trae_solo": "TRAE SOLO",
+    "trae_cn": "TRAE 国内版",
     "workbuddy": "WorkBuddy 国内版", "workbuddy_ai": "WorkBuddy 国际版",
     "codebuddy_cn": "WorkBuddy Code 国内版", "codebuddy": "WorkBuddy Code 国际版",
     "qoder": "Qoder", "qoder_cn": "Qoder 国内版", "zcode": "ZCode", "zed": "Zed",
@@ -769,10 +767,13 @@ def build_overview(conn) -> dict:
 
             own = ro_state.get(f"{plat}::{r['account_id']}")
             if own and own.get("date") == today.isoformat():
+                if plat == doubao.PLATFORM:
+                    own = doubao.stored_checkin_view(own)
                 st = own.get("status")
                 if st in ("success", "already_checked", "inactive", "failed", "error", "invalid"):
                     return {"status": st, "credit": own.get("credit"),
-                            "message": own.get("message"), "at": (own.get("at") or "")[11:16]}
+                            "message": own.get("message"), "manual_required": bool(own.get("manual_required")),
+                            "at": (own.get("at") or "")[11:16]}
             if not scope:
                 return {"status": "pending"} if (plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM)) else None
             if not today_ev:
@@ -785,7 +786,8 @@ def build_overview(conn) -> dict:
             if not det:
                 return {"status": "pending"}
             return {"status": det.get("status"), "credit": det.get("credit"),
-                    "message": det.get("message"), "at": det.get("at")}
+                    "message": det.get("message"), "manual_required": bool(det.get("manual_required")),
+                    "at": det.get("at")}
 
         direct = plat in wb.SUPPORTED or plat in (mm.PLATFORM, xiaohuanxiong.PLATFORM, doubao.PLATFORM) or plat in trae.PLATFORMS
         acct_view.append({

@@ -149,13 +149,21 @@ def write_status(conn, platform: str, items: dict, today: str | None = None, *,
         else:
             checked = bool(st.get("today_checked_in"))
         manual_required = bool(st.get("manual_required")) if manual_required_inactive else False
-        manual_extra = {"manual_required": manual_required} if manual_required_inactive else None
+        manual_extra = None
+        if manual_required_inactive:
+            manual_extra = {"manual_required": manual_required}
+            for key in ("terminal", "retryable"):
+                if key in st:
+                    manual_extra[key] = bool(st.get(key))
         if st.get("ok") and checked:
             # 当天已签到成功时保留 success，不被后续状态刷新覆盖成 already_checked。
             if not same_day_success:
+                extra = dict(manual_extra) if manual_extra is not None else None
+                if extra is not None:
+                    extra.update({"terminal": False, "retryable": False})
                 store.set_ro_checkin_state(conn, platform, aid, day, "already_checked",
                                            st.get("today_credit") or st.get("credit"), already_msg,
-                                           extra=manual_extra)
+                                           extra=extra)
         elif st.get("ok") and (st.get("active") is False or manual_required or status == "inactive"):
             if not same_day_success:
                 msg = str(st.get("message") or "") if inactive_uses_st_message else ""
@@ -163,8 +171,8 @@ def write_status(conn, platform: str, items: dict, today: str | None = None, *,
                     msg = manual_required_msg if (manual_required and manual_required_msg) else inactive_msg
                 store.set_ro_checkin_state(conn, platform, aid, day, "inactive", None, msg,
                                            extra=manual_extra)
-        elif clear_mode == "xhx":
-            # 需手动领取/不可签到的 inactive 状态保留，避免自动调度反复请求。
+        elif clear_mode in ("xhx", "keep_inactive"):
+            # 需手动领取/签到与不可签到的 inactive 状态保留，避免自动调度反复请求。
             if st.get("ok") and own.get("date") == day and own.get("status") in ("invalid", "failed"):
                 store.clear_ro_checkin_state(conn, platform, aid)
         else:

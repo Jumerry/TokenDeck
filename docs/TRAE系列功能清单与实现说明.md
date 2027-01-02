@@ -1,107 +1,70 @@
-# TRAE 系列功能清单与实现说明
+# TRAE 国内版功能清单与实现说明
 
-> 文档更新时间：2027-01-01
-> 适用范围：TokenDeck 中的 TRAE 系列四端，即 `trae_cn`、`trae_solo_cn`、`trae`、`trae_solo`。
-> 文档定位：说明“有哪些功能、每个模块怎么做、数据存在哪里、失败如何处理、与 Cockpit 的边界是什么”，用于开发、联调、验收和后续维护。本文不记录任何真实账号、token 或设备密钥。
+> 文档更新时间：2027-01-02
+> 适用范围：TokenDeck 中唯一保留的 TRAE 平台端 `trae_cn`（TRAE 国内版 / Trae CN）。
+> 文档定位：说明当前功能、实现、数据位置、异常处理和验证边界。本文不记录任何真实账号、token 或设备密钥。
+
+> **当前范围**：`trae_solo_cn`、`trae`、`trae_solo` 已下线。它们不再出现在注册表、导入、刷新、签到、切号、多实例、额度和前端入口中；旧 pending 会话与旧平台导入记录不会被当成 `trae_cn`。已有数据库中若残留旧平台行，只隐藏，不自动删除。第 4–8 节保留旧四端版本的设计审计细节，其中涉及 SOLO、国际版、四端并发或双端兄弟同步的描述仅作历史参考，不代表当前启用的入口。
 
 ## 1. 范围与总览
 
-TRAE 系列在 TokenDeck 中归入 `trae_cn` 平台家族（TRAE 系列），内部再分为四个可独立操作的平台端：
-
-| 平台 ID | 展示名 | 客户端类型 | client_id | 本地账号来源 | 每日签到 | 账号切换 | 自动签到 | 多实例 | 会话迁移 |
+| 平台 ID | 展示名 | 客户端 | client_id | 本地来源 | 每日签到 | 切号 | 自动签到 | 多实例 | 会话迁移 |
 |---|---|---|---|---|---|---|---|---|---|
-| `trae_cn` | TRAE 国内版 | 桌面端 | `ono9krqynydwx5` | 本机 `storage.json` + 本工具账号库 | 支持 | 支持 | 支持 | 支持 | 不迁移 |
-| `trae_solo_cn` | TRAE SOLO 国内版 | 桌面端 SOLO | `en1oxy7wnw8j9n` | 本机 `storage.json` + 本工具账号库 | 支持 | 支持 | 支持 | 支持 | 不迁移 |
-| `trae` | TRAE（国际版） | 桌面端 | `ono9krqynydwx5` | 本机 `storage.json` + 本工具账号库 | 不支持 | 支持 | 不支持 | 支持 | 不迁移 |
-| `trae_solo` | TRAE SOLO（国际版） | 桌面端 SOLO | `en1oxy7wnw8j9n` | 本机 `storage.json` + 本工具账号库 | 不支持 | 支持 | 不支持 | 支持 | 不迁移 |
+| `trae_cn` | TRAE 国内版 | Trae CN 桌面端 | `ono9krqynydwx5` | `storage.json` 只读 + 本工具账号库 | 支持 | 支持 | 支持 | 支持 | 不迁移 |
 
-会话迁移与 Cockpit 保持一致：TRAE 的会话正文在客户端侧加密，Cockpit 显式关闭了 TRAE 会话共享，TokenDeck 同样不迁移 TRAE 会话。切号只处理登录态与账号元数据。
+TRAE 的会话正文在客户端侧加密，与 Cockpit 一样不迁移会话；切号只处理登录态和账号元数据。
 
-核心功能可以归纳为 11 个模块：
+核心功能：
 
-1. 账号身份、本地登录读取与当前账号判定
-2. OAuth 登录、手动回调恢复与粘贴 Token 新增
-3. token 续期、启动前刷新窗口、客户端登录态采纳与空闲实例修复
+1. 账号身份、本机登录读取、当前账号判定
+2. OAuth / PKCE、手动回调恢复、粘贴 Token
+3. token 续期、启动前刷新、客户端登录态采纳、空闲实例修复
 4. 额度、积分模型与套餐识别
-5. 每日签到、自动签到、去重与签到日志
+5. 每日签到、自动签到、同 UID 去重和签到日志
 6. 账号切换与客户端登录态注入
 7. 多实例管理
-8. 导入与导出
-9. 总览、当前账号、最近使用与元数据
-10. 前端（额度展示、筛选、排序、标签分组、卡片/列表视图、自动签到弹窗）
+8. 本机 / Cockpit / JSON 导入与导出
+9. 总览、当前账号、最近使用与账号元数据
+10. 前端额度、筛选、排序、标签、卡片/列表视图、自动签到弹窗
 11. 本地存储加密与服务安全
 
-### 1.1 统一账号身份
+### 1.1 账号身份与边界
 
-- 托管账号保存在 `my_accounts`，以 `(platform, uid)` 唯一（`accounts.get_by_uid`），卡片 ID 为 `accounts.make_id(platform, uid)`，即 `<platform>_<sha1(uid)[:16]>`。
-- 四端彼此独立：同一 UID 在 `trae_cn` 与 `trae_solo_cn` 是两个账号卡片，可分别刷新、切号和停用。
-- 签到按 UID 去重：`trae_cn` 与 `trae_solo_cn` 中同一 UID 只由一个代表账号执行（`scheduler._trae_cn_representatives`，取账号 ID 字典序最小者），成功后通过 `_refresh_trae_cn_siblings` 同步刷新兄弟账号额度。
-- 平台归属由 `trae.platform_of()` / `platform_info()` 决定；OAuth、导入和本机读取都会通过 `authClientId`、`auth_from`、原始快照里的 `platformId` 归一化到四端之一，避免国际版登录态混入国内端。
-- 原始会话与业务快照统一存放在账号 `extra` 中，透明加密后落库：`trae_auth_raw`、`trae_profile_raw`、`trae_entitlement_raw`、`trae_usage_raw`、`trae_server_raw`、`trae_usertag_raw`。
-- 账号状态（`status`）只有 `ok` / `invalid` 两种持久化值；额度查询失败等临时错误写入 `quota_query_last_error` / `quota_query_last_error_at`，不直接判失效。只有明确的认证错误（`TraeAuthError`、CheckLogin 判定失效）才写 `status=invalid`。
+- 托管账号保存在 `my_accounts`，卡片 ID 为 `trae_cn_<sha1(uid)[:16]>`；保存的凭据只属于当前 `trae_cn`。
+- `trae.PLATFORMS`、`CHECKIN_PLATFORMS`、`CN_PLATFORMS` 均为 `("trae_cn",)`；其它三个历史平台 ID 只存在于拒绝/隐藏逻辑中。
+- 导入层遇到旧 SOLO、国际版 platformId、SOLO client_id 或非国内官方域时跳过，不自动改写成 `trae_cn`。
+- OAuth pending 只接受 `trae_cn`；传入旧平台 ID 不会生成、读取或覆盖 CN pending。旧国际版无平台字段的 pending 文件不再读取。
+- 国内版账号路由固定为 `api.trae.cn`、`login_region=cn`、`store_region=CN`、`ai_region=CN`；旧快照里的国际版 host / region 和 SOLO client ID 不会改变实际路由。
+- 旧平台托管账号在 `accounts.list_accounts`、总览、日志和调度入口中隐藏或忽略，数据库原行保留。直接查看数据库仍可见历史记录。
+- 原始快照存放在账号 `extra` 并透明加密：`trae_auth_raw`、`trae_profile_raw`、`trae_entitlement_raw`、`trae_usage_raw`、`trae_server_raw`、`trae_usertag_raw`。
+- 账号状态只有 `ok` / `invalid`；普通额度查询失败写 `quota_query_last_error*`，只有明确认证失败才写 `invalid`。
 
-### 1.2 Cockpit 对齐口径
+### 1.2 与 Cockpit 的边界
 
-TokenDeck 是独立实现，**运行时不需要 Cockpit 安装或在线可用**。本项目在以下核心行为上按 Cockpit 的语义对齐：
-
-- 四端平台定义、client_id、`auth_from`（`trae` / `solo`）、国际版区域路由与 origin 白名单。
-- OAuth 登录：GetLoginGuidance → PKCE（P-256）授权 URL → 本地回调 / 手动提交回调 → ExchangeToken（DeviceProof 签名，失败回退旧接口）→ GetUserInfo；pending 按平台隔离并兼容旧版国际版 pending。
-- 设备标识：CN `device_id` 15 位、`machine_id` 64 位 hex；国际版 19 位 / 32 位 hex；设备信息优先从客户端日志探测并在账号上持久化。
-- Token 续期窗口：24 小时内到期，或已过 token 生命周期后 1/3 时在启动前轮换；运行中绑定实例只刷额度不轮换。
-- 额度接口：`ide_user_ent_usage` / `ide_user_pay_status`（v1 优先，404/405 回退 v2）、请求头与区域路由、`x-user-region`、Cookie。
-- 额度模型：`credits`（积分计费）/ `fast_request`（国内速通）/ `usd` / `unknown` 四态判定，`-1` 表示不限量，CN 无有效权益包或没有 USD 配额时输出 `unknown` 不伪造 0%。
-- 权益包 product_type 套餐识别与展示排序（CN：`100 → 6 → 5 → 4 → 1 → 9 → 8 → 0`；国际：`6 → 4 → 1 → 9 → 8 → 0`）。
-- 每日签到：`checkin_credits/status` 与 `checkin_credits/claim`，`code=9095` 视为今日已签到，领取报错后复查状态兜底；账号级 16 位纯数字 `checkin_device_id` 持久化在 `extra`。
-- 自动签到默认关闭、默认窗口 06:00–12:00、默认 0 次重试；立即执行（force）不改变实际签到日志的 `action="auto"` 归口。
-- 切号流程：校验目标凭据 → 停止客户端 → 重新读取 storage.json → 备份 → 写入 → 回读校验 → 启动；失败回滚并重启原客户端；目标 `trae_auth_raw` 作为模板保留 scope/sessionState 等字段。
-- 多实例：四端均支持创建、启动、停止、绑定、删除、默认实例；实例绑定账号写入对应实例目录的 `User/globalStorage/storage.json`。
-- 原始快照持久化与账号敏感字段加密存储语义（AES-256-GCM）。
-
-TokenDeck 与 Cockpit 仍有实现层面的结构差异，不能称为“字节级完全相同”：
-
-- TokenDeck 使用 Python + 本地 HTTP 服务 + SQLite；Cockpit 使用 Rust/Tauri + 自己的账号文件和 vault 格式。
-- TokenDeck 的 token 与 TRAE 原始快照存储在 SQLite 中，以 AES-256-GCM 加密为 `enc:v1:...`；Cockpit 使用独立加密账号文件。
-- TokenDeck 额外提供自动签到与日志面板、定时额度刷新、Token Keeper、启动后异步元数据刷新、幂等修复空闲实例登录态、账号筛选/排序/标签分组/卡片与列表视图切换。
-- Cockpit 的 TRAE 表格视图带复选框多选与分页控件；TokenDeck 全站没有多选/分页机制，列表视图为全量渲染。
-- TokenDeck 的 TRAE 页面没有追求与 Cockpit 逐像素一致的 UI，样式按 TokenDeck 自身设计语言实现。
-
-详细对齐结论见第 8 节。
+TokenDeck 独立实现，运行时不依赖 Cockpit。当前仅对齐国内版行为：OAuth / PKCE、token 续期、CN 额度接口、套餐 / 积分模型、每日签到、切号、多实例与原始快照语义。Cockpit 使用 Rust/Tauri 及自有存储，TokenDeck 使用 Python、本地 HTTP 与 SQLite + token vault，两者不是逐行或逐字节相同实现；不宣称当前仍对齐已下线的 SOLO 或国际版。
 
 ## 2. 平台、目录与接口矩阵
 
 ### 2.1 登录、业务域名与接口
 
-| 类别 | 国内端（`trae_cn` / `trae_solo_cn`） | 国际端（`trae` / `trae_solo`） |
-|---|---|---|
-| 授权页主域 | `https://www.trae.cn` | `https://www.trae.ai` |
-| 业务 API origin | `https://api.trae.cn`、`https://api.trae.com.cn`、`https://www.trae.cn` | `https://grow-normal.trae.ai`、`https://growsg-normal.trae.ai`、`https://grow-normal.traeapi.us` |
-| 认证 origin（国际） | — | `https://api.trae.ai`、`https://www.trae.ai`、`https://api.marscode.com`、`https://www.marscode.com` |
-| 登录引导 | `https://api.trae.cn/cloudide/api/v3/trae/GetLoginGuidance` | 依次尝试国际 origin 的同路径接口，失败回退 `https://www.trae.ai` |
-| 授权码换 token | `POST {origin}/trae/api/v3/oauth/ExchangeToken`（DeviceProof 签名） | 同左（按账号路由 origin） |
-| 刷新回调换 token | `POST {origin}/cloudide/api/v3/trae/oauth/ExchangeToken` | 同左 |
-| 登录态校验 | `{origin}/cloudide/api/v3/trae/CheckLogin` | 同左 |
-| 用户信息 | `{origin}/cloudide/api/v3/trae/GetUserInfo` | 同左 |
-| 签到状态 / 领取 | `https://api.trae.cn/trae/api/v2/ug/checkin_credits/status`、`.../claim` | 不支持签到 |
-| 额度 usage | `{origin}/trae/api/v1/pay/ide_user_ent_usage`（v1 优先，404/405 回退 v2） | 同左，`origin` 按账号区域路由 |
-| 额度 pay status | `{origin}/trae/api/v1/pay/ide_user_pay_status`（v1 优先，404/405 回退 v2） | 同左 |
+| 能力 | 当前 `trae_cn` |
+|---|---|
+| 授权页 / 登录 host | `https://www.trae.cn` 或官方引导返回的国内 host |
+| 业务 API | `https://api.trae.cn`，兼容 `api.trae.com.cn` / `www.trae.cn` |
+| 登录引导 | `POST https://api.trae.cn/cloudide/api/v3/trae/GetLoginGuidance` |
+| 授权码换 token | `POST {origin}/trae/api/v3/oauth/ExchangeToken`（DeviceProof，失败回退旧接口） |
+| 刷新 token | `POST {origin}/cloudide/api/v3/trae/oauth/ExchangeToken` |
+| 登录态校验 / 用户信息 | `{origin}/cloudide/api/v3/trae/CheckLogin`、`.../GetUserInfo` |
+| 签到 | `https://api.trae.cn/trae/api/v2/ug/checkin_credits/status`、`.../claim` |
+| 额度 | `{origin}/trae/api/v1/pay/ide_user_ent_usage`、`ide_user_pay_status`，404/405 回退 v2 |
 
-要点：
-
-- 国际版账号按 `storeRegion / AIRegion / loginRegion` 选择业务 origin：`SG`、`US` → `growsg-normal.trae.ai`；`USTTP` → `grow-normal.traeapi.us`；其余 → `grow-normal.trae.ai`。国内端固定走国内 origin。
-- 账号路由（`trae._account_routing`）会从 `trae_auth_raw / trae_profile_raw / trae_server_raw / trae_entitlement_raw / trae_usage_raw` 及其 `Result` / `data` 子节点逐路径取值，取不到再用 `extra.login_region`、`extra.store_region` 兜底。
-- `loginHost` 必须命中 `OFFICIAL_ACCOUNT_API_ORIGINS`（`api.trae.cn`、`api.trae.com.cn`、`grow-normal.trae.ai`、`growsg-normal.trae.ai`、`grow-normal.traeapi.us`）且为 HTTPS、无 userinfo，否则丢弃并回退按区域推导的地址。
-- 业务请求统一带 `x-user-region`、Cookie（从 `headers.Cookie` 或 `extra.cookie` 读取）与可选代理（`_account_proxy`）。
-- v2 支付接口请求体：usage 为 `{"require_usage": true, "req_source": 1}`，pay status 为 `{"req_source": 1}`；v1 请求体为 `{"require_usage": true}` / `{}`。
-- 401/403 或认证类业务码时，先用 refresh token 续期一次再重试；仍失败则返回认证错误（`TraeAuthError`），由上层把账号标记为失效。
+`_account_routing` 对 `trae_cn` 固定返回 `login_region=cn`、`store_region=CN`、`ai_region=CN`、`login_host=https://api.trae.cn`。旧快照中的 SG / US host、区域或 SOLO client ID 不能改变国内路由。业务请求带 `x-user-region: cn`、Cookie 与可选代理；401/403 或认证业务码先续期一次，仍失败才返回 `TraeAuthError`。
 
 ### 2.2 本地客户端文件
 
-| 平台 | 客户端应用 / 数据目录名 | storage.json | 环境变量覆盖 |
+| 平台 | 客户端 | storage.json | 环境变量覆盖 |
 |---|---|---|---|
-| `trae_cn` | `Trae CN`（`Trae CN.app` / `Trae CN.exe`） | `<app_support>/Trae CN/User/globalStorage/storage.json` | `TRAE_CN_STATE_JSON`（回退 `TRAE_STATE_JSON`） |
-| `trae_solo_cn` | `TRAE SOLO CN`（`TRAE SOLO CN.app` / `Trae Solo CN.app`） | `<app_support>/TRAE SOLO CN/User/globalStorage/storage.json` | `TRAE_SOLO_CN_STATE_JSON`（回退 `TRAE_STATE_JSON`） |
-| `trae` | `Trae`（`Trae.app` / `Trae.exe`） | `<app_support>/Trae/User/globalStorage/storage.json` | `TRAE_STATE_JSON` |
-| `trae_solo` | `TRAE SOLO`（`TRAE SOLO.app` / `TRAE SOLO.exe`） | `<app_support>/TRAE SOLO/User/globalStorage/storage.json` | `TRAE_SOLO_STATE_JSON`（回退 `TRAE_STATE_JSON`） |
+| `trae_cn` | `Trae CN.app` / `Trae CN.exe` | `<app_support>/Trae CN/User/globalStorage/storage.json` | `TRAE_CN_STATE_JSON`（回退 `TRAE_STATE_JSON`） |
 
 `<app_support>` 由 `wooldash/ospaths.app_support_base()` 给出：macOS 为 `~/Library/Application Support`，Windows 为 `%APPDATA%`，Linux 为 `~/.config`。
 
@@ -120,24 +83,24 @@ iCube 信封格式：值为 base64，密文头为 `tc 05 10 00 00`（AES v1）�
 本机读取行为：
 
 - 只读 `storage.json`，不写回；同进程按文件签名缓存结果。
-- 读取当前客户端登录账号时，`trae.current_local_uids(platform)` 最多返回一个 UID：先看 `iCubeAuthInfo://icube.cloudide` 对应的账号，再回退 `iCubeAuthInfo://usertag` 中区域匹配的 UID（CN 匹配 `cn/china`，国际匹配非 `cn`；只有一个 UID 时直接采用）。
+- 读取当前客户端登录账号时，`trae.current_local_uids("trae_cn")` 最多返回一个 UID：先看 `iCubeAuthInfo://icube.cloudide`，再回退 usertag 中匹配 `cn/china` 的 UID；只读取 `Trae CN` 目录。
 - 旧版/异常客户端日志可用于探测设备信息（`_device_from_logs`），失败时生成符合规则的随机设备号。
 
 ### 2.3 模块与源码位置
 
 | 模块 | 主要文件 | 职责 |
 |---|---|---|
-| 平台常量、路由、OAuth、刷新、额度、签到、本机读取 | `wooldash/trae.py` | TRAE 四端的核心实现 |
-| 登录态注入与切号 | `wooldash/trae_switch.py` | 写入 `storage.json`、备份、回读校验、回滚、重启客户端、实例注入 |
+| 平台常量、路由、OAuth、刷新、额度、签到、本机读取 | `wooldash/trae.py` | 仅注册 `trae_cn`；严格拒绝旧待登录态和旧导入记录，路由固定 CN |
+| 登录态注入与切号 | `wooldash/trae_switch.py` | 仅 CN：写入 `storage.json`、备份、回读、回滚、重启、实例注入 |
 | 统一切号入口 | `wooldash/account_switch.py` | 按平台分发切号请求（TRAE 走 `trae_switch.switch_account`） |
-| 签到调度与日志 | `wooldash/scheduler.py` | 托管账号自动签到、立即签到、日志聚合/清空、同 UID 去重、兄弟刷新 |
-| 多实例 | `wooldash/instances.py` | 实例配置/启动/停止/绑定/删除、TRAE 运行上下文、启动前后刷新钩子 |
-| 导入与导出 | `wooldash/transfer.py` | 本机导入、Cockpit 导入、JSON 导入导出、原始快照 round-trip |
-| 账号存储、加密与迁移 | `wooldash/store.py`、`wooldash/token_vault.py` | `my_accounts` / `checkin_logs` 迁移、敏感字段与 `extra` 透明加密 |
+| 签到调度与日志 | `wooldash/scheduler.py` | 仅注册 CN adapter；忽略旧平台行；签到、日志聚合/清空、同 UID 去重 |
+| 多实例 | `wooldash/instances.py` | 仅 `trae_cn` 实例配置/目录/env、启动停止、绑定注入和运行上下文 |
+| 导入与导出 | `wooldash/transfer.py` | 仅接收 `trae_cn`；旧 SOLO / 国际记录跳过；快照 round-trip |
+| 账号存储、加密与迁移 | `wooldash/store.py`、`wooldash/token_vault.py` | 旧库行保留但不展示；敏感字段与 `extra` 透明加密 |
 | 托管账号与签到配置 | `wooldash/accounts.py` | `upsert_account`、`get_checkin_config/set_checkin_config`、`record_checkin`、`last_used` |
-| 总览与当前账号 | `wooldash/report.py` | TRAE 平台家族汇总、当前账号、额度同步 |
+| 总览与当前账号 | `wooldash/report.py` | CN 平台家族汇总、当前账号、额度同步；旧平台从报告排除 |
 | 定时刷新 | `wooldash/platform_refresh.py` | 配额/凭据刷新频率、后台 tick（TRAE 运行中实例只刷额度） |
-| Token Keeper | `wooldash/token_keeper.py` | 四端（含 TRAE）后台保活，运行中跳过、失败退避 |
+| 应用与本地服务 | `wooldash/apps.py`、`wooldash/server.py` | 仅 `Trae CN.app`；TRAE login 拒绝非 CN，自动签到 API 仅 CN |
 | 本地 HTTP 服务 | `wooldash/server.py` | API 路由、同源/Host/session token 校验、TRAE 自动签到端点 |
 | 前端 | `web/app.js`、`web/index.html`、`web/app.css` | TRAE 额度展示、筛选/排序/分组、卡片/列表视图、自动签到弹窗、切号按钮 |
 | 加解密与兼容工具 | `wooldash/local_crypto.py`、`wooldash/winapi.py`、`wooldash/sslctx.py` | AES-128-CBC、P-256 签名、DPAPI、SSL 信任库回退 |
@@ -146,44 +109,46 @@ iCube 信封格式：值为 base64，密文头为 `tc 05 10 00 00`（AES v1）�
 
 | 编号 | 功能 | 适用端 | 用户入口 / API | 主要实现 |
 |---|---|---|---|---|
-| F01 | 读取本机登录账号（`storage.json` 解密） | 四端 | 自动扫描 / 本机导入 | `trae.read_local_accounts`、`_account_from_icube` |
-| F02 | 当前客户端登录账号判定 | 四端 | 自动 | `trae.current_local_uids`、`report.current_account_uids` |
-| F03 | OAuth 新增账号（PKCE + DeviceProof） | 四端 | 添加账号 → 官方授权 | `trae.start_login` / `poll_login` / `_finish_login` |
-| F04 | OAuth pending 恢复与手动提交回调地址 | 四端 | 添加账号 → 手动粘贴回调地址 | `trae._persist_pending` / `submit_callback_url` |
-| F05 | 粘贴 Access Token 新增账号 | 四端 | 添加账号 → Token | `trae.add_with_token` |
-| F06 | 从本机导入账号 | 四端 | 添加账号 → 本机导入 | `transfer` 本机导入流程 |
-| F07 | 从 Cockpit 导入账号 | 四端 | 添加账号 → Cockpit 导入 | `transfer.import_from_cockpit` |
-| F08 | JSON 导入与导出（含原始快照） | 四端 | 添加账号 / 平台设置 | `transfer.import_payload`、`transfer.export_accounts` |
-| F09 | token 续期（DeviceProof 与旧接口回退） | 四端 | 后台 / 业务调用 | `trae._refresh_token`、`_official_exchange_body` |
-| F10 | 启动前刷新窗口判定 | 四端 | 切号 / 实例启动前 | `trae.should_refresh_for_launch`、`prepare_credentials_for_launch` |
-| F11 | 运行中实例只刷额度不轮换 token | 四端 | 自动 | `trae.refresh_account_token`、`instances.trae_running_bound_accounts` |
-| F12 | 采纳客户端更新的登录态 | 四端 | 切号 / 刷新前 | `trae._apply_runtime_record`、`trae_switch._adopt_client_credentials` |
-| F13 | 幂等修复空闲实例 `storage.json` | 四端 | 启动后异步刷新 | `trae._repair_idle_storage`（SHA-256 防覆盖） |
-| F14 | 手动刷新凭据（单账号 / 全平台） | 四端 | `/api/accounts/refresh-token` | `trae.refresh_account_token` / `refresh_all_tokens` |
-| F15 | 额度查询与套餐识别 | 四端 | 刷新额度 / 卡片刷新 | `trae.fetch_credits`、`refresh_account_credits` |
-| F16 | 额度模型（credits / fast_request / usd / unknown） | 四端 | 明细展示 | `trae._trae_usage_model` |
-| F17 | 每日签到（状态 + 领取 + 复查兜底） | CN 两端 | 卡片签到 / 立即签到 | `trae.get_status`、`trae.claim` |
-| F18 | 自动签到调度（独立家族配置） | CN 两端 | 平台工具栏 / 自动任务 | `scheduler._tick`、`accounts.DEFAULT_TRAE_CHECKIN_CONFIG` |
-| F19 | 同 UID 双端去重与兄弟额度刷新 | CN 两端 | 自动 / 立即签到 | `scheduler._trae_cn_representatives`、`_refresh_trae_cn_siblings` |
-| F20 | 自动签到日志聚合、立即执行与清空 | CN 两端 | `/api/trae/auto-checkin/*` | `scheduler.run_trae_cn_all`、`trae_cn_checkin_logs`、`clear_trae_cn_checkin_logs` |
-| F21 | 签到元数据持久化 | 四端 | 自动 | `scheduler._persist_trae_checkin_info`、`trae._checkin_meta` |
-| F22 | 卡片「打开」即切换并启动客户端 | 四端 | 卡片 / 列表行「打开」 | 前端 `openAccount`、`account_switch.switch_account` |
-| F23 | TRAE 切号写入 `storage.json` | 四端 | `/api/accounts/switch` | `trae_switch._switch_locked`、`_compose_storage` |
-| F24 | 切号备份、回读校验、失败回滚与重启 | 四端 | 自动 | `trae_switch._backup` / `inject_account` / `switch_account` |
-| F25 | 切号后记录最近使用 / 最近切号 | 四端 | 自动 | `store.touch_account_recency`、`accounts.update_account` |
-| F26 | 启动后异步刷新资料 / 套餐 / 额度 | 四端 | 自动 | `trae.schedule_metadata_refresh`、`refresh_account_metadata` |
-| F27 | 多实例创建、启动、停止、绑定与删除 | 四端 | 平台设置 → 实例 | `instances.py`（`trae_cn_instances.json` 等） |
-| F28 | 实例绑定注入与运行上下文追踪 | 四端 | 启动实例 / 绑定 | `instances._bind_instance_account`、`trae_bound_account_contexts` |
-| F29 | 平台家族总览、当前账号与最近使用排序 | 四端 | 首页 / TRAE 系列 | `report.py`、`server.py` `/api/accounts` |
-| F30 | 前端 TRAE 额度展示（主信息 + 指标） | 四端 | 卡片 / 明细 / 列表 | `web/app.js` `traeUsageSummary`、`traeQuotaMetaHtml` |
-| F31 | TRAE 套餐 / 有效性筛选、排序、标签分组 | 四端 | 账号页工具栏 | `PF_TRAE_PLAN`、`PF_TRAE_VALID`、`PF_SORT`、`PF_GROUP` |
-| F32 | TRAE 卡片 / 列表视图切换 | 四端 | 账号页工具栏 | `PF_VIEW`、`data-pf-view`、`traeTableRow` |
-| F33 | TRAE 自动签到配置与日志弹窗 | CN 两端 | 平台工具栏时钟按钮 | `openTraeCheckinModal` 等前端函数、`#modal-trae-checkin` |
-| F34 | 账号备注、标签、隐藏与批量移除 | 四端 | 账号卡片 / 列表行 | `store.account_meta`、`/api/account-meta` |
-| F35 | 敏感凭据与原始快照加密存储、旧库迁移 | 四端 | 自动 | `store.encrypt_managed_fields` / `decrypt_managed_row`、`token_vault` |
+| F01 | 读取本机登录账号（`storage.json` 解密） | `trae_cn` | 自动扫描 / 本机导入 | `trae.read_local_accounts`、`_account_from_icube` |
+| F02 | 当前客户端登录账号判定 | `trae_cn` | 自动 | `trae.current_local_uids`、`report.current_account_uids` |
+| F03 | OAuth 新增账号（PKCE + DeviceProof） | `trae_cn` | 添加账号 → 官方授权 | `trae.start_login` / `poll_login` / `_finish_login` |
+| F04 | OAuth pending 恢复与手动提交回调 | `trae_cn` | 添加账号 → 手动粘贴回调 | `trae._persist_pending` / `submit_callback_url`；旧平台拒绝 |
+| F05 | 粘贴 Access Token 新增账号 | `trae_cn` | 添加账号 → Token | `trae.add_with_token` |
+| F06 | 从本机导入账号 | `trae_cn` | 添加账号 → 本机导入 | `transfer` 本机导入流程 |
+| F07 | 从 Cockpit 导入账号 | `trae_cn` | 添加账号 → Cockpit 导入 | `transfer.import_from_cockpit`；旧 SOLO / 国际记录跳过 |
+| F08 | JSON 导入与导出（含原始快照） | `trae_cn` | 添加账号 / 平台设置 | `transfer.import_payload`、`export_accounts`；拒绝旧平台 |
+| F09 | token 续期（DeviceProof 与旧接口回退） | `trae_cn` | 后台 / 业务调用 | `trae._refresh_token`、`_official_exchange_body` |
+| F10 | 启动前刷新窗口判定 | `trae_cn` | 切号 / 实例启动前 | `trae.should_refresh_for_launch`、`prepare_credentials_for_launch` |
+| F11 | 运行中实例只刷额度不轮换 token | `trae_cn` | 自动 | `trae.refresh_account_token`、`instances.trae_running_bound_accounts` |
+| F12 | 采纳客户端更新的登录态 | `trae_cn` | 切号 / 刷新前 | `trae._apply_runtime_record`、`trae_switch._adopt_client_credentials` |
+| F13 | 幂等修复空闲实例 `storage.json` | `trae_cn` | 启动后异步刷新 | `trae._repair_idle_storage`（SHA-256 防覆盖） |
+| F14 | 手动刷新凭据（单账号 / 全平台） | `trae_cn` | `/api/accounts/refresh-token` | `trae.refresh_account_token` / `refresh_all_tokens` |
+| F15 | 额度查询与套餐识别 | `trae_cn` | 刷新额度 / 卡片刷新 | `trae.fetch_credits`、`refresh_account_credits` |
+| F16 | 额度模型（credits / fast_request / usd / unknown） | `trae_cn` | 明细展示 | `trae._trae_usage_model` |
+| F17 | 每日签到（状态 + 领取 + 复查兜底） | `trae_cn` | 卡片签到 / 立即签到 | `trae.get_status`、`trae.claim` |
+| F18 | 自动签到调度（独立家族配置） | `trae_cn` | 平台工具栏 / 自动任务 | `scheduler._tick`、`accounts.DEFAULT_TRAE_CHECKIN_CONFIG` |
+| F19 | 同 UID 国内版账号去重 | `trae_cn` | 自动 / 立即签到 | `scheduler._trae_cn_representatives`；不再跨 SOLO 平台 |
+| F20 | 自动签到日志聚合、立即执行与清空 | `trae_cn` | `/api/trae/auto-checkin/*` | `scheduler.run_trae_cn_all`、日志聚合 / 清空 |
+| F21 | 签到元数据持久化 | `trae_cn` | 自动 | `scheduler._persist_trae_checkin_info` |
+| F22 | 卡片「打开」即切换并启动客户端 | `trae_cn` | 卡片 / 列表行「打开」 | 前端 `openAccount`、`account_switch.switch_account` |
+| F23 | TRAE 切号写入 `storage.json` | `trae_cn` | `/api/accounts/switch` | `trae_switch._switch_locked`、`_compose_storage` |
+| F24 | 切号备份、回读校验、失败回滚与重启 | `trae_cn` | 自动 | `trae_switch._backup` / `inject_account` / `switch_account` |
+| F25 | 切号后记录最近使用 / 最近切号 | `trae_cn` | 自动 | `store.touch_account_recency`、`accounts.update_account` |
+| F26 | 启动后异步刷新资料 / 套餐 / 额度 | `trae_cn` | 自动 | `trae.schedule_metadata_refresh`、`refresh_account_metadata` |
+| F27 | 多实例创建、启动、停止、绑定与删除 | `trae_cn` | 平台设置 → 实例 | `instances.py`、`trae_cn_instances.json` |
+| F28 | 实例绑定注入与运行上下文追踪 | `trae_cn` | 启动实例 / 绑定 | `instances._bind_instance_account`、`trae_bound_account_contexts` |
+| F29 | 平台家族总览、当前账号与最近使用 | `trae_cn` | 首页 / TRAE 国内版 | `report.py`、`server.py` `/api/accounts` |
+| F30 | 前端 TRAE 额度展示（主信息 + 指标） | `trae_cn` | 卡片 / 明细 / 列表 | `web/app.js` `traeUsageSummary`、`traeQuotaMetaHtml` |
+| F31 | TRAE 套餐 / 有效性筛选、排序、标签分组 | `trae_cn` | 账号页工具栏 | `PF_TRAE_PLAN`、`PF_TRAE_VALID`、`PF_SORT`、`PF_GROUP` |
+| F32 | TRAE 卡片 / 列表视图切换 | `trae_cn` | 账号页工具栏 | `PF_VIEW`、`data-pf-view`、`traeTableRow` |
+| F33 | TRAE 自动签到配置与日志弹窗 | `trae_cn` | 平台工具栏时钟按钮 | `openTraeCheckinModal` 等前端函数、`#modal-trae-checkin` |
+| F34 | 账号备注、标签、隐藏与批量移除 | `trae_cn` | 账号卡片 / 列表行 | `store.account_meta`、`/api/account-meta` |
+| F35 | 敏感凭据与原始快照加密、旧库迁移 | `trae_cn` | 自动 | `store.encrypt_managed_fields` / `decrypt_managed_row`、`token_vault` |
 | F36 | 本地服务同源、Host 与 session token 校验 | 所有平台 | 自动 | `server.py` `_guard_request` / `_guard_api_token` |
 
-## 4. 详细功能模块
+## 4. 详细功能模块（历史设计记录）
+
+> 本节至第 8 节保留 2027-01-01 四端版本的设计与审计记录。凡涉及 SOLO、国际版、四端/双端并列、国际 origin、旧国际 pending 的内容均已在 2027-01-02 下线；现行行为以第 1–3 节、第 7 节中的拒绝边界及第 9 节验证结果为准。
 
 ### 4.1 账号读取、合并与缓存
 
@@ -537,7 +502,7 @@ iCube 信封格式：值为 base64，密文头为 `tc 05 10 00 00`（AES v1）�
 | 账号 `extra` 快照键 | `my_accounts.extra`（加密） | `trae_auth_raw`、`trae_profile_raw`、`trae_entitlement_raw`、`trae_usage_raw`、`trae_server_raw`、`trae_usertag_raw`、`api_host`、`login_host`、`login_region`、`client_id`、`store_region`、`usertag`、`plan_type`、`plan_reset_at`、`checkin_device_id`、签到元数据、`reauth_required` 等 |
 | 客户端登录态 | `<app_support>/<Support>/User/globalStorage/storage.json` | 见 2.2 |
 | 切号备份 | 客户端数据目录下的备份目录（`storage.json` 副本） | 保留最近 5 份，`_backup` / `_prune_backups` |
-| 实例配置 | 数据目录 `trae_cn_instances.json`、`trae_solo_cn_instances.json`、`trae_instances.json`、`trae_solo_instances.json` | 默认实例与子实例 |
+| 实例配置 | 数据目录 `trae_cn_instances.json` | 仅国内版默认实例与子实例；旧平台配置不读取 |
 | OAuth pending | 数据目录 pending 目录（按平台分文件） | `LOGIN_TTL = 600` 秒 |
 | token vault 密钥 | 数据目录 `.token_vault_key` | 0600 / DPAPI / `WOOL_VAULT_KEY` |
 
@@ -567,7 +532,7 @@ iCube 信封格式：值为 base64，密文头为 `tc 05 10 00 00`（AES v1）�
 | POST | `/api/account-meta` | 备注 / 标签 / 隐藏等元数据 |
 | POST | `/api/export/accounts`、`/api/export/save` | 导出 TRAE 账号 JSON |
 | POST | `/api/import/json`、`/api/import/cockpit` | JSON / Cockpit 导入 |
-| GET/POST | `/api/workbuddy/instances`（`platform=trae_cn` 等） | 列出 / 刷新实例信息（接口名沿用 workbuddy，支持 TRAE 四端） |
+| GET/POST | `/api/workbuddy/instances`（`platform=trae_cn`） | 列出 / 刷新国内版实例（接口名沿用 workbuddy） |
 | POST | `/api/workbuddy/instances/update`、`/start`、`/stop`、`/delete` | 实例创建/绑定、启动、停止、删除 |
 | GET | `/api/checkin/history?platform=...&account_id=...` | 单账号签到历史 |
 | GET | `/api/checkin/config`、POST | 通用签到配置（含家族配置读取） |
@@ -598,7 +563,7 @@ iCube 信封格式：值为 base64，密文头为 `tc 05 10 00 00`（AES v1）�
 
 - 导入 token 去 `Bearer ` 前缀；脱敏导出时递归清空嵌套令牌。
 - `POST /api/trae/auto-checkin/config` 校验参数：起止时间必须 `0 ≤ start < end ≤ 1440`、`max_retries` 0–10、`retry_interval` 1–60；非法返回 400 与错误信息，不落库。
-- 自动签到清空日志只删 `platform IN (trae_cn, trae_solo_cn) AND action='auto'`，不动手动签到记录与其它平台。
+- 自动签到清空日志只删 `platform = 'trae_cn' AND action='auto'`，不动手动签到记录、其它平台或旧平台历史行。
 - 自动签到对 `invalid / inactive / unsupported` 终止当日重试；其它失败按配置重试。
 
 ### 7.4 本地服务
@@ -652,7 +617,7 @@ iCube 信封格式：值为 base64，密文头为 `tc 05 10 00 00`（AES v1）�
 
 ## 9. 测试覆盖与维护要求
 
-当前自动化基线（2027-01-01）：
+历史自动化基线（2027-01-01，TRAE 四端时期）：
 
 - 全量测试：**389 个用例**
   - macOS 27.2.1 (arm64, Python 3.9.6)：386 通过 + 3 项 Windows 专属跳过（DPAPI / PowerShell）
@@ -662,6 +627,13 @@ iCube 信封格式：值为 base64，密文头为 `tc 05 10 00 00`（AES v1）�
   - macOS：`compileall`、`pyflakes`、`node --check web/app.js`、`git diff --check` 通过；真实 Chrome 无头浏览器 + 隔离数据目录的界面冒烟通过（卡片 ↔ 列表切换、6 列、标签分组、列表内额度明细 / 重命名弹窗、切回卡片、非 TRAE 不显示切换按钮、0 JS 异常）
   - Windows 11 虚拟机：PyInstaller 打包成功，冻结版 `TokenDeck.exe --selftest` 返回 `ok: true`（frozen、`/api/ping`、`/`、`/app.js`、`/app.css`、`/api/overview` 均 200，WebView2 / EdgeChromium 导入与运行时正常）
 - 未覆盖边界：Windows 实机 GUI 人工点测（表格切换等界面冒烟只在 macOS Chrome 无头完成）；真实 TRAE 在线账号的 token 轮换 / 签到 / 额度接口测试（全程 mock 与隔离数据）；macOS Intel 与 Linux 实机。
+
+当前自动化基线（2027-01-02，TRAE 收窄为仅 `trae_cn` 后）：
+
+- 全量测试：**572 个用例（569 通过 + 3 项 Windows 专属跳过）**（macOS 27.2.1 arm64，Python 3.9.6）
+- `scripts/compat_smoke.py`：macOS **36/36**
+- `compileall`、`node --check web/app.js`、`git diff --check` 通过
+- 本轮未重跑 Windows 虚拟机；Windows 最近一次实机验收为 2027-01-01（豆包接入后，全量 567 项 OK、`compat_smoke.py` 42/42）
 
 TRAE 相关测试文件：
 

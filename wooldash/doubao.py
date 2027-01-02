@@ -47,8 +47,11 @@ PROFILE_SELF_PATH = "/alice/profile/self"
 ACCOUNT_INFO_PATH = "/alice/user/get_account_info"
 
 LOGIN_INVALID_CODES = {710012001, 10001, 10002, 10003}
-SIGNIN_CLOSED_CODE = 710010702
-RISK_CONTROL_CODE = 710022004
+SIGNIN_OFFICIAL_CLIENT_CODE = 710010702
+SIGNIN_OFFICIAL_CLIENT_MESSAGE = (
+    "豆包拒绝直接领取（710010702，系统错误）。官方客户端会为该接口附加安全校验；"
+    "请打开豆包电脑版，在活动页手动签到。TokenDeck 直连接口无法完成此步骤"
+)
 
 TZ = "Asia/Shanghai"
 CLIENT_VERSION = os.environ.get("DOUBAO_CLIENT_VERSION") or "2.33.3"
@@ -1481,9 +1484,6 @@ def _parse_response(payload: dict, http_status: int = 200) -> dict:
         return {"ok": False, "auth": True, "code": code if code not in (0, -1) else http_status,
                 "message": msg or "豆包登录已过期，请打开豆包电脑版重新登录后重新导入",
                 "raw": payload}
-    if code == RISK_CONTROL_CODE:
-        return {"ok": False, "auth": False, "risk": True, "code": code,
-                "message": msg or "豆包要求人机验证，请先在官方客户端完成验证", "raw": payload}
     if http_status == 429:
         return {"ok": False, "auth": False, "code": 429,
                 "message": msg or "豆包接口请求过于频繁，请稍后重试", "raw": payload}
@@ -1493,9 +1493,9 @@ def _parse_response(payload: dict, http_status: int = 200) -> dict:
     if code in (0, 200):
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         return {"ok": True, "code": code, "data": data, "raw": payload}
-    if code == SIGNIN_CLOSED_CODE:
-        return {"ok": False, "auth": False, "closed": True, "code": code,
-                "message": msg or "豆包签到活动暂时不可用（710010702）", "raw": payload}
+    if code == SIGNIN_OFFICIAL_CLIENT_CODE:
+        return {"ok": False, "auth": False, "official_client_required": True, "code": code,
+                "message": SIGNIN_OFFICIAL_CLIENT_MESSAGE, "server_message": msg, "raw": payload}
     return {"ok": False, "auth": False, "code": code,
             "message": msg or f"豆包接口返回异常（code={code_raw}）", "raw": payload}
 
@@ -1572,12 +1572,12 @@ def status_for(acc: dict) -> dict:
         if res.get("auth"):
             return {"ok": False, "auth": True, "code": res.get("code"),
                     "message": res.get("message") or "豆包登录已过期"}
-        if res.get("closed") or _int_value(res.get("code")) == SIGNIN_CLOSED_CODE:
+        if (res.get("official_client_required")
+                or _int_value(res.get("code")) == SIGNIN_OFFICIAL_CLIENT_CODE):
             return {
-                "ok": True, "active": False, "today_checked_in": False,
-                "today_claimable": False, "status": "inactive", "retryable": True,
-                "code": res.get("code") or SIGNIN_CLOSED_CODE,
-                "message": res.get("message") or "豆包签到活动暂时不可用（710010702），稍后自动重试",
+                "ok": False, "auth": False, "service_error": True,
+                "code": res.get("code") or SIGNIN_OFFICIAL_CLIENT_CODE,
+                "message": "豆包签到状态暂时不可用（710010702），请稍后重试",
             }
         return {"ok": False, "auth": False, "code": res.get("code") or 0,
                 "message": res.get("message") or "查询豆包签到状态失败"}
@@ -1605,6 +1605,43 @@ def _report_click(acc: dict) -> None:
         )
     except Exception:
         pass
+
+
+def _official_client_required_result(code, msg: str = "") -> dict:
+    return {
+        "ok": True, "status": "inactive", "active": False,
+        "today_checked_in": False, "manual_required": True,
+        "retryable": False, "terminal": True,
+        "code": code or SIGNIN_OFFICIAL_CLIENT_CODE,
+        "message": SIGNIN_OFFICIAL_CLIENT_MESSAGE,
+        "server_message": msg,
+    }
+
+
+def is_official_client_required_state(st: dict | None) -> bool:
+    """是否为「需到豆包电脑版活动页手动签到」的当日状态。
+
+    新记录带 ``manual_required=True``；旧版本把 710010702 落成可重试的 inactive，
+    message 是服务端的「系统错误」或含错误码的默认文案，这里一并识别。
+    """
+    if not isinstance(st, dict) or str(st.get("status") or "") != "inactive":
+        return False
+    if st.get("manual_required"):
+        return True
+    msg = str(st.get("message") or "").strip()
+    return msg == "系统错误" or str(SIGNIN_OFFICIAL_CLIENT_CODE) in msg
+
+
+def stored_checkin_view(st: dict | None) -> dict:
+    """展示/调度读取签到状态时，把旧版 710010702 记录归一为手动签到终态。"""
+    if not isinstance(st, dict):
+        return {}
+    if not is_official_client_required_state(st):
+        return st
+    out = dict(st)
+    out["manual_required"] = True
+    out["message"] = SIGNIN_OFFICIAL_CLIENT_MESSAGE
+    return out
 
 
 def _checkin_from_ok_data(acc: dict, data: dict, st: dict) -> dict | None:
@@ -1709,7 +1746,8 @@ def checkin_account(platform: str, acc: dict) -> dict:
                     "code": res.get("code"),
                     "message": res.get("message") or "豆包登录已过期，请打开豆包电脑版重新登录后重新导入",
                 }
-            if res.get("closed") or _int_value(res.get("code")) == SIGNIN_CLOSED_CODE:
+            if (res.get("official_client_required")
+                    or _int_value(res.get("code")) == SIGNIN_OFFICIAL_CLIENT_CODE):
                 probe = status_for(acc)
                 if probe.get("ok") and probe.get("today_checked_in"):
                     ok_res = _checkin_from_ok_data(
@@ -1718,13 +1756,8 @@ def checkin_account(platform: str, acc: dict) -> dict:
                     if ok_res:
                         ok_res["message"] = "今日已签到"
                         return ok_res
-                return {
-                    "ok": True, "status": "inactive", "active": False,
-                    "today_checked_in": False, "retryable": True, "terminal": False,
-                    "code": res.get("code") or SIGNIN_CLOSED_CODE,
-                    "message": (res.get("message")
-                                or "豆包签到暂时不可领取（710010702），稍后自动重试"),
-                }
+                return _official_client_required_result(
+                    res.get("code"), str(res.get("server_message") or res.get("message") or ""))
             return {
                 "ok": False, "status": "failed", "auth": False, "terminal": True,
                 "code": res.get("code"), "message": res.get("message") or "豆包签到失败",
@@ -1740,7 +1773,7 @@ def checkin_account(platform: str, acc: dict) -> dict:
                     "ok": False, "status": "invalid", "auth": True, "terminal": True,
                     "code": bcode, "message": bmsg or "豆包登录已过期",
                 }
-            if bcode == SIGNIN_CLOSED_CODE:
+            if bcode == SIGNIN_OFFICIAL_CLIENT_CODE:
                 probe = status_for(acc)
                 if probe.get("ok") and probe.get("today_checked_in"):
                     ok_res = _checkin_from_ok_data(
@@ -1749,12 +1782,7 @@ def checkin_account(platform: str, acc: dict) -> dict:
                     if ok_res:
                         ok_res["message"] = "今日已签到"
                         return ok_res
-                return {
-                    "ok": True, "status": "inactive", "active": False,
-                    "today_checked_in": False, "retryable": True, "terminal": False,
-                    "code": bcode,
-                    "message": bmsg or "豆包签到暂时不可领取（710010702），稍后自动重试",
-                }
+                return _official_client_required_result(bcode, bmsg)
             return {
                 "ok": False, "status": "failed", "auth": False, "terminal": True,
                 "code": bcode, "message": bmsg or "豆包签到业务失败",
@@ -1806,6 +1834,9 @@ def persist_status(conn, items: dict, today: str | None = None) -> None:
         auth_check=lambda st: bool(st.get("auth")) or _int_value(st.get("code")) in LOGIN_INVALID_CODES,
         checked_by_status=True,
         inactive_uses_st_message=True,
+        manual_required_inactive=True,
+        manual_required_msg=SIGNIN_OFFICIAL_CLIENT_MESSAGE,
+        clear_mode="keep_inactive",
     )
 
 

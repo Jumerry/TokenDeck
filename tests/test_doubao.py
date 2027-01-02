@@ -317,13 +317,12 @@ class DoubaoCheckinTests(DoubaoTestBase):
         self.assertEqual(st3["status"], "inactive")
         self.assertTrue(st3["terminal"])
 
-        closed = {"ok": False, "auth": False, "closed": True, "code": 710010702,
-                  "message": "closed", "raw": {}}
+        closed = {"ok": False, "auth": False, "official_client_required": True,
+                  "code": 710010702, "message": "closed", "raw": {}}
         with mock.patch.object(doubao, "_request", return_value=closed):
             st4 = doubao.status_for({"id": "1", "access_token": _headers("1")})
-        self.assertTrue(st4["ok"])
-        self.assertTrue(st4["retryable"])
-        self.assertEqual(st4["status"], "inactive")
+        self.assertFalse(st4["ok"])
+        self.assertTrue(st4["service_error"])
 
         auth = {"ok": False, "auth": True, "code": 710012001, "message": "登录已过期", "raw": {}}
         with mock.patch.object(doubao, "_request", return_value=auth):
@@ -438,7 +437,7 @@ class DoubaoCheckinTests(DoubaoTestBase):
         self.assertEqual(res_ok["status"], "success")
         self.assertEqual(res_ok["credit"], 200)
 
-    def test_biz_error_error_code_fallback_and_closed_recheck(self) -> None:
+    def test_biz_error_error_code_fallback_and_official_client_recheck(self) -> None:
         acc = {"id": "1001", "uid": "1001", "name": "N", "access_token": _headers("1001")}
         state = {"checked": False}
 
@@ -474,10 +473,12 @@ class DoubaoCheckinTests(DoubaoTestBase):
             res_closed = doubao.checkin_account(doubao.PLATFORM, acc)
         self.assertTrue(res_closed["ok"])
         self.assertEqual(res_closed["status"], "inactive")
-        self.assertTrue(res_closed["retryable"])
-        self.assertFalse(res_closed["terminal"])
+        self.assertTrue(res_closed["manual_required"])
+        self.assertFalse(res_closed["retryable"])
+        self.assertTrue(res_closed["terminal"])
+        self.assertIn("豆包电脑版", res_closed["message"])
 
-    def test_checkin_closed_710010702_retryable_and_recheck(self) -> None:
+    def test_checkin_official_client_required_and_recheck(self) -> None:
         acc = {"id": "1001", "uid": "1001", "name": "N", "access_token": _headers("1001")}
         def fake_req(acc_, method, path, body=None, **kw):
             if path == doubao.DETAIL_PATH:
@@ -485,15 +486,17 @@ class DoubaoCheckinTests(DoubaoTestBase):
             if path == doubao.REPORT_PATH:
                 return {"ok": True, "code": 0, "data": {}, "raw": {}}
             if path == doubao.CHECKIN_PATH:
-                return {"ok": False, "auth": False, "closed": True, "code": 710010702,
-                        "message": "平台临时拒绝", "raw": {}}
+                return {"ok": False, "auth": False, "official_client_required": True,
+                        "code": 710010702, "message": "系统错误", "raw": {}}
             raise AssertionError(path)
         with mock.patch.object(doubao, "_request", side_effect=fake_req):
             res = doubao.checkin_account(doubao.PLATFORM, acc)
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "inactive")
-        self.assertTrue(res["retryable"])
-        self.assertFalse(res["terminal"])
+        self.assertTrue(res["manual_required"])
+        self.assertFalse(res["retryable"])
+        self.assertTrue(res["terminal"])
+        self.assertIn("710010702", res["message"])
 
         state = {"checked": False, "checkin_called": 0}
         def fake_after(acc_, method, path, body=None, **kw):
@@ -506,8 +509,8 @@ class DoubaoCheckinTests(DoubaoTestBase):
             if path == doubao.CHECKIN_PATH:
                 state["checked"] = True
                 state["checkin_called"] += 1
-                return {"ok": False, "auth": False, "closed": True, "code": 710010702,
-                        "message": "平台临时拒绝", "raw": {}}
+                return {"ok": False, "auth": False, "official_client_required": True,
+                        "code": 710010702, "message": "系统错误", "raw": {}}
             raise AssertionError(path)
         with mock.patch.object(doubao, "_request", side_effect=fake_after):
             res2 = doubao.checkin_account(doubao.PLATFORM, acc)
@@ -594,6 +597,52 @@ class DoubaoCheckinTests(DoubaoTestBase):
         finally:
             conn.close()
 
+    def test_manual_state_survives_status_refresh_and_legacy_view(self) -> None:
+        conn = store.connect()
+        try:
+            store.save_accounts(conn, "doubao", [{"id": "1001", "name": "N", "plan": "免费体验", "tags": []}], {})
+            manual = doubao._official_client_required_result(
+                doubao.SIGNIN_OFFICIAL_CLIENT_CODE, "系统错误")
+            doubao.persist_status(conn, {"1001": manual})
+            st = store.ro_checkin_state(conn).get("doubao::1001") or {}
+            self.assertEqual(st.get("status"), "inactive")
+            self.assertTrue(st.get("manual_required"))
+            self.assertTrue(st.get("terminal"))
+            self.assertFalse(st.get("retryable"))
+            self.assertEqual(st.get("message"), doubao.SIGNIN_OFFICIAL_CLIENT_MESSAGE)
+
+            # 账号状态刷新读到「今日未签到、活动可参与」时，不能清掉当天的手动终态。
+            doubao.persist_status(conn, {"1001": {
+                "ok": True, "active": True, "today_checked_in": False,
+                "status": "active", "today_claimable": True, "message": "",
+            }})
+            st2 = store.ro_checkin_state(conn).get("doubao::1001") or {}
+            self.assertEqual(st2.get("status"), "inactive")
+            self.assertTrue(st2.get("manual_required"))
+            self.assertEqual(st2.get("message"), doubao.SIGNIN_OFFICIAL_CLIENT_MESSAGE)
+
+            # 官方客户端手动签到后，状态刷新转为已签到并清掉手动标记。
+            doubao.persist_status(conn, {"1001": {
+                "ok": True, "active": True, "today_checked_in": True, "today_credit": 200,
+                "status": "already_checked", "message": "今日已签到",
+            }})
+            st3 = store.ro_checkin_state(conn).get("doubao::1001") or {}
+            self.assertEqual(st3.get("status"), "already_checked")
+            self.assertFalse(st3.get("manual_required"))
+            self.assertFalse(st3.get("terminal"))
+
+            # 旧版本落库的 710010702（服务端「系统错误」或含错误码文案）按需手动签到展示。
+            legacy = {"date": date.today().isoformat(), "status": "inactive", "message": "系统错误"}
+            view = doubao.stored_checkin_view(legacy)
+            self.assertTrue(view.get("manual_required"))
+            self.assertEqual(view.get("message"), doubao.SIGNIN_OFFICIAL_CLIENT_MESSAGE)
+            no_task = {"status": "inactive",
+                       "message": "该豆包账号没有「每日签到」任务（工作版/企业账号可能不提供）"}
+            self.assertFalse(doubao.is_official_client_required_state(no_task))
+            self.assertFalse(doubao.stored_checkin_view(no_task).get("manual_required"))
+        finally:
+            conn.close()
+
 
 class DoubaoQuotaAndSchedulerTests(DoubaoTestBase):
     def _summary(self) -> dict:
@@ -676,17 +725,18 @@ class DoubaoQuotaAndSchedulerTests(DoubaoTestBase):
         self.assertTrue(bad["auth"])
         self.assertEqual(bad["quota"]["status"], "invalid")
 
-        risk = doubao._parse_response({"code": 710022004, "msg": "risk"}, 200)
-        self.assertFalse(risk["ok"])
-        self.assertTrue(risk["risk"])
+        other = doubao._parse_response({"code": 710022004, "msg": "other"}, 200)
+        self.assertFalse(other["ok"])
+        self.assertNotIn("risk", other)
         auth = doubao._parse_response({"code": 710012001}, 200)
         self.assertTrue(auth["auth"])
-        closed = doubao._parse_response({"code": 710010702}, 200)
-        self.assertTrue(closed["closed"])
+        guard = doubao._parse_response({"code": 710010702, "msg": "系统错误"}, 200)
+        self.assertTrue(guard["official_client_required"])
+        self.assertIn("豆包电脑版", guard["message"])
         ok = doubao._parse_response({"code": 0, "data": {"x": 1}}, 200)
         self.assertTrue(ok["ok"])
 
-    def test_scheduler_manual_skip_and_auto_retry_inactive(self) -> None:
+    def test_scheduler_manual_skip_and_official_client_manual_terminal(self) -> None:
         self.save_imported("1001", "豆包测试", _headers("1001"))
         conn = store.connect()
         try:
@@ -708,7 +758,7 @@ class DoubaoQuotaAndSchedulerTests(DoubaoTestBase):
             self.assertEqual(state.get("status"), "success")
             self.assertEqual(state.get("credit"), 200)
 
-            # 自动签到：inactive 可重试且写入退避，不重复请求
+            # 官方校验失败落为需手动状态：当天不自动重复请求领取接口。
             today = date.today().isoformat()
             cfg, err = accounts.set_checkin_config(conn, {
                 "enabled": True, "window_start": 0, "window_end": 1440,
@@ -725,13 +775,71 @@ class DoubaoQuotaAndSchedulerTests(DoubaoTestBase):
             with mock.patch.object(scheduler, "_ro_accounts",
                                    side_effect=lambda plat, force=False: [acc_obj] if plat == "doubao" else []), \
                     mock.patch.object(doubao, "checkin_account", return_value={
-                        "ok": True, "status": "inactive", "active": True, "today_checked_in": False,
-                        "retryable": True, "terminal": False, "message": "暂时不可领取"}) as auto_claim:
+                        "ok": True, "status": "inactive", "active": False, "today_checked_in": False,
+                        "manual_required": True, "retryable": False, "terminal": True,
+                        "message": doubao.SIGNIN_OFFICIAL_CLIENT_MESSAGE}) as auto_claim:
                 scheduler._tick(conn)
                 scheduler._tick(conn)
             self.assertEqual(auto_claim.call_count, 1)
             st2 = store.ro_checkin_state(conn).get("doubao::1001") or {}
             self.assertEqual(st2.get("status"), "inactive")
+            self.assertTrue(st2.get("manual_required"))
+            self.assertTrue(st2.get("terminal"))
+            self.assertFalse(st2.get("retryable"))
+            self.assertIn("豆包电脑版", st2.get("message") or "")
+            with mock.patch.object(
+                    doubao, "checkin_account", side_effect=AssertionError("不应再次请求领取接口")):
+                manual = scheduler.run_ro_checkin(
+                    conn, doubao.PLATFORM, "1001", action="manual")
+            self.assertTrue(manual.get("manual_required"))
+            self.assertEqual(manual.get("status"), "inactive")
+        finally:
+            conn.close()
+
+    def test_legacy_system_error_state_skips_claim_and_returns_manual_hint(self) -> None:
+        self.save_imported("1001", "豆包测试", _headers("1001"))
+        conn = store.connect()
+        try:
+            today = date.today().isoformat()
+            store.set_ro_checkin_state(conn, doubao.PLATFORM, "1001", today,
+                                       "inactive", None, "系统错误")
+            with mock.patch.object(
+                    doubao, "checkin_account", side_effect=AssertionError("不应再次请求领取接口")):
+                manual = scheduler.run_ro_checkin(conn, doubao.PLATFORM, "1001", action="manual")
+                out = scheduler.run_ro_all(conn, doubao.PLATFORM, action="manual")
+            self.assertTrue(manual.get("ok"))
+            self.assertTrue(manual.get("skipped"))
+            self.assertTrue(manual.get("manual_required"))
+            self.assertEqual(manual.get("status"), "inactive")
+            self.assertIn("豆包电脑版", manual.get("message") or "")
+            rows = [r for r in out if r.get("account_id") == "1001"]
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0].get("manual_required"))
+            self.assertIn("手动签到", rows[0].get("message") or "")
+        finally:
+            conn.close()
+
+    def test_retryable_inactive_is_not_locked_for_day(self) -> None:
+        self.save_imported("1001", "豆包测试", _headers("1001"))
+        conn = store.connect()
+        try:
+            store.set_ro_checkin_state(
+                conn, doubao.PLATFORM, "1001", date.today().isoformat(),
+                "inactive", None, "活动暂未开放",
+                extra={"manual_required": False, "terminal": False, "retryable": True})
+            self.assertEqual(scheduler._ro_done_status(conn, doubao.PLATFORM, "1001"), "")
+            with mock.patch.object(doubao, "checkin_account", return_value={
+                    "ok": True, "status": "success", "active": True, "today_checked_in": True,
+                    "credit": 200, "message": "签到成功"}) as claim, \
+                    mock.patch.object(doubao, "quota", return_value={
+                        "quota": {"data": {"remainingCredits": 100, "totalCredits": 200,
+                                           "packages": []}}}), \
+                    mock.patch("wooldash.cockpit.summarize_quota", return_value={
+                        "status": "available", "remaining": 100, "total": 200, "packages": 1,
+                        "raw": {"plan": "免费体验"}, "updated_at": "2027-01-01 10:00"}):
+                res = scheduler.run_ro_checkin(conn, doubao.PLATFORM, "1001", action="manual")
+            self.assertEqual(res.get("status"), "success")
+            self.assertEqual(claim.call_count, 1)
         finally:
             conn.close()
 
@@ -914,6 +1022,23 @@ class DoubaoTransferReportTests(DoubaoTestBase):
         self.assertIn("doubao", linked)
         self.assertEqual(linked["doubao"]["accounts"], 1)
 
+    def test_overview_maps_legacy_system_error_to_manual_hint(self) -> None:
+        self.save_imported("1001", "豆包测试", _headers("1001"))
+        conn = store.connect()
+        try:
+            store.save_accounts(conn, "doubao", [{"id": "1001", "name": "豆包测试", "plan": "免费体验", "tags": []}], {})
+            store.set_ro_checkin_state(conn, doubao.PLATFORM, "1001", date.today().isoformat(),
+                                       "inactive", None, "系统错误")
+            ov = report.build_overview(conn)
+        finally:
+            conn.close()
+        groups = {g["platform"]: g for g in ov["accounts"]}
+        ck = groups["doubao"]["accounts"][0]["checkin"]
+        self.assertEqual(ck.get("status"), "inactive")
+        self.assertTrue(ck.get("manual_required"))
+        self.assertIn("豆包电脑版", ck.get("message") or "")
+        self.assertIn("手动签到", ck.get("message") or "")
+
 
 class DoubaoFrontendTests(unittest.TestCase):
     def test_frontend_and_docs_wiring(self) -> None:
@@ -926,6 +1051,8 @@ class DoubaoFrontendTests(unittest.TestCase):
         self.assertIn('"doubao"]', js)
         self.assertIn('doubao: "icons/doubao.png"', js)
         self.assertIn('if (pid === "doubao") return "db"', js)
+        self.assertIn("ck.manual_required", js)
+        self.assertIn("打开豆包电脑版", js)
         self.assertIn("豆包", html)
         self.assertTrue(os.path.isfile(os.path.join(root, "web", "icons", "doubao.png")))
 

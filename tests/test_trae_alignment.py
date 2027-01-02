@@ -159,9 +159,9 @@ class TraeAlignmentTests(_support.IsolatedCase):
         self.assertEqual(result["used_percent"], 100)
         self.assertTrue(result["usage_exhausted"])
 
-    def test_routing_whitelist_region_and_cookie(self) -> None:
+    def test_routing_whitelist_forces_cn_and_keeps_cookie(self) -> None:
         acc = {
-            "platform": "trae",
+            "platform": "trae_cn",
             "extra": {
                 "trae_auth_raw": {
                     "storeRegion": "singapore-central",
@@ -172,18 +172,20 @@ class TraeAlignmentTests(_support.IsolatedCase):
             },
         }
         routing = trae._account_routing(acc)
-        self.assertEqual(routing["store_region"], "SG")
-        self.assertEqual(routing["login_host"], "https://growsg-normal.trae.ai")
+        self.assertEqual(routing["login_region"], "cn")
+        self.assertEqual(routing["store_region"], "CN")
+        self.assertEqual(routing["ai_region"], "CN")
+        self.assertEqual(routing["login_host"], "https://api.trae.cn")
         self.assertEqual(routing["client_id"], "client-test")
         self.assertEqual(trae._account_cookie(acc), "sid=abc")
         merged = trae._merge_auth_raw(acc, {"Result": {"ok": True}})
-        self.assertEqual(merged["AIRegion"], "SG")
-        self.assertEqual(merged["storeRegion"], "SG")
+        self.assertEqual(merged["AIRegion"], "CN")
+        self.assertEqual(merged["storeRegion"], "CN")
         self.assertEqual(merged["authClientId"], "client-test")
         headers = trae._checkin_headers({
             **acc, "uid": "u-route", "access_token": "token",
         })
-        self.assertEqual(headers["x-user-region"], "sg")
+        self.assertEqual(headers["x-user-region"], "cn")
         self.assertEqual(headers["Cookie"], "sid=abc")
         self.assertEqual(
             trae._origin_from_host("https://user:pass@growsg-normal.trae.ai"),
@@ -191,44 +193,40 @@ class TraeAlignmentTests(_support.IsolatedCase):
         )
         self.assertEqual(trae._origin_from_host("https://evil.example"), "")
         self.assertEqual(trae._origin_from_host("http://growsg-normal.trae.ai"), "")
-        self.assertEqual(
-            trae._account_origin_for_region("trae", store_region="USTTP"),
-            "https://grow-normal.traeapi.us",
-        )
-        self.assertEqual(
-            trae._account_origin_for_region("trae_solo_cn"),
-            "https://api.trae.cn",
-        )
+        self.assertEqual(trae._account_origin_for_region("trae_cn"), "https://api.trae.cn")
+        for legacy in trae.LEGACY_PLATFORMS:
+            self.assertEqual(trae._supported_platform(legacy), "")
         self.assertIn(
             "https://api.trae.cn/",
-            trae._pay_urls({"platform": "trae_solo_cn"}, "usage")[0],
+            trae._pay_urls({"platform": "trae_cn"}, "usage")[0],
         )
 
-    def test_pending_login_is_isolated_by_platform_and_reads_legacy_intl(self) -> None:
+    def test_pending_login_only_accepts_trae_cn(self) -> None:
         base = {
             "id": "login-1", "status": "pending", "created": time.time(),
             "verifier": "v", "private_pem": "private", "public_pem": "public",
             "trace": "trace", "port": 12345, "verification_uri": "https://example.test",
         }
         cn = {**base, "platform": "trae_cn"}
-        intl = {**base, "id": "login-2", "platform": "trae"}
         trae._persist_pending(cn)
-        trae._persist_pending(intl)
-        self.assertIsNotNone(trae._load_pending_for_platform("trae_cn"))
-        self.assertEqual(trae._load_pending_for_platform("trae")["id"], "login-2")
-        self.assertIsNone(trae._load_pending_for_platform("trae_solo"))
-        self.assertNotEqual(
-            trae._pending_path("trae_cn"),
-            trae._pending_path("trae_solo_cn"),
-        )
+        self.assertEqual(trae._load_pending_for_platform("trae_cn")["id"], "login-1")
+        for legacy in trae.LEGACY_PLATFORMS:
+            self.assertEqual(trae._pending_path(legacy), "")
+            self.assertIsNone(trae._load_pending_for_platform(legacy))
+            trae._persist_pending({**base, "id": f"login-{legacy}", "platform": legacy})
 
         legacy_path = os.path.join(trae._pending_dir(), "trae_oauth_pending.json")
         _support.write_json(legacy_path, {
-            key: value for key, value in intl.items() if key != "platform"
+            key: value for key, value in {**base, "id": "login-old", "platform": "trae"}.items()
+            if key != "platform"
         })
-        legacy = trae._load_pending_for_platform("trae")
-        self.assertEqual(legacy["id"], "login-2")
+        self.assertIsNone(trae._load_pending_for_platform("trae"))
         self.assertEqual(trae._load_pending_for_platform("trae_cn")["id"], "login-1")
+
+        _support.write_json(trae._pending_path("trae_cn"), {
+            **base, "id": "login-wrong", "platform": "trae_solo",
+        })
+        self.assertIsNone(trae._load_pending_for_platform("trae_cn"))
 
     def test_metadata_merge_skips_stale_response_after_credential_change(self) -> None:
         conn = store.connect()
@@ -312,7 +310,6 @@ class TraeAlignmentTests(_support.IsolatedCase):
         try:
             rows = [
                 ("2027-01-02 09:00:00", "2027-01-02", "trae_cn", "a", "A", "auto", "failed", "retry", None, 100),
-                ("2027-01-02 09:01:00", "2027-01-02", "trae_solo_cn", "a", "A", "auto", "success", "ok", 5, 50),
                 ("2027-01-02 09:01:00", "2027-01-02", "trae_cn", "b", "B", "auto", "inactive", "off", None, 30),
                 ("2027-01-02 10:00:00", "2027-01-02", "trae_cn", "c", "C", "manual", "success", "manual", 1, 999),
                 ("2027-01-01 09:00:00", "2027-01-01", "trae_cn", "a", "A", "auto", "failed", "bad", None, 20),
@@ -329,15 +326,15 @@ class TraeAlignmentTests(_support.IsolatedCase):
         logs = result["logs"]
         self.assertEqual([item["date"] for item in logs], ["2027-01-02", "2027-01-01"])
         latest = logs[0]
-        self.assertEqual(latest["duration_ms"], 180)
-        self.assertEqual(latest["success_count"], 1)
+        self.assertEqual(latest["duration_ms"], 130)
+        self.assertEqual(latest["success_count"], 0)
         self.assertEqual(latest["inactive_count"], 1)
         self.assertEqual(latest["total_accounts"], 1)
-        self.assertEqual(latest["status"], "success")
+        self.assertEqual(latest["status"], "failed")
         self.assertEqual(len(latest["details"]), 2)
         self.assertEqual(
             next(item for item in latest["details"] if item["accountId"] == "a")["status"],
-            "success",
+            "failed",
         )
         conn = store.connect()
         try:
@@ -347,7 +344,7 @@ class TraeAlignmentTests(_support.IsolatedCase):
             ).fetchall()
         finally:
             conn.close()
-        self.assertEqual(cleared["cleared"], 4)
+        self.assertEqual(cleared["cleared"], 3)
         self.assertEqual([row["action"] for row in remaining], ["manual"])
 
     def test_trae_cn_run_deduplicates_uid_and_persists_checkin_metadata(self) -> None:
@@ -410,20 +407,20 @@ class TraeAlignmentTests(_support.IsolatedCase):
                 "login_region": "sg",
             }
             saved = accounts.upsert_account(conn, {
-                "platform": "trae_solo_cn", "uid": "roundtrip", "name": "RT",
+                "platform": "trae_cn", "uid": "roundtrip", "name": "RT",
                 "email": "rt@example.com", "access_token": "at-rt", "refresh_token": "rt",
                 "device_id": "1" * 15, "machine_id": "2" * 64, "device_key": "private-key",
                 "plan_type": "Ultra", "plan_reset_at": 1700000000,
                 "extra": extra,
             })
-            exported = transfer.export_accounts(conn, "trae_solo_cn", [saved["id"]])
+            exported = transfer.export_accounts(conn, "trae_cn", [saved["id"]])
             exported_doc = json.loads(exported["json"])
             conn.execute("DELETE FROM my_accounts WHERE id=?", (saved["id"],))
             conn.commit()
             with mock.patch.object(transfer, "_refresh_after_import", return_value={}):
-                result = transfer.import_payload(conn, "trae_solo_cn", exported_doc)
+                result = transfer.import_payload(conn, "trae_cn", exported_doc)
             self.assertTrue(result.get("ok"))
-            restored = accounts.get_by_uid(conn, "trae_solo_cn", "roundtrip")
+            restored = accounts.get_by_uid(conn, "trae_cn", "roundtrip")
             self.assertIsNotNone(restored)
             restored_extra = json.loads(restored.get("extra") or "{}")
             for key, value in extra.items():
@@ -593,7 +590,7 @@ class TraeAuditRegressionTests(_support.IsolatedCase):
         finally:
             conn.close()
 
-    def test_same_uid_sibling_gets_checkin_state_and_metadata_before_refresh(self) -> None:
+    def test_removed_trae_platform_is_not_synced_from_cn_checkin(self) -> None:
         conn = store.connect()
         try:
             first = accounts.upsert_account(conn, {
@@ -604,9 +601,6 @@ class TraeAuditRegressionTests(_support.IsolatedCase):
                 "platform": "trae_solo_cn", "uid": "uid-pair", "name": "SOLO",
                 "access_token": "tok-b", "refresh_token": "rt-b",
             })
-            reps = scheduler._trae_cn_representatives(accounts.list_accounts(conn))
-            sibling_id = (sibling["id"] if reps.get("uid-pair") == first["id"]
-                          else first["id"])
             result = {
                 "ok": True, "status": "success", "message": "ok", "credits": 20,
                 "last_checkin_time": 1700000000, "checkin_streak": 6,
@@ -619,13 +613,16 @@ class TraeAuditRegressionTests(_support.IsolatedCase):
                     mock.patch.object(scheduler.time, "sleep"):
                 out = scheduler.run_trae_cn_all(conn, force=True)
             self.assertEqual(out["status"], "success")
-            sib = accounts.get_account(conn, sibling_id)
-            self.assertEqual(sib.get("last_checkin_date"), date.today().isoformat())
-            self.assertEqual(sib.get("last_checkin_status"), "already_checked")
-            extra = json.loads(sib.get("extra") or "{}")
+            saved = accounts.get_account(conn, first["id"])
+            self.assertEqual(saved.get("last_checkin_date"), date.today().isoformat())
+            self.assertEqual(saved.get("last_checkin_status"), "success")
+            extra = json.loads(saved.get("extra") or "{}")
             self.assertEqual(extra.get("checkin_streak"), 6)
             self.assertEqual(extra.get("checkin_rewards"), {"credit": 20})
-            self.assertIn(sibling_id, refreshed)
+            self.assertIn(first["id"], refreshed)
+            legacy = accounts.get_account(conn, sibling["id"])
+            self.assertIsNone(legacy.get("last_checkin_date"))
+            self.assertNotIn(sibling["id"], refreshed)
         finally:
             conn.close()
 
